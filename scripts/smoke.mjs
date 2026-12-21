@@ -1,0 +1,40 @@
+// Start the production build on a temporary loopback port, then stop it.
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer } from 'node:net'
+import assert from 'node:assert/strict'
+import { setTimeout as delay } from 'node:timers/promises'
+
+const host = '127.0.0.1'
+const probe = createServer().listen(0, host)
+await once(probe, 'listening')
+const port = probe.address().port
+await new Promise(resolve => probe.close(resolve))
+const child = spawn(process.execPath, ['server/index.ts'], {
+  env: { HOST: host, PORT: String(port), NODE_ENV: 'production' }, stdio: 'inherit',
+})
+const url = 'http://' + host + ':' + port
+try {
+  for (let n = 0; n < 60; n++) {
+    if (child.exitCode !== null) throw Error('Server exited early')
+    if ((await fetch(url + '/api/health').catch(() => null))?.ok) break
+    await delay(100)
+  }
+  const html = await (await fetch(url)).text()
+  assert.match(html, /id="root"/)
+  const asset = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1]
+  assert.ok(asset && (await fetch(url + asset)).ok)
+  const days = await (await fetch(url + '/api/window')).json()
+  assert.equal(days.length, 4)
+  const res = await fetch(url + '/api/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ date: days.find(d => d.eligible).date, slot: 'evening' }),
+  })
+  assert.equal((await res.json()).kind, 'preview')
+  for (const path of ['/.env', '/package.json', '/server/app.ts', '/private/pilot/ndr_events.jsonl']) {
+    assert.equal((await fetch(url + path)).status, 404)
+  }
+  console.log('Production smoke passed: UI, asset, API, preview and private path checks.')
+} finally {
+  child.kill()
+}

@@ -1,0 +1,23 @@
+# Whitelist the build inputs. Never send local credentials to the builder.
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!index.html
+!server/
+!server/**
+!db/
+!db/**
+!shared/
+!shared/**
+!scripts/
+!scripts/**
+!web/
+!web/**
+!tests/
+!tests/**
+**/.env*
+**/*.jsonl
+**/*.pem
+**/*.key
+**/private/**

@@ -1,0 +1,20 @@
+# Local development database only. Generate the password using the outer db command.
+name: dellivery-local
+services:
+  db:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_USER: rescue
+      POSTGRES_DB: rescue
+      POSTGRES_PASSWORD: ${LOCAL_PG_PASSWORD:?Set LOCAL_PG_PASSWORD for local Compose}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - rescue_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rescue -d rescue"]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+volumes:
+  rescue_pg:

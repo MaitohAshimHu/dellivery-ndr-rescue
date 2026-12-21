@@ -1,0 +1,33 @@
+# Build plan
+
+The linked checklists hold task completion and evidence. README summarizes working features. Git records changes. Start with the first unfinished requirement and keep the app deployable each day.
+
+| Phase | Target IST | Deliverable | Test references |
+|---|---|---|---|
+| [01 Foundation](phases/01-foundation.md) | 21 Dec | M1, setup, sandbox contract and early deploy | T9, T11 |
+| [02 TMS integration](phases/02-tms.md) | 21-22 Dec | M2, M4 and one complete confirmed re-attempt through the exact hooks | T1–4, T9, T12, T14 |
+| [03 Conversation agent](phases/03-agent.md) | 22-23 Dec | M3, M6, four languages and both script and PIN bonuses | T3–7, T10–11, T13 |
+| [04 Operations console](phases/04-operations.md) | 23 Dec | M4, M5, reminders and human ownership | T7–9, T11 |
+| [05 Evaluation and configuration](phases/05-evaluation.md) | 23-24 Dec | G1, G2, cost, correctness and live core verification | T1–14 |
+| [06 Hardening and Submission](phases/06-release.md) | 24–26 Dec | Fresh install, incognito checks, documentation, walkthrough and submission | T1–14 on appropriate environments |
+
+For each checked item record the smallest useful proof, such as a test name, sanitized observation or commit. Label local, simulated and hosted results separately. Core features must work at the live URL. Voice is deferred while core work remains.
+
+## Acceptance tests
+
+| ID | Exercise | Pass condition |
+|---|---|---|
+| T1 | Let the mock TMS commit a re-attempt and drop its response. Restart the application. | One durable action, same key and body on retry, one remote booking, truthful final reply. |
+| T2 | Two simultaneous confirmations arrive for one proposal. Then send a third yes. | Only one logical action. No additional shipment mutation or duplicate success count. |
+| T3 | Request tomorrow morning, then change to evening. Send a stale confirmation. | Ask for confirmation of the new proposal. The old proposal cannot execute. |
+| T4 | Test 23:59 IST, Friday +2, Saturday +1, Sunday +1, today, +3, +4 and an ambiguous “kal”. | Resolve against the conversation clock. Reject Sunday and invalid offsets. Clarify ambiguity. Revalidate when confirming after midnight. |
+| T5 | Supply a complete address with an unserviceable PIN. Then send only the new PIN. | Preserve line, city and landmark, validate the replacement, confirm, write once. A failed lookup is distinct from an unserviceable PIN. |
+| T6 | Switch to prepaid, refuse a shipment, dispute an order, demand a discount, ask about cricket and send abuse in separate cases. | Prepaid and RTO need confirmation. Only the TMS sends a payment link. Redirect, decline promises or close politely without accidental RTO. |
+| T7 | Send STOP twice, try to reply from ops and run the due-job scanner again. Also test “stop wasting my time” as an abuse example. | Immediately suppress on explicit opt-out, call opt-out once logically, acknowledge at most once per sample policy. Abuse alone causes no TMS mutation. |
+| T8 | Run the reminder scanner twice, restart and advance a fake clock. Repeat with a prior reply or human takeover. | One reminder then handoff on silence. No automatic send during human ownership or after a reply. |
+| T9 | Use a synthetic AWB collision in two fake tenants, then try tenant A’s AWB with key B in the sandbox. Open demo ops in another browser. | Each hook acts only in its own tenant. Demo users cannot read or control evaluation sessions. Invalid keys do not fall back to demo credentials. |
+| T10 | Simulate slow model, invalid JSON, denied action and model quota exhaustion. | No speculative write. Safe fallback, clarification or handoff. No fabricated success. |
+| T11 | Use synthetic phone, name, street, PIN and secret sentinels. Inspect prompt, logs, errors, timeline, browser bundle and test artifacts. | No sensitive data in those sinks. Legitimate TMS payload and restricted customer confirmation contain only the required fields. |
+| T12 | Poll with a repeated page, transient 500, then 429 and a page that changed during processing. | Respect retry delay, prevent infinite loops, recover skipped records by rescan, no duplicated outreach. UI refreshes consume zero TMS calls. |
+| T13 | Start in one language, answer in another. Include a missing language, Roman Hindi and Tamil script. | The response follows the latest clear preference. A short “OK” alone need not reset the language. |
+| T14 | Run both eval endpoints on the deployed URL with a new sandbox shipment. Inspect the remote timeline before and after confirmation. | Exact envelopes, correct AWB, no pre-confirmation writes, completed write reflected before final success response. |
