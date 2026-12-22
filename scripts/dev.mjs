@@ -1,3 +1,4 @@
+import { startPolling } from '../server/tms/poll.ts'
 import { serve } from '@hono/node-server'
 import { createServer } from 'vite'
 import { createApp } from '../server/app.ts'
@@ -19,3 +20,5 @@ try {
   await vite.close()
   throw error
 }
+
+startPolling()

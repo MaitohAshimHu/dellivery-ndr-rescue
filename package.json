@@ -16,6 +16,8 @@
     "db:init": "node --env-file-if-exists=.env scripts/db-init.ts",
     "pilot": "node scripts/profile-pilot.mjs",
     "smoke": "node scripts/smoke.mjs",
+    "test:db": "node --env-file-if-exists=.env tests/postgres.integration.ts",
+    "tms:sync": "node --env-file-if-exists=.env scripts/tms-sync.ts",
     "tms:probe": "node --env-file-if-exists=.env scripts/tms-probe.mjs",
     "tms:inspect": "node --env-file-if-exists=.env scripts/tms-inspect.mjs",
     "tms:verify": "node --env-file-if-exists=.env scripts/tms-verify.ts"

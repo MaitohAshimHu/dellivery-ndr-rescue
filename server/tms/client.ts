@@ -55,7 +55,10 @@ export function createTmsClient(options: {
         timeoutMs, deadlineMs, priority, signal, maxAttempts: options.maxAttempts,
       })
       if (response.kind === 'ok') return classifyLookup(response.body, awb)
-      if (response.kind === 'rate_limit') return { kind: 'rate_limit', retryAfterSeconds: response.retryAfterSeconds }
+      if (response.kind === 'rate_limit') {
+        return response.retryAfterSeconds === undefined
+          ? { kind: 'rate_limit' } : { kind: 'rate_limit', retryAfterSeconds: response.retryAfterSeconds }
+      }
       if (response.kind !== 'http_failure') return { kind: response.kind }
       if (response.redirected || response.status === 0 || response.status >= 500
         || (response.status >= 300 && response.status < 400)) return { kind: 'unavailable' }

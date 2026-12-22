@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { createInProcessLimiter } from './rate-limiter.ts'
-import type { AttemptLimiter, RequestPriority } from './rate-limiter.ts'
+import type { AttemptLimiter, RequestPriority, RateLimitSource } from './rate-limiter.ts'
 import { readNdrJson } from './read-json.ts'
 import type { ReadResult } from './read-json.ts'
 
@@ -16,19 +16,20 @@ export interface OperationOptions {
   signal?: AbortSignal
 }
 
-type ReadOptions = OperationOptions & { maxAttempts?: 1 | 2 | 3 }
+type ReadOptions = OperationOptions & { maxAttempts?: 1 | 2 | 3; deferRateLimit?: boolean }
 type Sleep = (ms: number, signal?: AbortSignal) => Promise<boolean>
 
-export type ReliableReadResult =
+export type ReliableReadResult = (
   | ReadResult
   | { kind: 'invalid_input'; status?: undefined }
-  | { kind: 'rate_limit'; status?: undefined; retryAfterSeconds: number }
+  | { kind: 'rate_limit'; status?: undefined }
+) & { rateLimitSource?: RateLimitSource; retryAfterSeconds?: number }
 
 export interface TmsReliability {
   read(request: typeof fetch, apiKey: string, params: Record<string, string>, options?: ReadOptions): Promise<ReliableReadResult>
 }
 
-function sleepUntilReady(ms: number, signal?: AbortSignal): Promise<boolean> {
+export function sleepUntilReady(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false)
   return new Promise(resolve => {
     const finish = (ready: boolean) => {
@@ -64,7 +65,7 @@ export function createTmsReliability(options: {
 
   return {
     async read(request, apiKey, params, {
-      timeoutMs = maxAttemptTimeoutMs, deadlineMs, priority = 'interactive', signal, maxAttempts = 3,
+      timeoutMs = maxAttemptTimeoutMs, deadlineMs, priority = 'interactive', signal, maxAttempts = 3, deferRateLimit = false,
     } = {}) {
       if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maxAttemptTimeoutMs
         || (deadlineMs !== undefined && !Number.isFinite(deadlineMs))) return { kind: 'invalid_input' }
@@ -85,8 +86,11 @@ export function createTmsReliability(options: {
         if (remaining < 1) return { kind: 'timeout' }
         if (admission.kind === 'deferred') {
           const waitMs = Math.ceil(admission.delayMs)
-          if (waitMs >= remaining) {
-            return { kind: 'rate_limit', retryAfterSeconds: Math.ceil(admission.delayMs / 1000) }
+          if (deferRateLimit || waitMs >= remaining) {
+            return {
+              kind: 'rate_limit', rateLimitSource: admission.source ?? 'unknown',
+              ...(admission.delayKnown === false ? {} : { retryAfterSeconds: Math.ceil(admission.delayMs / 1000) }),
+            }
           }
           if (!await sleep(Math.min(waitMs, maxTimerMs), signal)) return { kind: 'cancelled' }
           continue
@@ -94,10 +98,12 @@ export function createTmsReliability(options: {
 
         const attempt = ++attempts
         let rateDelay = 0
+        let observedRateLimit: { rateLimitSource: 'upstream'; retryAfterSeconds?: number } | undefined
         const result = await readNdrJson(request, apiKey, params, Math.min(timeoutMs, remaining), {
           signal,
           onResponseSettled: limiter.trackResponse?.(credentialId),
           onRateLimit(seconds) {
+            observedRateLimit = { rateLimitSource: 'upstream', retryAfterSeconds: seconds }
             rateDelay = seconds === undefined ? backoff(attempt) : seconds * 1000
             limiter.imposeCooldown(credentialId, rateDelay)
           },
@@ -105,9 +111,12 @@ export function createTmsReliability(options: {
         if (signal?.aborted) return { kind: 'cancelled' }
 
         const timeLeft = deadline - now()
-        if (timeLeft <= 0) return { kind: 'timeout' }
+        if (timeLeft <= 0) return { kind: 'timeout', ...observedRateLimit }
         if (result.kind === 'http_failure' && result.status === 429 && !result.redirected) {
-          if (attempt >= maxAttempts || rateDelay >= timeLeft) return result
+          if (attempt >= maxAttempts || rateDelay >= timeLeft
+            || (deferRateLimit && result.retryAfterSeconds !== undefined)) {
+            return { ...result, rateLimitSource: 'upstream' }
+          }
           // Every retry goes through admission again and observes shared cooldown.
           continue
         }

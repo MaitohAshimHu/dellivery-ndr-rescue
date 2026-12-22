@@ -17,7 +17,7 @@ const timestamp = z.iso.datetime({ offset: true }).refine(value => Number.isFini
 // Require the identity and business fields used by the first re-attempt flow.
 // Their presence across shipments, provider enums and timestamp representation
 // still need live verification.
-const ndrRecord = z.object({
+const lookupRecord = z.object({
   ndr_id: nonBlank,
   awb: z.string().refine(isValidAwb),
   brand: nonBlank,
@@ -25,7 +25,15 @@ const ndrRecord = z.object({
   reason_code: nonBlank,
   attempted_at: timestamp,
   customer: z.object({ preferred_language: z.string().nullish() }).nullish(),
-}).transform((record): NdrRecord => ({
+})
+
+// Only the status=open list request establishes the status of an omitted field.
+// Explicit null, blank or contradictory statuses still invalidate the page.
+const openRecord = lookupRecord.extend({
+  status: z.string().refine(value => value.toLowerCase() === 'open').default('open'),
+})
+
+const projectRecord = (record: z.output<typeof lookupRecord>): NdrRecord => ({
   ndrId: record.ndr_id,
   awb: record.awb,
   brand: record.brand,
@@ -33,14 +41,24 @@ const ndrRecord = z.object({
   reasonCode: record.reason_code,
   attemptedAt: record.attempted_at,
   preferredLanguage: record.customer?.preferred_language?.trim() || null,
-}))
+})
 
 // The default lookup is provisionally assumed to start at the first page,
 // with null continuation at the end. Total semantics and indexing are unverified.
 export const ndrEnvelope = z.object({
-  data: z.array(ndrRecord),
+  data: z.array(lookupRecord.transform(projectRecord)),
   next_page: z.number().int().nonnegative().nullable(),
   page: z.number().int().nonnegative().optional(),
   total: z.number().int().nonnegative().optional(),
   per_page: z.number().int().positive().optional(),
 })
+
+export function openListEnvelope(page: number, pageLimit: number) {
+  return ndrEnvelope.extend({
+    data: z.array(openRecord.transform(projectRecord)).max(50),
+    page: z.literal(page),
+    per_page: z.literal(50).optional(),
+    // Increasing continuations prevent cycles even across restarts.
+    next_page: z.number().int().nullable().refine(next => next === null || (next > page && next <= pageLimit)),
+  })
+}

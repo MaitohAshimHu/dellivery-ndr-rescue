@@ -2,7 +2,15 @@ const windowMs = 60_000
 
 export type RequestPriority = 'interactive' | 'background'
 
-type Admission = { kind: 'admitted' } | { kind: 'deferred'; delayMs: number }
+export type RateLimitSource = 'local' | 'upstream' | 'unknown'
+
+type Admission = { kind: 'admitted' } | {
+  kind: 'deferred'
+  delayMs: number
+  source?: RateLimitSource
+  // False when delayMs is just a recheck interval for unresolved capacity.
+  delayKnown?: false
+}
 
 // Reserve atomically immediately before dispatch. The identifier is an opaque
 // credential fingerprint. Admission consumes a slot even if cancellation or
@@ -66,12 +74,14 @@ export function createInProcessLimiter(options: {
       if (!window) {
         const previous = late.get(credentialId)
         if (previous && previous.cooldownUntil > time) {
-          return { kind: 'deferred', delayMs: previous.cooldownUntil - time }
+          return { kind: 'deferred', delayMs: previous.cooldownUntil - time, source: 'upstream' }
         }
         if (windows.size >= maxCredentials) {
           const nextExpiry = Math.min(...Array.from(windows.values(), expiresAt))
           // A pending response has no known completion time. Recheck in a second.
-          return { kind: 'deferred', delayMs: nextExpiry > time ? nextExpiry - time : 1000 }
+          return nextExpiry > time
+            ? { kind: 'deferred', delayMs: nextExpiry - time, source: 'local' }
+            : { kind: 'deferred', delayMs: 1000, source: 'local', delayKnown: false }
         }
         window = previous ?? { attempts: [], cooldownUntil: 0, pending: 0 }
         late.delete(credentialId)
@@ -83,7 +93,12 @@ export function createInProcessLimiter(options: {
       // window. Waiting callers reserve nothing until they actually dispatch.
       const blockingAttempt = window.attempts[window.attempts.length - limit]
       const eligibleAt = Math.max(window.cooldownUntil, blockingAttempt === undefined ? time : blockingAttempt + windowMs)
-      if (eligibleAt > time) return { kind: 'deferred', delayMs: eligibleAt - time }
+      if (eligibleAt > time) {
+        return {
+          kind: 'deferred', delayMs: eligibleAt - time,
+          source: eligibleAt === window.cooldownUntil ? 'upstream' : 'local',
+        }
+      }
       window.attempts.push(now())
       return { kind: 'admitted' }
     },

@@ -32,17 +32,18 @@ Build a delivery recovery system that can:
 | Area | Current status |
 |---|---|
 | Local preview | Implemented and locally tested. Server-side IST date and slot validation and the health endpoint are available. |
-| Database foundation | Initial NDR event migration and connection configuration are implemented. Application persistence is planned. |
+| Database foundation | Ordered transactional migrations and tenant-scoped NDR event and checkpoint persistence verified on disposable PostgreSQL 17. |
 | Read-only TMS AWB reader | Implemented and tested with synthetic responses. A valid lookup uses credential-scoped GETs with a shared rolling quota, deadline-aware read retries, a four-second attempt cap, a 2 MiB streamed body limit, exact AWB matching and runtime response validation. |
 | TMS reliability | Locally tested in-process admission of 30 attempts/minute per credential, with background admission capped at 24 total attempts and six slots reserved for interactive calls. Up to three read attempts, shared 429 cooldown and cancellation. |
 | Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes and distinguishes AWB presence from a unique, complete typed match. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals and use one attempt per diagnostic GET within the shared process quota. |
-| Sandbox contract | Developer reported HTTP 200 and top-level fields `data`, `next_page`, `page`, `total`. Nested field types, filtered lookup behaviour and actual tenant isolation remain unverified. |
-| Remaining integration | Planned. Full M2, evaluator routes, conversation persistence, Gemini integration, pagination, cross-process quota coordination and durable shipment write-back remain outstanding. |
+| Demo ingestion | Paginated read-only sync, durable recovery, replay, opt-in paced CLI and background polling. Operator-reported live ingestion and recovery passed. |
+| Sandbox contract | Operator observed an open-list record without status and an AWB lookup record with status. Operator-reported ingestion processed full 50-record pages. Live tenant isolation remains pending. |
+| Remaining integration | Planned. Full M2, evaluator routes, conversation persistence, Gemini integration, cross-process quota coordination and durable shipment write-back remain outstanding. |
 | Hosted preview | Heroku eligibility, credit activation and expiry, deployment and fresh-browser verification are pending. |
 
-**Local verification (23 Dec 2026, Node 24.24.0)** — 241 focused TMS
-tests, 252 total tests, strict type checking, production build and
-loopback production smoke passed. TMS test responses were synthetic.
+**Local verification (23 Dec 2026, Node 24.24.0)** — 286 focused TMS
+tests, 297 total tests, strict type checking, production build and
+loopback production smoke passed. The PostgreSQL ingestion integration suite passed twice on a disposable PostgreSQL 17 instance. Automated TMS responses were synthetic.
 See the [Foundation](docs/phases/01-foundation.md) and
 [TMS integration](docs/phases/02-tms.md) checklists.
 
@@ -86,7 +87,8 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] Initial architecture proposal
 - [x] Development and testing environment
 - [x] Read-only AWB reader, shared in-process reliability and manual verification tools (locally tested)
-- [ ] TMS integration and event ingestion
+- [x] Local read-only ingestion and durable polling checkpoints
+- [ ] Full TMS integration and sandbox acceptance
 - [ ] Conversation orchestration
 - [ ] Multilingual intent extraction
 - [ ] Idempotent shipment updates
@@ -120,6 +122,116 @@ http://127.0.0.1:5173.
 npm run check
 ```
 
+### Database and demo ingestion
+
+Use Node 24. Set `TEST_DATABASE_URL` in the repository's local `.env` or
+export it in your shell. Shell variables take precedence, even when empty. The test command accepts a local PostgreSQL URL with a user, an
+explicit database named `rescue_test` and no query or fragment. It uses a
+random schema, requires schema creation privileges and cleans up that schema.
+Only `TEST_DATABASE_URL` selects the test database. The migration command
+uses the application `DATABASE_URL` and optional `PG_CA_FILE`.
+
+```bash
+npm run test:db
+npm run db:init
+npm run db:init
+```
+
+For an existing installation, add `TMS_DEMO_TENANT_ID` manually. Use a
+stable, nonsecret local label such as `demo` for a new demo tenant. Reuse
+the original label for existing events and checkpoints. Pair it with the
+matching `TMS_API_KEY` and set `DATABASE_URL` even for dry runs.
+Manual sync works with `TMS_POLL_ENABLED=false`. Run the following only for an authorized
+demo tenant. Each command reads the provider and uses a direct PostgreSQL
+session for the per-tenant lock. Use npm's silent mode for JSON output.
+
+```bash
+npm run --silent tms:sync -- --dry-run --max-pages=2
+npm run --silent tms:sync -- --max-pages=2
+npm run --silent tms:sync -- --replay --max-pages=2
+npm run --silent tms:sync -- --wait
+```
+
+Dry runs start at page 1 and validate pages without changing events or progress.
+Their inserted and existing counts stay zero. Persistent runs resume the saved
+page. Replay starts at page 1 and persists events while leaving normal progress
+intact. To check deduplication, run replay twice with a stable provider set.
+Repeated records count as existing. Each page commits as one unit. An invalid
+page rejects that entire batch. The summary reports pages read, records seen,
+inserted, existing, rejected, status and elapsed milliseconds. Only complete
+and limited exit successfully. By default, each page has a 12-second deadline.
+A rate-limit deferral, busy lock or failure ends the invocation. Persistent
+runs retain their last committed checkpoint for a later invocation.
+
+Use `--wait` to keep a single CLI invocation running across quota windows.
+It keeps the same background priority and page deadline, with a one-hour
+overall budget for reads and waits. A page can use less time as that
+budget runs out. The command releases its database session and advisory lock
+before sleeping on a rate limit, then reacquires the lock and reloads durable
+progress. Dry runs and replays instead retain their current page in memory.
+The `--max-pages` limit counts all pages processed by the invocation.
+The following examples can be combined with the existing demo configuration.
+
+```bash
+npm run --silent tms:sync -- --wait --dry-run --max-pages=2
+npm run --silent tms:sync -- --wait --replay --max-pages=2
+```
+
+Rate-limit summaries include `rate_limit_source` (local, upstream or unknown)
+and `retry_after_seconds` when a valid provider interval or actual enforced
+admission delay is available. The latter can reflect the client's bounded
+backoff after a 429 without a valid header. `resumable` indicates whether
+the normal persistent checkpoint can resume the scan. Dry run and replay
+start at page 1 in a new invocation. The paced command rechecks admission
+after waiting, allows at least one second before reattempting a rate-limited
+page and exits
+when a safe wait interval is unavailable or would exhaust the budget.
+Budget exhaustion reports `wait_budget_exhausted`. Ctrl+C or SIGTERM
+cancels pending waits or fetches and releases the session after any current
+database operation finishes. Interactive reads retain their existing budgets.
+
+Only the `status=open` list query supplies an implicit `open` when a record
+omits status. Explicit null, blank and contradictory statuses reject the page.
+The AWB lookup requires a nonblank provider status. The stored status column
+contains the projected value without a separate provenance flag.
+
+For invalid pages, `rejected` counts every withheld record on that page.
+The `validation` array groups issues by allowlisted field path and code.
+One record can generate multiple issues. The page checkpoint advances only
+after the entire page validates and its transaction commits.
+
+Failures include a fixed `stage` and `error`. Configuration failures can
+list variable names. Check those settings before retrying. A
+`migration_required` result means the selected application database lacks
+a required table or column. Verify the target before running `npm run db:init`.
+
+Polling defaults to off. Set `TMS_POLL_ENABLED=true` to enable it in the
+development or production server. `TMS_POLL_INTERVAL_MS` defaults to 60000
+(range 1000–2147483647). The first tick waits one interval and each tick
+scans up to 10 pages. After a deferral it skips ticks until the last reported
+delay has elapsed, then automatically resumes from durable progress. The
+first tick encountering a cooldown from another read may still open a session.
+A completed pass resets the next page to 1. A scan
+older than one hour restarts from page 1 on the next invocation. Choose an
+interval that allows a pass to finish within that hour. The manual page bound
+defaults to 1000, also the maximum accepted page number. Page size is 50.
+Changing page boundaries are reconciled on subsequent passes. Missing events
+retain their stored state. This milestone only stores events and progress.
+The shared rolling quota and provider cooldowns are per-process.
+Restarting a process loses these timers, while PostgreSQL preserves events
+and checkpoints. Separate CLI and server processes have independent quota
+windows. PostgreSQL-backed coordination is deferred to the next persistence
+milestone.
+
+**Operator-reported live verification (23 Dec 2026).** PostgreSQL integration
+checks passed. Two dry runs processed 100 records each, initial ingestion
+inserted 100 and replay found 100 existing with zero new inserts. The next
+full scan inserted 1,100 before a rate limit, and a manual restart resumed
+and inserted 800 more to completion. The operator reported 2,000 total
+insertions and zero rejected records. Subsequent scans found existing
+records without duplicate insertions. Paced CLI execution is locally tested
+with synthetic responses. Hosted acceptance and full M2 remain open.
+
 ## Engineering Documentation
 
 - [Discovery and Requirements](docs/discovery.md)
@@ -143,3 +255,7 @@ as development progresses.
 | 22 Dec 2026 | Codex | Reproduced read-only TMS review findings, bounded streamed JSON and manual deadlines, unified AWB checks and verified 189 synthetic/local tests, build and loopback smoke |
 | 23 Dec 2026 | Codex | Added 46 synthetic TMS reliability tests, shared rolling quotas, read retries, deadline and cancellation handling, and verified 235 tests, strict typecheck, build and loopback smoke |
 | 23 Dec 2026 | Codex | Reproduced external review findings, isolated late 429 cooldowns, corrected deadline handling and probe diagnostics, and added 17 synthetic cases. Verified 252 tests, strict typecheck, build and loopback smoke. |
+| 23 Dec 2026 | Codex | Implemented paginated demo reads, tracked migrations, atomic event and cursor persistence, replay and opt-in polling. Verified 264 offline tests, build, smoke and disposable PostgreSQL 17 integration checks. |
+| 23 Dec 2026 | Codex | Aligned test database environment loading, added bounded sync diagnostics and verified manual sync with polling disabled using synthetic inputs. All 271 offline tests, typecheck, build and loopback smoke passed. |
+| 23 Dec 2026 | Codex | Reproduced the reported open-list schema mismatch with 50 synthetic records, separated lookup and list validation, added aggregate diagnostics and verified 275 offline tests, typecheck, build and smoke. |
+| 23 Dec 2026 | Codex | Added source-aware rate-limit summaries, bounded opt-in CLI pacing, poller cooldown skipping and 22 synthetic regression cases. Verified 297 offline tests, typecheck, build, loopback smoke and the extended disposable PostgreSQL 17 suite twice. |

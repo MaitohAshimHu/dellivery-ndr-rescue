@@ -113,9 +113,9 @@ describe('rolling quota and deadlines', () => {
     const first = limiter.tryAcquire('opaque-a', 'interactive')
     expect(first).toEqual({ kind: 'admitted' })
     limiter.imposeCooldown('opaque-a', 90000)
-    expect(limiter.tryAcquire('opaque-b', 'interactive')).toEqual({ kind: 'deferred', delayMs: 90000 })
+    expect(limiter.tryAcquire('opaque-b', 'interactive')).toEqual({ kind: 'deferred', delayMs: 90000, source: 'local' })
     await vi.advanceTimersByTimeAsync(60000)
-    expect(limiter.tryAcquire('opaque-b', 'interactive')).toEqual({ kind: 'deferred', delayMs: 30000 })
+    expect(limiter.tryAcquire('opaque-b', 'interactive')).toEqual({ kind: 'deferred', delayMs: 30000, source: 'local' })
     await vi.advanceTimersByTimeAsync(30000)
     expect(limiter.tryAcquire('opaque-b', 'interactive')).toEqual({ kind: 'admitted' })
   })
@@ -132,7 +132,7 @@ describe('rolling quota and deadlines', () => {
     expect(admit('current')).toEqual({ kind: 'admitted' })
     now = 120_000
     expect(admit('new')).toEqual({ kind: 'admitted' })
-    expect(admit('late')).toEqual({ kind: 'deferred', delayMs: 86_340_000 })
+    expect(admit('late')).toEqual({ kind: 'deferred', delayMs: 86_340_000, source: 'upstream' })
     now = 86_460_000
     expect(admit('late')).toEqual({ kind: 'admitted' })
   })
@@ -276,6 +276,39 @@ describe('rolling quota and deadlines', () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(await Promise.all([first, second])).toEqual([notFound, notFound])
     expect(request).toHaveBeenCalledTimes(4)
+  })
+
+  it('classifies the actual blocking interval when upstream and local restrictions overlap', () => {
+    let now = 0
+    const limiter = createInProcessLimiter({ now: () => now })
+    for (let i = 0; i < 24; i++) expect(limiter.tryAcquire('opaque-a', 'background').kind).toBe('admitted')
+    limiter.imposeCooldown('opaque-a', 20000)
+    expect(limiter.tryAcquire('opaque-a', 'background')).toEqual({
+      kind: 'deferred', delayMs: 60000, source: 'local',
+    })
+    expect(limiter.tryAcquire('opaque-a', 'interactive')).toEqual({
+      kind: 'deferred', delayMs: 20000, source: 'upstream',
+    })
+    limiter.imposeCooldown('opaque-a', 70000)
+    now = 60000
+    expect(limiter.tryAcquire('opaque-a', 'background')).toEqual({
+      kind: 'deferred', delayMs: 10000, source: 'upstream',
+    })
+    now = 70000
+    expect(limiter.tryAcquire('opaque-a', 'background')).toEqual({ kind: 'admitted' })
+  })
+
+  it('preserves a verified upstream cooldown even when the elapsed cutoff reports timeout', async () => {
+    let now = 0
+    const reliability = createTmsReliability({ now: () => now })
+    const request = vi.fn<typeof fetch>().mockImplementation(async () => {
+      now = 50
+      return new Response(null, { status: 429, headers: { 'Retry-After': '20' } })
+    })
+    expect(await reliability.read(request, apiKey, { awb }, { deadlineMs: deadline(50) })).toEqual({
+      kind: 'timeout', rateLimitSource: 'upstream', retryAfterSeconds: 20,
+    })
+    expect(request).toHaveBeenCalledOnce()
   })
 
   it('honors a valid zero Retry-After without inventing a cooldown', async () => {

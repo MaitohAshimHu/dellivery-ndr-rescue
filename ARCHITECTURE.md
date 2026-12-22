@@ -78,7 +78,9 @@ A caller can pass an absolute Unix millisecond deadline via `deadlineMs`
 and an abort signal. The operation converts the deadline once to a monotonic
 elapsed budget covering admission waits, backoff, fetch and body consumption.
 At or beyond the deadline the read returns `timeout`, including when a 429
-arrives. The limiter still honors the cooldown from those headers.
+arrives. The limiter still honors the cooldown from those headers. The
+reliability result retains observed rate-limit metadata for ingestion
+diagnostics.
 
 `server/tms/reliability.ts` coordinates reads through the shared
 `AttemptLimiter` boundary in `server/tms/rate-limiter.ts`. Admission reserves
@@ -89,7 +91,11 @@ A credential can use 30 attempts per rolling 60 seconds. Background admission
 stops once total usage reaches 24 so six slots are available to interactive
 traffic. Waiters recheck admission without reserving future slots. An
 ineligible request waits only when its deadline allows it, otherwise it
-returns a typed rate-limit result with the estimated retry interval.
+returns a typed rate-limit result with the blocking source and known retry
+interval. The latest blocking time determines whether local capacity or an
+observed provider cooldown controls admission. An unclassified deferral is
+reported as unknown. Unresolved capacity may supply a recheck interval
+internally without claiming a known retry delay.
 
 Transport failures, timeouts and HTTP 500, 502, 503 and 504 can retry with
 exponential jittered backoff (300 ms base, factor between 0.5 and 1.5).
@@ -116,7 +122,7 @@ instances allow isolated tests and future coordinated state.
 For PostgreSQL coordination, adapt the limiter's atomic admission and cooldown
 operations to transactions keyed by a stable, protected credential fingerprint.
 Use a shared time source and account for asynchronous coordination in the
-operation deadline. Paginated ingestion, durable mutation idempotency,
+operation deadline. Durable mutation idempotency,
 reconciliation and write-back remain pending. Mutation execution will use
 a separate path with the saved action and idempotency key.
 
@@ -124,6 +130,40 @@ The developer reported HTTP 200 with envelope field names `data`,
 `next_page`, `page`, and `total`. The nested schema and provider tenant
 isolation still require sandbox verification. The manual inspector discovers
 response shapes, and the separate verifier exercises the typed reader.
+
+### Demo polling and storage
+
+The manual sync and optional timer use a configured demo identity and the shared
+background GET budget. A page gets a 12-second operation deadline. The reader
+requires the requested one-based page, up to 50 validated open records and a
+strictly increasing next page through 1000 or null. Total may change.
+For a missing status, ingestion derives open from the explicit `status=open`
+query filter. A supplied status must match open case-insensitively.
+Individual AWB lookups still require explicit status. Both schemas project
+the same business fields and accept nullable preferred language.
+A session advisory lock excludes overlapping scans for the tenant. Use a
+session-preserving PostgreSQL connection. Each page is fetched outside a
+transaction. A short transaction inserts new events, fills missing legacy
+metadata and advances the tenant checkpoint. The provider supplies attempted
+time and PostgreSQL assigns first receipt time. A failed transaction rolls
+back both changes. Disconnect releases the lock. A retry after uncertain
+commit reads durable progress and the tenant/event primary key guards replay.
+Only projected event fields and preferred language reach storage.
+
+The default sync and poller stop at rate-limit deferrals that exceed the
+page budget or retry allowance. The poller skips subsequent ticks during
+its last reported delay, then resumes from the saved checkpoint. The
+optional CLI `--wait` returns early from rate-limit admission, releases
+the session, waits for the known delay and rechecks eligibility on the
+next page attempt. Persistent runs reload the current durable checkpoint
+under a fresh lock. Dry runs and replays carry their own page cursor.
+The invocation counts all processed pages and caps reads and waits at one
+hour, while an in-progress database operation finishes safely. Cancellation
+clears the wait or aborts fetch, and cleanup releases the session. The
+12-second individual page budget and interactive reserve still apply.
+The limiter and cooldowns remain process-local. Database-backed quota
+coordination across CLI and server processes belongs to the next
+persistence milestone.
 
 ## 4. Technology Selection
 
