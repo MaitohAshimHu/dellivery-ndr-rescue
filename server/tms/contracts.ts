@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isValidAwb } from './request-values.ts'
 
 export interface NdrRecord {
   ndrId: string
@@ -18,7 +19,7 @@ const timestamp = z.iso.datetime({ offset: true }).refine(value => Number.isFini
 // still need live verification.
 const ndrRecord = z.object({
   ndr_id: nonBlank,
-  awb: nonBlank,
+  awb: z.string().refine(isValidAwb),
   brand: nonBlank,
   status: nonBlank,
   reason_code: nonBlank,

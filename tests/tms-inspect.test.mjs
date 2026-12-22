@@ -1,9 +1,16 @@
 import { expect, it, vi } from 'vitest'
 import { inspectTms } from '../scripts/tms-inspect.mjs'
+import { probeTms } from '../scripts/tms-probe.mjs'
 
 const key = 'SYNTHETIC_KEY'
 const awb = 'SYNTHETIC_AWB'
 const json = body => Response.json(body)
+function record(identifier = awb) {
+  return {
+    awb: identifier, ndr_id: 'SYNTHETIC_ID', brand: 'brand', status: 'open',
+    reason_code: 'CUSTOMER_NOT_REACHABLE', attempted_at: '2026-12-21T09:30:00+05:30',
+  }
+}
 
 it('performs two bounded GETs and reports only allowlisted schema and an exact match', async () => {
   const sample = {
@@ -16,15 +23,9 @@ it('performs two bounded GETs and reports only allowlisted schema and an exact m
   }
   const request = vi.fn()
     .mockResolvedValueOnce(json(sample))
-    .mockResolvedValueOnce(json({ data: [{ awb }, { awb }, { awb: null }] }))
+    .mockResolvedValueOnce(json({ data: [record()], next_page: null }))
   const reports = []
-  const timeout = vi.spyOn(AbortSignal, 'timeout')
-  try {
-    expect(await inspectTms(key, request, report => reports.push(report))).toBe(0)
-    expect(timeout.mock.calls).toEqual([[5000], [5000]])
-  } finally {
-    timeout.mockRestore()
-  }
+  expect(await inspectTms(key, request, report => reports.push(report))).toBe(0)
 
   expect(request).toHaveBeenCalledTimes(2)
   const [open, filtered] = request.mock.calls
@@ -49,10 +50,11 @@ it('performs two bounded GETs and reports only allowlisted schema and an exact m
     } } },
     { http_status: 200 },
     { schema: { type: 'object', fields: { data: { type: 'array', items: [
-      { type: 'object', fields: { awb: 'string' } },
-      { type: 'object', fields: { awb: 'null' } },
-    ] } } } },
-    { matching_awb: true },
+      { type: 'object', fields: {
+        awb: 'string', ndr_id: 'string', brand: 'string', status: 'string', reason_code: 'string', attempted_at: 'string',
+      } },
+    ] }, next_page: 'null' } } },
+    { contains_awb: true, matching_awb: true },
   ])
   expect(JSON.stringify(reports)).not.toContain('SYNTHETIC_')
 })
@@ -64,10 +66,10 @@ it('reports a mismatch when the filtered response contains a different AWB', asy
   const report = vi.fn()
   expect(await inspectTms(key, request, report)).toBe(1)
   expect(request).toHaveBeenCalledTimes(2)
-  expect(report).toHaveBeenLastCalledWith({ matching_awb: false })
+  expect(report).toHaveBeenLastCalledWith({ contains_awb: false, matching_awb: false })
 })
 
-it.each([null, '', 'SYNTHETIC_AWB\n', 'has space', Number.MAX_SAFE_INTEGER + 1])(
+it.each([null, '', 'SYNTHETIC_AWB\n', '0\x851', 123456, Number.MAX_SAFE_INTEGER + 1])(
   'skips the second request for an unusable AWB', async invalidAwb => {
     const request = vi.fn().mockResolvedValueOnce(json({ data: [{ awb: invalidAwb }] }))
     const report = vi.fn()
@@ -78,14 +80,30 @@ it.each([null, '', 'SYNTHETIC_AWB\n', 'has space', Number.MAX_SAFE_INTEGER + 1])
   },
 )
 
-it('handles a numeric AWB and a nested filtered record without losing its identity', async () => {
+it('preserves leading zeroes, punctuation and internal spaces', async () => {
+  const identifier = '001 /a.b'
   const request = vi.fn()
-    .mockResolvedValueOnce(json({ data: [{ awb: 123456 }] }))
-    .mockResolvedValueOnce(json({ data: { shipment: { awb: '123456' } } }))
+    .mockResolvedValueOnce(json({ data: [{ awb: identifier }] }))
+    .mockResolvedValueOnce(json({ data: [record(identifier)], next_page: null }))
   const report = vi.fn()
   expect(await inspectTms(key, request, report)).toBe(0)
-  expect(request.mock.calls[1][0].searchParams.get('awb')).toBe('123456')
-  expect(report).toHaveBeenLastCalledWith({ matching_awb: true })
+  expect(request.mock.calls[1][0].searchParams.get('awb')).toBe(identifier)
+  expect(report).toHaveBeenLastCalledWith({ contains_awb: true, matching_awb: true })
+})
+
+it.each([
+  { data: [record(), record('other')], next_page: null },
+  { data: [record(), record()], next_page: null },
+  { data: [record(), { awb: null }], next_page: null },
+  { data: [{ awb }], next_page: null },
+  { data: [record()] },
+  { data: [record()], next_page: 2 },
+  { data: [record()], next_page: null, page: 2 },
+])('distinguishes presence from a single complete typed match', async body => {
+  const request = vi.fn().mockResolvedValueOnce(json({ data: [{ awb }] })).mockResolvedValueOnce(json(body))
+  const report = vi.fn()
+  expect(await inspectTms(key, request, report)).toBe(1)
+  expect(report).toHaveBeenLastCalledWith({ contains_awb: true, matching_awb: false })
 })
 
 it('skips the lookup with an empty data array or AWB hidden under an unknown key', async () => {
@@ -101,7 +119,7 @@ it('skips the lookup with an empty data array or AWB hidden under an unknown key
 
 it.each([['30', 30], ['0', 0], ['005', 5]])('reports a validated Retry-After interval on HTTP 429', async (header, seconds) => {
   const response = new Response('SYNTHETIC_PRIVATE_BODY', { status: 429, headers: { 'Retry-After': header } })
-  const readBody = vi.spyOn(response, 'json')
+  const readBody = vi.spyOn(response.body, 'getReader')
   const cancel = vi.spyOn(response.body, 'cancel')
   const request = vi.fn().mockResolvedValueOnce(response)
   const report = vi.fn()
@@ -141,12 +159,13 @@ it.each([null, '', '-3', '1.5', '1e3', '9007199254740992', 'SYNTHETIC_PRIVATE_HE
 
 it('does not retry, parse error responses or print exception details', async () => {
   const report = vi.fn()
-  const rejected = { status: 429, ok: false, headers: new Headers(), json: vi.fn() }
+  const rejected = new Response('private', { status: 429 })
+  const read = vi.spyOn(rejected.body, 'getReader')
   const request = vi.fn()
     .mockResolvedValueOnce(json({ data: [{ awb }] }))
     .mockResolvedValueOnce(rejected)
   expect(await inspectTms(key, request, report)).toBe(1)
-  expect(rejected.json).not.toHaveBeenCalled()
+  expect(read).not.toHaveBeenCalled()
   expect(request).toHaveBeenCalledTimes(2)
   expect(report).toHaveBeenLastCalledWith({ http_status: 429 })
 
@@ -166,7 +185,7 @@ it('makes no request when the key is missing', async () => {
   const report = vi.fn()
   expect(await inspectTms(undefined, request, report)).toBe(1)
   expect(request).not.toHaveBeenCalled()
-  expect(report).not.toHaveBeenCalled()
+  expect(report.mock.calls).toEqual([[{ status: 'invalid_credential' }]])
 })
 
 it.each(['', ' SYNTHETIC_KEY', 'SYNTHETIC_KEY ', 'SYNTHETIC KEY', 'SYNTHETIC\r\nKEY'])(
@@ -175,7 +194,7 @@ it.each(['', ' SYNTHETIC_KEY', 'SYNTHETIC_KEY ', 'SYNTHETIC KEY', 'SYNTHETIC\r\n
     const report = vi.fn()
     expect(await inspectTms(invalidKey, request, report)).toBe(1)
     expect(request).not.toHaveBeenCalled()
-    expect(report).not.toHaveBeenCalled()
+    expect(report.mock.calls).toEqual([[{ status: 'invalid_credential' }]])
   },
 )
 
@@ -184,13 +203,13 @@ it('rejects an oversized credential before making a request', async () => {
   const report = vi.fn()
   expect(await inspectTms('K'.repeat(4097), request, report)).toBe(1)
   expect(request).not.toHaveBeenCalled()
-  expect(report).not.toHaveBeenCalled()
+  expect(report.mock.calls).toEqual([[{ status: 'invalid_credential' }]])
 })
 
 it('does not read or report a redirected response even when its status is 200', async () => {
   const response = json({ data: [{ awb }] })
   vi.spyOn(response, 'redirected', 'get').mockReturnValue(true)
-  const readBody = vi.spyOn(response, 'json')
+  const readBody = vi.spyOn(response.body, 'getReader')
   const cancel = vi.spyOn(response.body, 'cancel')
   const request = vi.fn().mockResolvedValueOnce(response)
   const report = vi.fn()
@@ -204,7 +223,7 @@ it('does not read or report a redirected response even when its status is 200', 
 it('safely handles cancellation failure on an unread error response', async () => {
   const response = new Response('SYNTHETIC_PRIVATE_BODY', { status: 503 })
   const cancel = vi.spyOn(response.body, 'cancel').mockRejectedValueOnce(new Error('SYNTHETIC_PRIVATE_ERROR'))
-  const readBody = vi.spyOn(response, 'json')
+  const readBody = vi.spyOn(response.body, 'getReader')
   const request = vi.fn().mockResolvedValueOnce(response)
   const report = vi.fn()
   expect(await inspectTms(key, request, report)).toBe(1)
@@ -212,4 +231,43 @@ it('safely handles cancellation failure on an unread error response', async () =
   expect(readBody).not.toHaveBeenCalled()
   expect(request).toHaveBeenCalledTimes(1)
   expect(report.mock.calls).toEqual([[{ http_status: 503 }]])
+})
+
+it.each(['fetch', 'body', 'filtered'])('times out during %s and releases late bodies without extra reports', async stage => {
+  vi.useFakeTimers()
+  try {
+    const cancel = vi.fn()
+    const response = new Response(new ReadableStream({ cancel }))
+    const request = vi.fn()
+    if (stage === 'filtered') request.mockResolvedValueOnce(json({ data: [{ awb }] }))
+    request.mockImplementationOnce(() => stage === 'body'
+      ? Promise.resolve(response) : new Promise(resolve => setTimeout(resolve, 5001, response)))
+    const report = vi.fn()
+    const pending = inspectTms(key, request, report)
+    await vi.advanceTimersByTimeAsync(4999)
+    const signal = request.mock.calls.at(-1)[1].signal
+    expect(signal.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await pending).toBe(1)
+    expect(signal.aborted).toBe(true)
+    const count = report.mock.calls.length
+    await vi.advanceTimersByTimeAsync(1)
+    expect(report).toHaveBeenCalledTimes(count)
+    expect(report).toHaveBeenLastCalledWith({ status: 'timeout' })
+    expect(cancel).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it.each([inspectTms, probeTms])('cancels oversized manual reads before reporting schema', async run => {
+  const cancel = vi.fn()
+  const response = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(2097153)) },
+    cancel,
+  }))
+  const report = vi.fn()
+  expect(await run(key, async () => response, report)).toBe(1)
+  expect(cancel).toHaveBeenCalledOnce()
+  expect(JSON.stringify(report.mock.calls)).toContain('malformed_response')
 })

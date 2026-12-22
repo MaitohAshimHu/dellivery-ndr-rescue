@@ -1,28 +1,31 @@
 // One read with your own tenant. Never print values, identifiers, bodies or headers.
-const key = process.env.TMS_API_KEY?.trim()
-if (!key) {
-  console.error('Set TMS_API_KEY in the ignored .env first.')
-  process.exit(1)
-}
-const url = new URL('https://d2fx6o52qv8n2b.cloudfront.net/v1/ndr')
-url.searchParams.set('status', 'open')
-url.searchParams.set('per_page', '1')
-try {
-  const result = await fetch(url, {
-    headers: { Authorization: 'Bearer ' + key }, redirect: 'error',
-    signal: AbortSignal.timeout(5000),
-  })
-  console.log('HTTP', result.status)
-  if (!result.ok) {
-    if (result.status === 429) console.log('Respect Retry-After before trying again.')
-    process.exitCode = 1
-  } else {
-    const json = await result.json()
-    const fields = ['data', 'items', 'events', 'results', 'ndrs', 'next_page', 'page', 'total']
-    const found = fields.filter(name => Object.hasOwn(json, name))
-    console.log('Known fields present:', Array.isArray(json) ? 'array response' : found.join(', ') || 'unrecognized envelope')
+import { pathToFileURL } from 'node:url'
+import { readNdrJson } from '../server/tms/read-json.ts'
+import { isValidApiKey } from '../server/tms/request-values.ts'
+
+export async function probeTms(key, request = fetch, report = console.log) {
+  if (!isValidApiKey(key)) {
+    report('invalid_credential')
+    return 1
   }
-} catch {
-  console.error('Sandbox read failed or timed out. No shipment was changed.')
-  process.exitCode = 1
+  const result = await readNdrJson(request, key, { status: 'open', per_page: '1' }, 5000)
+  if (result.status !== undefined) report('HTTP', result.status)
+  if (result.kind !== 'ok') {
+    report(result.kind)
+    if (result.status === 429) report('Respect Retry-After before trying again.')
+    return 1
+  }
+  const json = result.body
+  if (!json || typeof json !== 'object') {
+    report('malformed_response')
+    return 1
+  }
+  const fields = ['data', 'items', 'events', 'results', 'ndrs', 'next_page', 'page', 'total']
+  const found = fields.filter(name => Object.hasOwn(json, name))
+  report('Known fields present:', Array.isArray(json) ? 'array response' : found.join(', ') || 'unrecognized envelope')
+  return 0
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await probeTms(process.env.TMS_API_KEY)
 }

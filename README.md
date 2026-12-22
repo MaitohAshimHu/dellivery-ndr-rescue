@@ -33,14 +33,14 @@ Build a delivery recovery system that can:
 |---|---|
 | Local preview | Implemented and locally tested. Server-side IST date and slot validation and the health endpoint are available. |
 | Database foundation | Initial NDR event migration and connection configuration are implemented. Application persistence is planned. |
-| Read-only TMS AWB reader | Implemented and tested with synthetic responses. A valid lookup performs one credential-scoped GET with a four-second maximum deadline, exact AWB matching and runtime response validation. |
-| Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals. |
+| Read-only TMS AWB reader | Implemented and tested with synthetic responses. A valid lookup performs one credential-scoped GET with a four-second maximum deadline, a 2 MiB streamed body limit, exact AWB matching and runtime response validation. |
+| Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes and distinguishes AWB presence from a unique, complete typed match. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals. |
 | Sandbox contract | Developer reported HTTP 200 and top-level fields `data`, `next_page`, `page`, `total`. Nested field types, filtered lookup behaviour and actual tenant isolation remain unverified. |
 | Remaining integration | Planned. Full M2, evaluator routes, conversation persistence, Gemini integration, pagination, automatic retries and reliable shipment write-back remain outstanding. |
 | Hosted preview | Heroku eligibility, credit activation and expiry, deployment and fresh-browser verification are pending. |
 
-**Local verification (22 Dec 2026, Node 24.24.0)** — 149 focused TMS
-tests, 160 total tests, strict type checking, production build and
+**Local verification (22 Dec 2026, Node 24.24.0)** — 178 focused TMS
+tests, 189 total tests, strict type checking, production build and
 loopback production smoke passed. TMS test responses were synthetic.
 See the [Foundation](docs/phases/01-foundation.md) and
 [TMS integration](docs/phases/02-tms.md) checklists.
@@ -139,3 +139,4 @@ as development progresses.
 | 22 Dec 2026 | Codex | Read-only TMS schema inspector, synthetic privacy and request checks, local build and production smoke verification |
 | 22 Dec 2026 | Codex | Evaluated independent AWB reader findings, added synthetic regression tests, bounded request validation, verifier failure summaries and local verification (160 tests, typecheck, build and smoke) |
 | 22 Dec 2026 | Codex | Reconciled public documentation with source, tests and the developer-reported sandbox observation, and repeated local checks and production smoke |
+| 22 Dec 2026 | Codex | Reproduced read-only TMS review findings, bounded streamed JSON and manual deadlines, unified AWB checks and verified 189 synthetic/local tests, build and loopback smoke |

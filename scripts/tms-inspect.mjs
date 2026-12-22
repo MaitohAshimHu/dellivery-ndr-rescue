@@ -1,7 +1,8 @@
 import { pathToFileURL } from 'node:url'
-import { isValidApiKey, retryAfterSeconds } from '../server/tms/request-values.ts'
+import { isValidApiKey, isValidAwb } from '../server/tms/request-values.ts'
+import { readNdrJson } from '../server/tms/read-json.ts'
+import { classifyLookup } from '../server/tms/client.ts'
 
-const origin = 'https://d2fx6o52qv8n2b.cloudfront.net'
 const recordFields = ['data', 'items', 'events', 'results', 'ndrs', 'ndr', 'records', 'record', 'shipments', 'shipment']
 
 // Candidate schema names only. Unknown keys may contain customer data.
@@ -35,12 +36,6 @@ function describe(value) {
   return { type: 'object', fields }
 }
 
-// The exact provider grammar is unverified. Only use bounded identifier tokens.
-function awbText(value) {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
-  if (typeof value === 'string' && value === value.trim() && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)) return value
-}
-
 function* awbs(value) {
   if (Array.isArray(value)) {
     for (const item of value) yield* awbs(item)
@@ -49,8 +44,7 @@ function* awbs(value) {
   if (value === null || typeof value !== 'object') return
 
   if (Object.hasOwn(value, 'awb')) {
-    const awb = awbText(value.awb)
-    if (awb !== undefined) yield awb
+    if (isValidAwb(value.awb)) yield value.awb
   }
   for (const name of recordFields) {
     if (Object.hasOwn(value, name)) yield* awbs(value[name])
@@ -58,28 +52,21 @@ function* awbs(value) {
 }
 
 export async function inspectTms(apiKey, request = fetch, report = line => console.log(JSON.stringify(line))) {
-  if (!isValidApiKey(apiKey)) return 1
+  if (!isValidApiKey(apiKey)) {
+    report({ status: 'invalid_credential' })
+    return 1
+  }
 
   async function read(params) {
-    const url = new URL('/v1/ndr', origin)
-    url.search = new URLSearchParams(params).toString()
-    const response = await request(url, {
-      method: 'GET', headers: { Authorization: 'Bearer ' + apiKey },
-      redirect: 'error', signal: AbortSignal.timeout(5000),
-    })
-    report({ http_status: response.status })
-    if (response.status === 429 && !response.redirected) {
-      const seconds = retryAfterSeconds(response.headers.get('Retry-After'))
-      if (seconds !== undefined) report({ retry_after_seconds: seconds })
-    }
-    if (!response.ok || response.redirected) {
-      void response.body?.cancel().catch(() => {})
+    const result = await readNdrJson(request, apiKey, params, 5000)
+    if (result.status !== undefined) report({ http_status: result.status })
+    if (result.retryAfterSeconds !== undefined) report({ retry_after_seconds: result.retryAfterSeconds })
+    if (result.kind !== 'ok') {
+      if (result.kind !== 'http_failure') report({ status: result.kind })
       throw new Error()
     }
-
-    const body = await response.json()
-    report({ schema: describe(body) })
-    return body
+    report({ schema: describe(result.body) })
+    return result.body
   }
 
   try {
@@ -91,8 +78,9 @@ export async function inspectTms(apiKey, request = fetch, report = line => conso
     }
 
     const filtered = await read({ awb })
-    const matching = awbs(filtered).some(value => value === awb)
-    report({ matching_awb: matching })
+    const present = Array.isArray(filtered?.data) && filtered.data.some(record => record?.awb === awb)
+    const matching = classifyLookup(filtered, awb).kind === 'found'
+    report({ contains_awb: present, matching_awb: matching })
     return matching ? 0 : 1
   } catch {
     // The status, when available, has already been reported. Exceptions may contain PII.

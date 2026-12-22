@@ -5,7 +5,7 @@ export function isValidApiKey(value: unknown): value is string {
 
 export function isValidAwb(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 128
-    && value.trim() === value && !/[\x00-\x1f\x7f]/.test(value)
+    && value.trim() === value && !/[\x00-\x1f\x7f-\x9f]/.test(value)
     // URLSearchParams replaces lone surrogates. Require the original identity to survive encoding.
     && new URLSearchParams({ awb: value }).get('awb') === value
 }

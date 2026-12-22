@@ -38,17 +38,17 @@ describe('manual typed TMS verification', () => {
 
   it.each([204, 302, 401, 500])('preserves sample HTTP %i without reading the error body or looking up an AWB', async status => {
     const response = new Response(status === 204 ? null : pii, { status })
-    const readBody = vi.spyOn(response, 'json')
+    const readBody = response.body && vi.spyOn(response.body, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
     expect(await verifyTms(apiKey, request)).toEqual({ sample_http_status: status, sample_status: 'http_failure', ...skipped })
-    expect(readBody).not.toHaveBeenCalled()
+    if (readBody) expect(readBody).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it('rejects a redirected sample with HTTP 200', async () => {
     const response = sample()
     vi.spyOn(response, 'redirected', 'get').mockReturnValue(true)
-    const readBody = vi.spyOn(response, 'json')
+    const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
     expect(await verifyTms(apiKey, request)).toEqual({ sample_http_status: 200, sample_status: 'http_failure', ...skipped })
     expect(readBody).not.toHaveBeenCalled()
@@ -68,32 +68,32 @@ describe('manual typed TMS verification', () => {
   })
 
   it('reports sample body stream failures as unavailable', async () => {
-    const response = new Response()
-    vi.spyOn(response, 'json').mockRejectedValueOnce(new TypeError(pii))
+    const response = new Response(new ReadableStream({ start(controller) { controller.error(new TypeError(pii)) } }))
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
     expect(await verifyTms(apiKey, request)).toEqual({ sample_http_status: 200, sample_status: 'unavailable', ...skipped })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it.each(['fetch', 'body'])('reports a sample timeout during %s', async stage => {
-    const controller = new AbortController()
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(controller.signal)
+    vi.useFakeTimers()
     try {
-      const abort = async () => {
-        controller.abort()
-        throw new DOMException('Synthetic timeout', 'AbortError')
-      }
-      const response = sample()
-      vi.spyOn(response, 'json').mockImplementationOnce(abort)
-      const request = vi.fn<typeof fetch>().mockImplementationOnce(async () => stage === 'body' ? response : abort())
-      const result = await verifyTms(apiKey, request)
+      const cancel = vi.fn()
+      const response = new Response(new ReadableStream({ cancel }))
+      const request = vi.fn<typeof fetch>().mockImplementation(() => stage === 'body'
+        ? Promise.resolve(response) : new Promise(resolve => setTimeout(resolve, 5001, response)))
+      const pending = verifyTms(apiKey, request)
+      await vi.advanceTimersByTimeAsync(5000)
+      const result = await pending
       expect(result).toEqual({
         ...(stage === 'body' ? { sample_http_status: 200 } : {}), sample_status: 'timeout', ...skipped,
       })
-      expect(timeout).toHaveBeenCalledWith(5000)
+      expect(request.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(cancel).toHaveBeenCalledOnce()
       expect(request).toHaveBeenCalledTimes(1)
+      expect(result.sample_status).toBe('timeout')
     } finally {
-      timeout.mockRestore()
+      vi.useRealTimers()
     }
   })
 
@@ -103,7 +103,7 @@ describe('manual typed TMS verification', () => {
     expect(request).toHaveBeenCalledTimes(1)
   })
 
-  it.each([12345, '', ' 00012345', '000\x0012345', '000\x7f12345', '000\uD80012345'])('rejects an invalid sample AWB before making a lookup', async invalidAwb => {
+  it.each([12345, '0\x851', '', ' 00012345', '000\x0012345', '000\x7f12345', '000\uD80012345'])('rejects an invalid sample AWB before making a lookup', async invalidAwb => {
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: [{ awb: invalidAwb }] }))
     expect(await verifyTms(apiKey, request)).toEqual({ sample_http_status: 200, sample_status: 'malformed_response', ...skipped })
     expect(request).toHaveBeenCalledTimes(1)
@@ -160,7 +160,7 @@ describe('manual typed TMS verification', () => {
     const headers = new Headers()
     if (header !== null) headers.set('Retry-After', header)
     const response = new Response(pii, { status: 429, headers })
-    const readBody = vi.spyOn(response, 'json')
+    const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
     expect(await verifyTms(apiKey, request)).toEqual({
       sample_http_status: 429, sample_status: 'http_failure', ...skipped,
@@ -176,7 +176,7 @@ describe('manual typed TMS verification', () => {
     const headers = new Headers()
     if (header !== null) headers.set('Retry-After', header)
     const response = new Response(pii, { status: 429, headers })
-    const readBody = vi.spyOn(response, 'json')
+    const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(sample()).mockResolvedValueOnce(response)
     expect(await verifyTms(apiKey, request)).toEqual({
       sample_http_status: 200, sample_status: 'found', awb_found: true,
@@ -186,4 +186,28 @@ describe('manual typed TMS verification', () => {
     expect(readBody).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledTimes(2)
   })
+})
+
+it('rejects oversized valid sample JSON before lookup', async () => {
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: [{ awb }], pad: 'x'.repeat(2097152) }))
+  expect(await verifyTms(apiKey, request)).toEqual({ sample_http_status: 200, sample_status: 'malformed_response', ...skipped })
+  expect(request).toHaveBeenCalledOnce()
+})
+
+it.each([
+  ['not_found', filtered()], ['unavailable', new Response(null, { status: 503 })],
+  ['malformed_response', new Response('{')], ['request_rejected', new Response(null, { status: 422 })],
+  ['timeout', null],
+] as const)('reports lookup %s without claiming verification', async (kind, response) => {
+  vi.useFakeTimers()
+  try {
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(sample())
+      .mockImplementationOnce(() => response ? Promise.resolve(response) : new Promise(() => {}))
+    const pending = verifyTms(apiKey, request)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(await pending).toMatchObject({ lookup_status: kind, matching_awb: false, required_fields_valid: false })
+    expect(request).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.useRealTimers()
+  }
 })

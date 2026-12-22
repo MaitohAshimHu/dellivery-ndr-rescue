@@ -1,8 +1,8 @@
 import { ndrEnvelope } from './contracts.ts'
 import type { NdrRecord } from './contracts.ts'
-import { isValidApiKey, isValidAwb, retryAfterSeconds } from './request-values.ts'
+import { isValidApiKey, isValidAwb } from './request-values.ts'
+import { readNdrJson } from './read-json.ts'
 
-const sandboxOrigin = 'https://d2fx6o52qv8n2b.cloudfront.net'
 const maxTimeoutMs = 4000
 
 export type LookupResult =
@@ -26,39 +26,7 @@ export interface TmsClient {
   }): Promise<LookupResult>
 }
 
-async function readNdr(
-  request: typeof fetch, url: URL, apiKey: string, awb: string, signal: AbortSignal,
-): Promise<LookupResult> {
-  const response = await request(url, {
-    method: 'GET', headers: { Authorization: `Bearer ${apiKey}` },
-    redirect: 'error', signal,
-  })
-
-  if (signal.aborted || response.status !== 200 || response.redirected) {
-    // Release an unused response without reading or retaining its error body.
-    void response.body?.cancel().catch(() => {})
-    if (signal.aborted) return { kind: 'timeout' }
-    if (response.redirected || response.status === 0 || response.status >= 500
-      || (response.status >= 300 && response.status < 400)) return { kind: 'unavailable' }
-    if (response.status === 401 || response.status === 403) return { kind: 'authentication' }
-    if (response.status === 429) {
-      const seconds = retryAfterSeconds(response.headers.get('Retry-After'))
-      return seconds === undefined ? { kind: 'rate_limit' } : { kind: 'rate_limit', retryAfterSeconds: seconds }
-    }
-    // 404 semantics are unverified. Only an explicitly complete empty 200 is not_found.
-    if (response.status >= 400 && response.status < 500) return { kind: 'request_rejected', httpStatus: response.status }
-    return { kind: 'malformed_response' }
-  }
-
-  let body: unknown
-  try {
-    body = await response.json()
-  } catch (error) {
-    if (signal.aborted) return { kind: 'timeout' }
-    return error instanceof SyntaxError ? { kind: 'malformed_response' } : { kind: 'unavailable' }
-  }
-  if (signal.aborted) return { kind: 'timeout' }
-
+export function classifyLookup(body: unknown, awb: string): LookupResult {
   const parsed = ndrEnvelope.safeParse(body)
   if (!parsed.success) return { kind: 'malformed_response' }
   const { data, next_page, page } = parsed.data
@@ -79,25 +47,19 @@ export function createTmsClient(options: { fetch?: typeof fetch } = {}): TmsClie
       if (!isValidAwb(awb)) return { kind: 'invalid_input' }
       if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maxTimeoutMs) return { kind: 'invalid_input' }
 
-      const url = new URL('/v1/ndr', sandboxOrigin)
-      url.search = new URLSearchParams({ awb }).toString()
-
-      const controller = new AbortController()
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const deadline = new Promise<LookupResult>(resolve => {
-        timer = setTimeout(() => {
-          controller.abort()
-          resolve({ kind: 'timeout' })
-        }, timeoutMs)
-      })
-
-      try {
-        return await Promise.race([readNdr(request, url, apiKey, awb, controller.signal), deadline])
-      } catch {
-        return controller.signal.aborted ? { kind: 'timeout' } : { kind: 'unavailable' }
-      } finally {
-        clearTimeout(timer)
+      const response = await readNdrJson(request, apiKey, { awb }, timeoutMs)
+      if (response.kind === 'ok') return classifyLookup(response.body, awb)
+      if (response.kind !== 'http_failure') return { kind: response.kind }
+      if (response.redirected || response.status === 0 || response.status >= 500
+        || (response.status >= 300 && response.status < 400)) return { kind: 'unavailable' }
+      if (response.status === 401 || response.status === 403) return { kind: 'authentication' }
+      if (response.status === 429) {
+        const seconds = response.retryAfterSeconds
+        return seconds === undefined ? { kind: 'rate_limit' } : { kind: 'rate_limit', retryAfterSeconds: seconds }
       }
+      // 404 semantics are unverified. Only an explicitly complete empty 200 is not_found.
+      if (response.status >= 400 && response.status < 500) return { kind: 'request_rejected', httpStatus: response.status }
+      return { kind: 'malformed_response' }
     },
   }
 }

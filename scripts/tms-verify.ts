@@ -1,8 +1,9 @@
 import { pathToFileURL } from 'node:url'
+import { readNdrJson } from '../server/tms/read-json.ts'
 import { z } from 'zod'
 import { createTmsClient } from '../server/tms/client.ts'
 import type { LookupResult } from '../server/tms/client.ts'
-import { isValidApiKey, isValidAwb, retryAfterSeconds } from '../server/tms/request-values.ts'
+import { isValidApiKey, isValidAwb } from '../server/tms/request-values.ts'
 
 const sampleEnvelope = z.object({
   data: z.array(z.object({ awb: z.string().refine(isValidAwb) })).max(1),
@@ -27,39 +28,18 @@ export async function verifyTms(apiKey: string | undefined, request: typeof fetc
   if (!isValidApiKey(apiKey)) return summary
 
   summary.sample_status = 'unavailable'
-  const signal = AbortSignal.timeout(5000)
   try {
-    const url = new URL('/v1/ndr', 'https://d2fx6o52qv8n2b.cloudfront.net')
-    url.search = new URLSearchParams({ status: 'open', per_page: '1' }).toString()
-    const response = await request(url, {
-      method: 'GET', headers: { Authorization: `Bearer ${apiKey}` },
-      redirect: 'error', signal,
-    })
-    summary.sample_http_status = response.status
-    if (signal.aborted || response.status !== 200 || response.redirected) {
-      void response.body?.cancel().catch(() => {})
-      summary.sample_status = signal.aborted ? 'timeout' : 'http_failure'
-      if (!signal.aborted && !response.redirected && response.status === 429) {
-        const seconds = retryAfterSeconds(response.headers.get('Retry-After'))
-        if (seconds !== undefined) summary.retry_after_seconds = seconds
+    const response = await readNdrJson(request, apiKey, { status: 'open', per_page: '1' }, 5000)
+    if (response.status !== undefined) summary.sample_http_status = response.status
+    if (response.kind !== 'ok') {
+      summary.sample_status = response.kind
+      if (response.kind === 'http_failure' && response.retryAfterSeconds !== undefined) {
+        summary.retry_after_seconds = response.retryAfterSeconds
       }
       return summary
     }
 
-    let body: unknown
-    try {
-      body = await response.json()
-    } catch (error) {
-      if (signal.aborted) summary.sample_status = 'timeout'
-      else summary.sample_status = error instanceof SyntaxError ? 'malformed_response' : 'unavailable'
-      return summary
-    }
-    if (signal.aborted) {
-      summary.sample_status = 'timeout'
-      return summary
-    }
-
-    const sample = sampleEnvelope.safeParse(body)
+    const sample = sampleEnvelope.safeParse(response.body)
     if (!sample.success) {
       summary.sample_status = 'malformed_response'
       return summary
@@ -85,7 +65,6 @@ export async function verifyTms(apiKey: string | undefined, request: typeof fetc
     }
   } catch {
     // Preserve a safe status only; thrown errors can contain URLs and PII.
-    if (summary.sample_status === 'unavailable' && signal.aborted) summary.sample_status = 'timeout'
   }
   return summary
 }
