@@ -3,17 +3,24 @@ import { retryAfterSeconds } from './request-values.ts'
 // Local decoded body budget: 50 records at 32 KiB each plus 448 KiB of headroom.
 export const maxResponseBytes = 2 * 1024 * 1024
 
-type ReadResult = { status?: number } & (
+export type ReadResult = { status?: number } & (
   | { kind: 'ok'; body: unknown }
   | { kind: 'http_failure'; status: number; redirected: boolean; retryAfterSeconds?: number }
-  | { kind: 'timeout' | 'unavailable' | 'malformed_response' }
+  | { kind: 'timeout' | 'cancelled' | 'unavailable' | 'malformed_response' }
 )
 
-async function consume(response: Response, signal: AbortSignal): Promise<ReadResult> {
+interface ReadAttemptOptions {
+  signal?: AbortSignal
+  onResponseSettled?: () => void
+  onRateLimit?: (seconds: number | undefined) => void
+}
+
+async function consume(response: Response, signal: AbortSignal, onRateLimit?: ReadAttemptOptions['onRateLimit']): Promise<ReadResult> {
   const { status, redirected } = response
   if (signal.aborted || status !== 200 || redirected) {
     void response.body?.cancel().catch(() => {})
     const seconds = status === 429 && !redirected ? retryAfterSeconds(response.headers.get('Retry-After')) : undefined
+    if (status === 429 && !redirected) onRateLimit?.(seconds)
     return { kind: 'http_failure', status, redirected, retryAfterSeconds: seconds }
   }
 
@@ -56,30 +63,45 @@ async function consume(response: Response, signal: AbortSignal): Promise<ReadRes
 // One deadline covers headers and body even if the transport ignores abort.
 export async function readNdrJson(
   request: typeof fetch, apiKey: string, params: Record<string, string>, timeoutMs: number,
+  options: ReadAttemptOptions = {},
 ): Promise<ReadResult> {
+  if (options.signal?.aborted) {
+    options.onResponseSettled?.()
+    return { kind: 'cancelled' }
+  }
   const url = new URL('/v1/ndr', 'https://d2fx6o52qv8n2b.cloudfront.net')
   url.search = new URLSearchParams(params).toString()
   const controller = new AbortController()
   let status: number | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<ReadResult>(resolve => {
-    timer = setTimeout(() => {
-      resolve({ kind: 'timeout', status })
-      controller.abort()
-    }, timeoutMs)
-  })
-  try {
-    const result = request(url, {
-      method: 'GET', headers: { Authorization: 'Bearer ' + apiKey },
-      redirect: 'error', signal: controller.signal,
-    }).then(response => {
+  let finish: (result: ReadResult) => void
+  const deadline = new Promise<ReadResult>(resolve => { finish = resolve })
+  const stop = (kind: 'timeout' | 'cancelled') => {
+    finish({ kind, status })
+    controller.abort()
+  }
+  const cancel = () => stop('cancelled')
+  const timer = setTimeout(() => stop('timeout'), timeoutMs)
+  options.signal?.addEventListener('abort', cancel, { once: true })
+  async function fetchAndConsume(): Promise<ReadResult> {
+    try {
+      const response = await request(url, {
+        method: 'GET', headers: { Authorization: 'Bearer ' + apiKey },
+        redirect: 'error', signal: controller.signal,
+      })
       status = response.status
-      return consume(response, controller.signal)
-    })
-    return await Promise.race([result, deadline])
+      return consume(response, controller.signal, options.onRateLimit)
+    } finally {
+      // A timeout can win the race before fetch returns its headers.
+      options.onResponseSettled?.()
+    }
+  }
+
+  try {
+    return await Promise.race([fetchAndConsume(), deadline])
   } catch {
     return { kind: 'unavailable', status }
   } finally {
     clearTimeout(timer)
+    options.signal?.removeEventListener('abort', cancel)
   }
 }

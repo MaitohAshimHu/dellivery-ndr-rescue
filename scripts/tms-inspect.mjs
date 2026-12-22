@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url'
 import { isValidApiKey, isValidAwb } from '../server/tms/request-values.ts'
-import { readNdrJson } from '../server/tms/read-json.ts'
+import { sharedTmsReliability } from '../server/tms/reliability.ts'
 import { classifyLookup } from '../server/tms/client.ts'
 
 const recordFields = ['data', 'items', 'events', 'results', 'ndrs', 'ndr', 'records', 'record', 'shipments', 'shipment']
@@ -51,14 +51,14 @@ function* awbs(value) {
   }
 }
 
-export async function inspectTms(apiKey, request = fetch, report = line => console.log(JSON.stringify(line))) {
+export async function inspectTms(apiKey, request = fetch, report = line => console.log(JSON.stringify(line)), reliability = sharedTmsReliability) {
   if (!isValidApiKey(apiKey)) {
     report({ status: 'invalid_credential' })
     return 1
   }
 
   async function read(params) {
-    const result = await readNdrJson(request, apiKey, params, 5000)
+    const result = await reliability.read(request, apiKey, params, { deadlineMs: Date.now() + 5000, maxAttempts: 1 })
     if (result.status !== undefined) report({ http_status: result.status })
     if (result.retryAfterSeconds !== undefined) report({ retry_after_seconds: result.retryAfterSeconds })
     if (result.kind !== 'ok') {

@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url'
-import { readNdrJson } from '../server/tms/read-json.ts'
+import { sharedTmsReliability } from '../server/tms/reliability.ts'
+import type { TmsReliability } from '../server/tms/reliability.ts'
 import { z } from 'zod'
 import { createTmsClient } from '../server/tms/client.ts'
 import type { LookupResult } from '../server/tms/client.ts'
@@ -11,7 +12,7 @@ const sampleEnvelope = z.object({
 
 interface VerificationSummary {
   sample_http_status?: number
-  sample_status: 'invalid_credential' | 'unavailable' | 'timeout' | 'http_failure' | 'malformed_response' | 'not_found' | 'found'
+  sample_status: 'invalid_credential' | 'invalid_input' | 'unavailable' | 'timeout' | 'cancelled' | 'rate_limit' | 'http_failure' | 'malformed_response' | 'not_found' | 'found'
   awb_found: boolean
   lookup_status: LookupResult['kind'] | 'not_attempted'
   matching_awb: boolean
@@ -20,7 +21,9 @@ interface VerificationSummary {
 }
 
 // Manual only. The summary contains no response fields or raw exceptions.
-export async function verifyTms(apiKey: string | undefined, request: typeof fetch = fetch): Promise<VerificationSummary> {
+export async function verifyTms(
+  apiKey: string | undefined, request: typeof fetch = fetch, reliability: TmsReliability = sharedTmsReliability,
+): Promise<VerificationSummary> {
   const summary: VerificationSummary = {
     sample_status: 'invalid_credential', awb_found: false,
     lookup_status: 'not_attempted', matching_awb: false, required_fields_valid: false,
@@ -29,11 +32,13 @@ export async function verifyTms(apiKey: string | undefined, request: typeof fetc
 
   summary.sample_status = 'unavailable'
   try {
-    const response = await readNdrJson(request, apiKey, { status: 'open', per_page: '1' }, 5000)
+    const response = await reliability.read(request, apiKey, { status: 'open', per_page: '1' }, {
+      deadlineMs: Date.now() + 5000, maxAttempts: 1,
+    })
     if (response.status !== undefined) summary.sample_http_status = response.status
     if (response.kind !== 'ok') {
       summary.sample_status = response.kind
-      if (response.kind === 'http_failure' && response.retryAfterSeconds !== undefined) {
+      if ((response.kind === 'http_failure' || response.kind === 'rate_limit') && response.retryAfterSeconds !== undefined) {
         summary.retry_after_seconds = response.retryAfterSeconds
       }
       return summary
@@ -53,7 +58,7 @@ export async function verifyTms(apiKey: string | undefined, request: typeof fetc
     summary.awb_found = true
 
     summary.lookup_status = 'unavailable'
-    const result = await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })
+    const result = await createTmsClient({ fetch: request, reliability, maxAttempts: 1 }).lookupNdr({ apiKey, awb })
     summary.lookup_status = result.kind
     if (result.kind === 'rate_limit' && result.retryAfterSeconds !== undefined) {
       summary.retry_after_seconds = result.retryAfterSeconds

@@ -33,14 +33,15 @@ Build a delivery recovery system that can:
 |---|---|
 | Local preview | Implemented and locally tested. Server-side IST date and slot validation and the health endpoint are available. |
 | Database foundation | Initial NDR event migration and connection configuration are implemented. Application persistence is planned. |
-| Read-only TMS AWB reader | Implemented and tested with synthetic responses. A valid lookup performs one credential-scoped GET with a four-second maximum deadline, a 2 MiB streamed body limit, exact AWB matching and runtime response validation. |
-| Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes and distinguishes AWB presence from a unique, complete typed match. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals. |
+| Read-only TMS AWB reader | Implemented and tested with synthetic responses. A valid lookup uses credential-scoped GETs with a shared rolling quota, deadline-aware read retries, a four-second attempt cap, a 2 MiB streamed body limit, exact AWB matching and runtime response validation. |
+| TMS reliability | Locally tested in-process admission of 30 attempts/minute per credential, with background admission capped at 24 total attempts and six slots reserved for interactive calls. Up to three read attempts, shared 429 cooldown and cancellation. |
+| Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes and distinguishes AWB presence from a unique, complete typed match. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals and use one attempt per diagnostic GET within the shared process quota. |
 | Sandbox contract | Developer reported HTTP 200 and top-level fields `data`, `next_page`, `page`, `total`. Nested field types, filtered lookup behaviour and actual tenant isolation remain unverified. |
-| Remaining integration | Planned. Full M2, evaluator routes, conversation persistence, Gemini integration, pagination, automatic retries and reliable shipment write-back remain outstanding. |
+| Remaining integration | Planned. Full M2, evaluator routes, conversation persistence, Gemini integration, pagination, cross-process quota coordination and durable shipment write-back remain outstanding. |
 | Hosted preview | Heroku eligibility, credit activation and expiry, deployment and fresh-browser verification are pending. |
 
-**Local verification (22 Dec 2026, Node 24.24.0)** — 178 focused TMS
-tests, 189 total tests, strict type checking, production build and
+**Local verification (23 Dec 2026, Node 24.24.0)** — 241 focused TMS
+tests, 252 total tests, strict type checking, production build and
 loopback production smoke passed. TMS test responses were synthetic.
 See the [Foundation](docs/phases/01-foundation.md) and
 [TMS integration](docs/phases/02-tms.md) checklists.
@@ -84,7 +85,7 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] Preliminary requirements analysis
 - [x] Initial architecture proposal
 - [x] Development and testing environment
-- [x] Read-only AWB reader and manual verification tools (locally tested)
+- [x] Read-only AWB reader, shared in-process reliability and manual verification tools (locally tested)
 - [ ] TMS integration and event ingestion
 - [ ] Conversation orchestration
 - [ ] Multilingual intent extraction
@@ -140,3 +141,5 @@ as development progresses.
 | 22 Dec 2026 | Codex | Evaluated independent AWB reader findings, added synthetic regression tests, bounded request validation, verifier failure summaries and local verification (160 tests, typecheck, build and smoke) |
 | 22 Dec 2026 | Codex | Reconciled public documentation with source, tests and the developer-reported sandbox observation, and repeated local checks and production smoke |
 | 22 Dec 2026 | Codex | Reproduced read-only TMS review findings, bounded streamed JSON and manual deadlines, unified AWB checks and verified 189 synthetic/local tests, build and loopback smoke |
+| 23 Dec 2026 | Codex | Added 46 synthetic TMS reliability tests, shared rolling quotas, read retries, deadline and cancellation handling, and verified 235 tests, strict typecheck, build and loopback smoke |
+| 23 Dec 2026 | Codex | Reproduced external review findings, isolated late 429 cooldowns, corrected deadline handling and probe diagnostics, and added 17 synthetic cases. Verified 252 tests, strict typecheck, build and loopback smoke. |

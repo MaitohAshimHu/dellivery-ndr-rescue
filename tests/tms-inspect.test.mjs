@@ -1,6 +1,10 @@
 import { expect, it, vi } from 'vitest'
-import { inspectTms } from '../scripts/tms-inspect.mjs'
-import { probeTms } from '../scripts/tms-probe.mjs'
+import { inspectTms as inspect } from '../scripts/tms-inspect.mjs'
+import { probeTms as probe } from '../scripts/tms-probe.mjs'
+import { createTmsReliability } from '../server/tms/reliability.ts'
+
+const inspectTms = (key, request, report) => inspect(key, request, report, createTmsReliability())
+const probeTms = (key, request, report) => probe(key, request, report, createTmsReliability())
 
 const key = 'SYNTHETIC_KEY'
 const awb = 'SYNTHETIC_AWB'
@@ -241,10 +245,10 @@ it.each(['fetch', 'body', 'filtered'])('times out during %s and releases late bo
     const request = vi.fn()
     if (stage === 'filtered') request.mockResolvedValueOnce(json({ data: [{ awb }] }))
     request.mockImplementationOnce(() => stage === 'body'
-      ? Promise.resolve(response) : new Promise(resolve => setTimeout(resolve, 5001, response)))
+      ? Promise.resolve(response) : new Promise(resolve => setTimeout(resolve, 4001, response)))
     const report = vi.fn()
     const pending = inspectTms(key, request, report)
-    await vi.advanceTimersByTimeAsync(4999)
+    await vi.advanceTimersByTimeAsync(3999)
     const signal = request.mock.calls.at(-1)[1].signal
     expect(signal.aborted).toBe(false)
     await vi.advanceTimersByTimeAsync(1)
@@ -270,4 +274,26 @@ it.each([inspectTms, probeTms])('cancels oversized manual reads before reporting
   expect(await run(key, async () => response, report)).toBe(1)
   expect(cancel).toHaveBeenCalledOnce()
   expect(JSON.stringify(report.mock.calls)).toContain('malformed_response')
+})
+
+it('reports a safe retry interval for locally deferred probe and inspector reads', async () => {
+  const reliability = createTmsReliability({ now: () => 0 })
+  const request = vi.fn().mockImplementation(async () => json({ data: [] }))
+  await Promise.all(Array.from({ length: 30 }, () => reliability.read(request, key, { status: 'open' })))
+  const report = vi.fn()
+  expect(await inspect(key, request, report, reliability)).toBe(1)
+  expect(report.mock.calls).toEqual([[{ retry_after_seconds: 60 }], [{ status: 'rate_limit' }]])
+  report.mockClear()
+  expect(await probe(key, request, report, reliability)).toBe(1)
+  expect(report.mock.calls).toEqual([['rate_limit'], ['retry_after_seconds', 60]])
+  expect(request).toHaveBeenCalledTimes(30)
+})
+
+it('reports only validated retry seconds on a provider probe deferral', async () => {
+  const request = vi.fn().mockResolvedValue(new Response('SYNTHETIC_PRIVATE', {
+    status: 429, headers: { 'Retry-After': '15' },
+  }))
+  const report = vi.fn()
+  expect(await probeTms(key, request, report)).toBe(1)
+  expect(report.mock.calls).toEqual([['HTTP', 429], ['http_failure'], ['retry_after_seconds', 15]])
 })

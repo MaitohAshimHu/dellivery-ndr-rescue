@@ -62,8 +62,8 @@ flowchart TD
 
 ### Implemented read-only TMS boundary
 
-For a valid lookup, the server-side TMS client performs one AWB-filtered `GET /v1/ndr`
-on the fixed sandbox origin with the supplied credential in the
+For a valid lookup, the server-side TMS client uses AWB-filtered `GET /v1/ndr`
+requests on the fixed sandbox origin with the supplied credential in the
 Authorization header. Redirects are rejected. Injecting `fetch` lets tests
 simulate responses, timeouts, and distinct credentials without accessing
 the provider. Zod validates untrusted JSON at runtime and projects the
@@ -71,10 +71,54 @@ record fields used by the reader, since TypeScript types are erased at runtime.
 
 The reader requires HTTP 200, a valid envelope and an exact string AWB
 match for a successful lookup. Empty complete results, ambiguous results,
-identity mismatches and failures have distinct outcomes. A four-second
-maximum deadline covers the request and body read. HTTP 429 returns a
-validated retry interval when available. Retry scheduling, paginated
-ingestion and write-back are future work.
+identity mismatches and failures have distinct outcomes. Each attempt has a
+four-second maximum deadline and a 2 MiB streamed body limit. The reader
+defaults to a four-second total operation budget and three total attempts.
+A caller can pass an absolute Unix millisecond deadline via `deadlineMs`
+and an abort signal. The operation converts the deadline once to a monotonic
+elapsed budget covering admission waits, backoff, fetch and body consumption.
+At or beyond the deadline the read returns `timeout`, including when a 429
+arrives. The limiter still honors the cooldown from those headers.
+
+`server/tms/reliability.ts` coordinates reads through the shared
+`AttemptLimiter` boundary in `server/tms/rate-limiter.ts`. Admission reserves
+one attempt immediately before dispatch, including retries and failed requests.
+The slot stays charged if the final pre-dispatch check finds cancellation
+or an expired deadline.
+A credential can use 30 attempts per rolling 60 seconds. Background admission
+stops once total usage reaches 24 so six slots are available to interactive
+traffic. Waiters recheck admission without reserving future slots. An
+ineligible request waits only when its deadline allows it, otherwise it
+returns a typed rate-limit result with the estimated retry interval.
+
+Transport failures, timeouts and HTTP 500, 502, 503 and 504 can retry with
+exponential jittered backoff (300 ms base, factor between 0.5 and 1.5).
+A 429 updates the credential-wide cooldown when response headers arrive.
+Valid Retry-After seconds and HTTP dates are honored without shortening.
+Missing or invalid metadata uses bounded jittered backoff. Ordinary
+4xx responses and invalid successful-response schemas terminate the operation.
+Cancellation clears its pending wait or aborts the active fetch and discards
+late response bodies. The manual tools retain one attempt per diagnostic GET.
+
+The limiter is scoped to one process and uses process-private HMAC-SHA256
+credential fingerprints and monotonic timestamps. Expired windows are
+reclaimed on access. The limiter holds up to 4,096 active windows with up
+to 30 attempts each. If fetch ignores abort and outlives the rolling window,
+a separate table holds up to 4,096 fingerprints awaiting headers or serving
+a late cooldown. Each late 429 affects its originating credential. When
+both tables fill, outstanding requests retain their slots until capacity
+frees up. A transport that never settles can therefore delay new admissions.
+Independent processes, including separately launched manual commands, have
+independent windows. Restarts lose window state and the fingerprint secret.
+Use the default shared reliability instance for application reads. Injected
+instances allow isolated tests and future coordinated state.
+
+For PostgreSQL coordination, adapt the limiter's atomic admission and cooldown
+operations to transactions keyed by a stable, protected credential fingerprint.
+Use a shared time source and account for asynchronous coordination in the
+operation deadline. Paginated ingestion, durable mutation idempotency,
+reconciliation and write-back remain pending. Mutation execution will use
+a separate path with the saved action and idempotency key.
 
 The developer reported HTTP 200 with envelope field names `data`,
 `next_page`, `page`, and `total`. The nested schema and provider tenant

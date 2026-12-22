@@ -1,9 +1,8 @@
 import { ndrEnvelope } from './contracts.ts'
 import type { NdrRecord } from './contracts.ts'
 import { isValidApiKey, isValidAwb } from './request-values.ts'
-import { readNdrJson } from './read-json.ts'
-
-const maxTimeoutMs = 4000
+import { maxAttemptTimeoutMs, sharedTmsReliability } from './reliability.ts'
+import type { OperationOptions, TmsReliability } from './reliability.ts'
 
 export type LookupResult =
   | { kind: 'found'; ndr: NdrRecord }
@@ -16,14 +15,11 @@ export type LookupResult =
   | { kind: 'unavailable' }
   | { kind: 'malformed_response' }
   | { kind: 'timeout' }
+  | { kind: 'cancelled' }
   | { kind: 'request_rejected'; httpStatus: number }
 
 export interface TmsClient {
-  lookupNdr(input: {
-    apiKey: string
-    awb: string
-    timeoutMs?: number
-  }): Promise<LookupResult>
+  lookupNdr(input: OperationOptions & { apiKey: string; awb: string }): Promise<LookupResult>
 }
 
 export function classifyLookup(body: unknown, awb: string): LookupResult {
@@ -36,19 +32,30 @@ export function classifyLookup(body: unknown, awb: string): LookupResult {
   return record === undefined ? { kind: 'not_found' } : { kind: 'found', ndr: record }
 }
 
-export function createTmsClient(options: { fetch?: typeof fetch } = {}): TmsClient {
+export function createTmsClient(options: {
+  fetch?: typeof fetch
+  reliability?: TmsReliability
+  maxAttempts?: 1 | 2 | 3
+} = {}): TmsClient {
   const request = options.fetch ?? fetch
+  const reliability = options.reliability ?? sharedTmsReliability
 
   // The supplied key scopes the read. No tenant identifier was observed in the
   // response, so actual cross-tenant isolation needs live verification.
   return {
-    async lookupNdr({ apiKey, awb, timeoutMs = maxTimeoutMs }): Promise<LookupResult> {
+    async lookupNdr({ apiKey, awb, timeoutMs = maxAttemptTimeoutMs, deadlineMs, priority, signal }): Promise<LookupResult> {
       if (!isValidApiKey(apiKey)) return { kind: 'authentication' }
       if (!isValidAwb(awb)) return { kind: 'invalid_input' }
-      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maxTimeoutMs) return { kind: 'invalid_input' }
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maxAttemptTimeoutMs) return { kind: 'invalid_input' }
 
-      const response = await readNdrJson(request, apiKey, { awb }, timeoutMs)
+      if (deadlineMs !== undefined && !Number.isFinite(deadlineMs)) return { kind: 'invalid_input' }
+      if (priority !== undefined && priority !== 'interactive' && priority !== 'background') return { kind: 'invalid_input' }
+
+      const response = await reliability.read(request, apiKey, { awb }, {
+        timeoutMs, deadlineMs, priority, signal, maxAttempts: options.maxAttempts,
+      })
       if (response.kind === 'ok') return classifyLookup(response.body, awb)
+      if (response.kind === 'rate_limit') return { kind: 'rate_limit', retryAfterSeconds: response.retryAfterSeconds }
       if (response.kind !== 'http_failure') return { kind: response.kind }
       if (response.redirected || response.status === 0 || response.status >= 500
         || (response.status >= 300 && response.status < 400)) return { kind: 'unavailable' }

@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createTmsClient } from '../server/tms/client.ts'
+import { createTmsReliability } from '../server/tms/reliability.ts'
+
+// These tests exercise one transport attempt and its classification.
+// Default retry behavior and shared state have dedicated reliability tests.
+function singleAttemptClient(options: { fetch?: typeof fetch }) {
+  return createTmsClient({ ...options, reliability: createTmsReliability(), maxAttempts: 1 })
+}
 
 const apiKey = 'SYNTHETIC_SECRET_KEY'
 const awb = '00012345'
@@ -29,7 +36,7 @@ function fakeResponse(body: unknown) {
 describe('TMS AWB lookup', () => {
   it('returns only the validated projection of an exact AWB match, even without per_page', async () => {
     const request = fakeResponse(envelope([record()]))
-    const client = createTmsClient({ fetch: request })
+    const client = singleAttemptClient({ fetch: request })
     expect(await client.lookupNdr({ apiKey, awb })).toEqual({ kind: 'found', ndr: {
       ndrId: 'ndr-synthetic', awb, brand: 'brand-synthetic', status: 'open',
       reasonCode: 'CUSTOMER_NOT_REACHABLE', attemptedAt: '2026-12-21T09:30:00+05:30',
@@ -51,7 +58,7 @@ describe('TMS AWB lookup', () => {
 
   it('reports a complete empty result without interpreting total as a filtered count', async () => {
     const request = fakeResponse(envelope([]))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'not_found' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'not_found' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
@@ -61,44 +68,44 @@ describe('TMS AWB lookup', () => {
     [record(), record({ awb: '00012346' })],
   ])('rejects any mismatching record without leaking its identity', async (...data) => {
     const request = fakeResponse(envelope(data))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'awb_mismatch' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'awb_mismatch' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it('reports ambiguous results even for duplicate exact matches', async () => {
     const request = fakeResponse(envelope([record(), record({ ndr_id: 'ndr-other' })]))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'ambiguous' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'ambiguous' })
   })
 
   it.each([[], [record()]])('fails safely when the result indicates another page', async (...data) => {
     const request = fakeResponse(envelope(data, { next_page: 2 }))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'ambiguous' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'ambiguous' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it('treats missing or invalid continuation metadata as malformed', async () => {
     for (const body of [{ data: [record()] }, envelope([record()], { next_page: '2' })]) {
       const request = fakeResponse(body)
-      expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
+      expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
     }
   })
 
   it('fails safely if the default lookup returns a later page even with no continuation', async () => {
     const request = fakeResponse(envelope([record()], { page: 2 }))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'ambiguous' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'ambiguous' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it('accepts a complete result without optional pagination counts', async () => {
     const request = fakeResponse({ data: [record()], next_page: null })
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toMatchObject({ kind: 'found', ndr: { awb } })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toMatchObject({ kind: 'found', ndr: { awb } })
   })
 
   it.each([401, 403])('classifies HTTP %i as authentication failure without fallback', async status => {
     const response = new Response(`${apiKey} ${pii}`, { status })
     const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'authentication' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'authentication' })
     expect(request).toHaveBeenCalledTimes(1)
     expect(readBody).not.toHaveBeenCalled()
   })
@@ -107,7 +114,7 @@ describe('TMS AWB lookup', () => {
     const response = new Response(pii, { status: 404 })
     const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'request_rejected', httpStatus: 404 })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'request_rejected', httpStatus: 404 })
     expect(readBody).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledTimes(1)
   })
@@ -116,7 +123,7 @@ describe('TMS AWB lookup', () => {
     const response = new Response(pii, { status })
     const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'request_rejected', httpStatus: status })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'request_rejected', httpStatus: status })
     expect(readBody).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledTimes(1)
   })
@@ -124,7 +131,7 @@ describe('TMS AWB lookup', () => {
   it('classifies HTTP 204 as a malformed response, since a lookup requires a 200 envelope', async () => {
     const response = new Response(null, { status: 204 })
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
     expect(response.body).toBeNull()
     expect(request).toHaveBeenCalledTimes(1)
   })
@@ -133,7 +140,7 @@ describe('TMS AWB lookup', () => {
     const response = new Response(pii, { status: 429, headers: { 'Retry-After': header } })
     const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: seconds })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: seconds })
     expect(readBody).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledTimes(1)
   })
@@ -144,7 +151,7 @@ describe('TMS AWB lookup', () => {
       const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, {
         status: 429, headers: { 'Retry-After': 'Tue, 22 Dec 2026 07:00:30 GMT' },
       }))
-      expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: 30 })
+      expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: 30 })
     } finally {
       now.mockRestore()
     }
@@ -156,7 +163,7 @@ describe('TMS AWB lookup', () => {
       const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, {
         status: 429, headers: { 'Retry-After': 'Tue, 22 Dec 2026 07:00:30 GMT' },
       }))
-      expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: 0 })
+      expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: 0 })
       expect(request).toHaveBeenCalledTimes(1)
     } finally {
       now.mockRestore()
@@ -167,7 +174,7 @@ describe('TMS AWB lookup', () => {
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, {
       status: 429, headers: { 'Retry-After': String(Number.MAX_SAFE_INTEGER) },
     }))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: Number.MAX_SAFE_INTEGER })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit', retryAfterSeconds: Number.MAX_SAFE_INTEGER })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
@@ -175,25 +182,25 @@ describe('TMS AWB lookup', () => {
     const headers = new Headers()
     if (header !== null) headers.set('Retry-After', header)
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 429, headers }))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'rate_limit' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it.each([500, 503])('classifies HTTP %i as unavailable, without retrying', async status => {
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(pii, { status }))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it('classifies invalid JSON without exposing the response text', async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(`${pii}{`))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
   })
 
   it('classifies body stream failures without exposing exception details', async () => {
     const response = new Response(new ReadableStream({ start(controller) { controller.error(new TypeError(pii)) } }))
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
@@ -201,7 +208,7 @@ describe('TMS AWB lookup', () => {
     const response = new Response(pii, { status: 403 })
     const cancel = vi.spyOn(response.body!, 'cancel').mockRejectedValueOnce(new Error(pii))
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'authentication' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'authentication' })
     expect(cancel).toHaveBeenCalledTimes(1)
   })
 
@@ -214,12 +221,12 @@ describe('TMS AWB lookup', () => {
     envelope([record({ attempted_at: '2026-12-21T09:30:00+99:99' })]),
   ])('rejects malformed response schema or invalid timestamp', async body => {
     const request = fakeResponse(body)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
   })
 
   it('classifies network failure without retrying', async () => {
     const request = vi.fn<typeof fetch>().mockRejectedValueOnce(new Error(`${apiKey} ${pii}`))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
@@ -227,7 +234,7 @@ describe('TMS AWB lookup', () => {
     vi.useFakeTimers()
     try {
       const request = vi.fn<typeof fetch>().mockImplementation(() => new Promise<Response>(() => {}))
-      const pending = createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })
+      const pending = singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })
       await vi.advanceTimersByTimeAsync(3999)
       expect(request.mock.calls[0]?.[1]?.signal?.aborted).toBe(false)
       await vi.advanceTimersByTimeAsync(1)
@@ -247,7 +254,7 @@ describe('TMS AWB lookup', () => {
         await new Promise(resolve => setTimeout(resolve, 15))
         return response
       })
-      const pending = createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb, timeoutMs: 20 })
+      const pending = singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb, timeoutMs: 20 })
       await vi.advanceTimersByTimeAsync(15)
       expect(response.body?.locked).toBe(true)
       await vi.advanceTimersByTimeAsync(5)
@@ -273,7 +280,7 @@ describe('TMS AWB lookup', () => {
         if (stage === 'fetch') return rejectOnAbort<Response>()
         return new Response(new ReadableStream({ pull: () => rejectOnAbort<void>() }))
       })
-      const pending = createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb, timeoutMs: 20 })
+      const pending = singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb, timeoutMs: 20 })
       await vi.advanceTimersByTimeAsync(20)
       expect(await pending).toEqual({ kind: 'timeout' })
       expect(rejected).not.toHaveBeenCalled()
@@ -287,19 +294,19 @@ describe('TMS AWB lookup', () => {
 
   it.each([0, -1, 1.5, NaN, Infinity, 4001])('rejects an invalid or excessive timeout before fetching', async timeoutMs => {
     const request = vi.fn<typeof fetch>()
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb, timeoutMs })).toEqual({ kind: 'invalid_input' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb, timeoutMs })).toEqual({ kind: 'invalid_input' })
     expect(request).not.toHaveBeenCalled()
   })
 
   it.each([undefined, null, {}, { preferred_language: null }, { preferred_language: '' }, { preferred_language: '  ' }])('normalizes absent or blank language to null', async customer => {
     const request = fakeResponse(envelope([record({ customer })]))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toMatchObject({ kind: 'found', ndr: { preferredLanguage: null } })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toMatchObject({ kind: 'found', ndr: { preferredLanguage: null } })
   })
 
   it('preserves exact AWB identity and encodes URL-reserved characters', async () => {
     const specialAwb = '0001+&awb=other?#/'
     const request = fakeResponse(envelope([record({ awb: specialAwb })]))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb: specialAwb })).toMatchObject({ kind: 'found', ndr: { awb: specialAwb } })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb: specialAwb })).toMatchObject({ kind: 'found', ndr: { awb: specialAwb } })
     const url = new URL(String(request.mock.calls[0]?.[0]))
     expect(url.origin).toBe(origin)
     expect([...url.searchParams]).toEqual([['awb', specialAwb]])
@@ -309,14 +316,14 @@ describe('TMS AWB lookup', () => {
 
   it('rejects a case-changed AWB', async () => {
     const request = fakeResponse(envelope([record({ awb: '000abc' })]))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb: '000ABC' })).toEqual({ kind: 'awb_mismatch' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb: '000ABC' })).toEqual({ kind: 'awb_mismatch' })
   })
 
   it('rejects redirects and never forwards credentials to another origin', async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, {
       status: 302, headers: { Location: 'https://other.invalid/' },
     }))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
     expect(request).toHaveBeenCalledTimes(1)
     expect(request.mock.calls[0]?.[1]?.redirect).toBe('error')
     expect(new URL(String(request.mock.calls[0]?.[0])).origin).toBe(origin)
@@ -324,7 +331,7 @@ describe('TMS AWB lookup', () => {
 
   it('handles the fetch rejection caused by redirect: error', async () => {
     const request = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError('Synthetic redirect'))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
     expect(request).toHaveBeenCalledTimes(1)
     expect(request.mock.calls[0]?.[1]?.redirect).toBe('error')
   })
@@ -334,39 +341,39 @@ describe('TMS AWB lookup', () => {
     vi.spyOn(response, 'redirected', 'get').mockReturnValue(true)
     const readBody = vi.spyOn(response.body!, 'getReader')
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response)
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb })).toEqual({ kind: 'unavailable' })
     expect(readBody).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it.each(['', ' ', '0\x801', '0\x9f1', '\n', '00012345\n', '000\x0012345', '000\uD80012345', '000\uDC0012345'])('rejects empty or invalid AWBs before fetching', async invalidAwb => {
     const request = vi.fn<typeof fetch>()
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb: invalidAwb })).toEqual({ kind: 'invalid_input' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb: invalidAwb })).toEqual({ kind: 'invalid_input' })
     expect(request).not.toHaveBeenCalled()
   })
 
   it('rejects an oversized credential before fetching', async () => {
     const request = vi.fn<typeof fetch>()
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey: 'K'.repeat(4097), awb })).toEqual({ kind: 'authentication' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey: 'K'.repeat(4097), awb })).toEqual({ kind: 'authentication' })
     expect(request).not.toHaveBeenCalled()
   })
 
   it('rejects an oversized AWB before fetching', async () => {
     const request = vi.fn<typeof fetch>()
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey, awb: '0'.repeat(129) })).toEqual({ kind: 'invalid_input' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey, awb: '0'.repeat(129) })).toEqual({ kind: 'invalid_input' })
     expect(request).not.toHaveBeenCalled()
   })
 
   it('accepts exact values at the defensive input limits', async () => {
     const boundedAwb = '0'.repeat(128)
     const request = fakeResponse(envelope([record({ awb: boundedAwb })]))
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey: 'K'.repeat(4096), awb: boundedAwb })).toMatchObject({ kind: 'found', ndr: { awb: boundedAwb } })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey: 'K'.repeat(4096), awb: boundedAwb })).toMatchObject({ kind: 'found', ndr: { awb: boundedAwb } })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it.each(['', ' ', 'SYNTHETIC_KEY\r\nInjected: yes'])('rejects empty or invalid credentials before fetching', async invalidKey => {
     const request = vi.fn<typeof fetch>()
-    expect(await createTmsClient({ fetch: request }).lookupNdr({ apiKey: invalidKey, awb })).toEqual({ kind: 'authentication' })
+    expect(await singleAttemptClient({ fetch: request }).lookupNdr({ apiKey: invalidKey, awb })).toEqual({ kind: 'authentication' })
     expect(request).not.toHaveBeenCalled()
   })
 
@@ -384,7 +391,7 @@ describe('TMS AWB lookup', () => {
 
   it('keeps fake tenants with the same AWB separate and does not fall back on invalid keys', async () => {
     const request = tenantFetch()
-    const client = createTmsClient({ fetch: request })
+    const client = singleAttemptClient({ fetch: request })
     expect(await client.lookupNdr({ apiKey: 'SYNTHETIC_TENANT_KEY_A', awb })).toMatchObject({ kind: 'found', ndr: { ndrId: 'tenant-a-ndr' } })
     expect(await client.lookupNdr({ apiKey: 'SYNTHETIC_TENANT_KEY_B', awb })).toMatchObject({ kind: 'found', ndr: { ndrId: 'tenant-b-ndr' } })
     expect(await client.lookupNdr({ apiKey: 'SYNTHETIC_TENANT_KEY_INVALID', awb })).toEqual({ kind: 'authentication' })
@@ -393,7 +400,7 @@ describe('TMS AWB lookup', () => {
 
   it('keeps concurrent calls bound to their own credentials', async () => {
     const request = tenantFetch()
-    const client = createTmsClient({ fetch: request })
+    const client = singleAttemptClient({ fetch: request })
     const results = await Promise.all([
       client.lookupNdr({ apiKey: 'SYNTHETIC_TENANT_KEY_A', awb }),
       client.lookupNdr({ apiKey: 'SYNTHETIC_TENANT_KEY_B', awb }),
@@ -417,7 +424,7 @@ describe('TMS AWB lookup', () => {
         .mockResolvedValueOnce(new Response(`${pii}{`))
         .mockResolvedValueOnce(Response.json(envelope([record({ attempted_at: `${apiKey} ${pii}` })])))
         .mockRejectedValueOnce(new Error(`${apiKey} ${pii}`))
-      const client = createTmsClient({ fetch: request })
+      const client = singleAttemptClient({ fetch: request })
       const results = []
       for (let i = 0; i < 4; i++) results.push(await client.lookupNdr({ apiKey, awb }))
       expect(results).toEqual([
@@ -450,7 +457,7 @@ it.each([undefined, '12'])('cancels a streamed overflow with Content-Length %s',
     },
     cancel,
   }), { headers })
-  const client = createTmsClient({ fetch: vi.fn<typeof fetch>().mockResolvedValue(response) })
+  const client = singleAttemptClient({ fetch: vi.fn<typeof fetch>().mockResolvedValue(response) })
   expect(await client.lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
   expect(cancel).toHaveBeenCalledOnce()
 })
@@ -467,12 +474,12 @@ it('accepts a split UTF-8 identifier and a body exactly at the limit', async () 
       controller.close()
     },
   }))
-  const client = createTmsClient({ fetch: vi.fn<typeof fetch>().mockResolvedValue(response) })
+  const client = singleAttemptClient({ fetch: vi.fn<typeof fetch>().mockResolvedValue(response) })
   expect(await client.lookupNdr({ apiKey, awb: special })).toMatchObject({ kind: 'found', ndr: { awb: special } })
 })
 
 it('rejects a control character in a returned AWB as malformed', async () => {
-  const client = createTmsClient({ fetch: fakeResponse(envelope([record({ awb: '0\x851' })])) })
+  const client = singleAttemptClient({ fetch: fakeResponse(envelope([record({ awb: '0\x851' })])) })
   expect(await client.lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
 })
 
@@ -481,7 +488,7 @@ it('cancels an unread 200 arriving after the lookup deadline', async () => {
   try {
     const response = Response.json(envelope([]))
     const cancel = vi.spyOn(response.body!, 'cancel')
-    const client = createTmsClient({ fetch: () => new Promise(resolve => setTimeout(resolve, 4001, response)) })
+    const client = singleAttemptClient({ fetch: () => new Promise(resolve => setTimeout(resolve, 4001, response)) })
     const pending = client.lookupNdr({ apiKey, awb })
     await vi.advanceTimersByTimeAsync(4000)
     expect(await pending).toEqual({ kind: 'timeout' })
@@ -494,12 +501,12 @@ it('cancels an unread 200 arriving after the lookup deadline', async () => {
 
 it('accepts a 50-record page within the budget for ambiguity checking', async () => {
   const data = Array.from({ length: 50 }, () => record({ padding: 'x'.repeat(32 * 1024) }))
-  const client = createTmsClient({ fetch: fakeResponse(envelope(data)) })
+  const client = singleAttemptClient({ fetch: fakeResponse(envelope(data)) })
   expect(await client.lookupNdr({ apiKey, awb })).toEqual({ kind: 'ambiguous' })
 })
 
 it('rejects invalid UTF-8 even in an otherwise unused JSON field', async () => {
   const body = new Blob(['{"data":[],"next_page":null,"extra":"', new Uint8Array([255]), '"}'])
-  const client = createTmsClient({ fetch: async () => new Response(body) })
+  const client = singleAttemptClient({ fetch: async () => new Response(body) })
   expect(await client.lookupNdr({ apiKey, awb })).toEqual({ kind: 'malformed_response' })
 })

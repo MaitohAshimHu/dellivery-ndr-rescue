@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { verifyTms } from '../scripts/tms-verify.ts'
+import { verifyTms as verify } from '../scripts/tms-verify.ts'
+import { createTmsReliability } from '../server/tms/reliability.ts'
+
+function verifyTms(apiKey: string | undefined, request: typeof fetch) {
+  return verify(apiKey, request, createTmsReliability())
+}
 
 const apiKey = 'SYNTHETIC_KEY'
 const awb = '00012345'
@@ -80,9 +85,9 @@ describe('manual typed TMS verification', () => {
       const cancel = vi.fn()
       const response = new Response(new ReadableStream({ cancel }))
       const request = vi.fn<typeof fetch>().mockImplementation(() => stage === 'body'
-        ? Promise.resolve(response) : new Promise(resolve => setTimeout(resolve, 5001, response)))
+        ? Promise.resolve(response) : new Promise(resolve => setTimeout(resolve, 4001, response)))
       const pending = verifyTms(apiKey, request)
-      await vi.advanceTimersByTimeAsync(5000)
+      await vi.advanceTimersByTimeAsync(4000)
       const result = await pending
       expect(result).toEqual({
         ...(stage === 'body' ? { sample_http_status: 200 } : {}), sample_status: 'timeout', ...skipped,
