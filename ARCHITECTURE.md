@@ -1,7 +1,7 @@
 # System Architecture
 
-**Status:** Initial proposal
-**Last updated:** 21 December 2026
+**Status:** Target architecture with local preview and read-only TMS components implemented
+**Last updated:** 22 December 2026
 
 This document outlines the proposed architecture for
 Dellivery NDR Rescue based on the client brief, kickoff
@@ -10,7 +10,10 @@ dataset.
 
 The architecture will evolve as integration behaviour,
 operational requirements and evaluation results are
-verified.
+verified. The diagram and component responsibilities below describe
+the target system. The local preview serves the UI, health and
+delivery scheduling endpoints. Both evaluator endpoints still return
+HTTP 404. Shipment actions and conversation persistence remain planned.
 
 ## 1. Design Objectives
 
@@ -56,6 +59,27 @@ flowchart TD
 | TMS Integration | Retrieve shipment information and execute authorized updates |
 | PostgreSQL | Persist application state, shipment events and operational records |
 | Operations Console | Monitor conversations, manage interventions and display metrics |
+
+### Implemented read-only TMS boundary
+
+For a valid lookup, the server-side TMS client performs one AWB-filtered `GET /v1/ndr`
+on the fixed sandbox origin with the supplied credential in the
+Authorization header. Redirects are rejected. Injecting `fetch` lets tests
+simulate responses, timeouts, and distinct credentials without accessing
+the provider. Zod validates untrusted JSON at runtime and projects the
+record fields used by the reader, since TypeScript types are erased at runtime.
+
+The reader requires HTTP 200, a valid envelope and an exact string AWB
+match for a successful lookup. Empty complete results, ambiguous results,
+identity mismatches and failures have distinct outcomes. A four-second
+maximum deadline covers the request and body read. HTTP 429 returns a
+validated retry interval when available. Retry scheduling, paginated
+ingestion and write-back are future work.
+
+The developer reported HTTP 200 with envelope field names `data`,
+`next_page`, `page`, and `total`. The nested schema and provider tenant
+isolation still require sandbox verification. The manual inspector discovers
+response shapes, and the separate verifier exercises the typed reader.
 
 ## 4. Technology Selection
 

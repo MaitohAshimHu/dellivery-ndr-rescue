@@ -97,3 +97,11 @@ temp/
 Thumbs.db
 *.sw?
 *~
+# Local sandbox credentials and provider exports
+tenant-response*.json
+sandbox-tenant*.json
+tms-credentials*.json
+gemini-credentials*.json
+*.secret.json
+*.secrets.json
+.envrc

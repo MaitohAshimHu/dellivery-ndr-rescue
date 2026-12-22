@@ -10,3 +10,8 @@ Record only choices with a consequence. Add a date, rationale, trade-off and rev
 | One typed flow for chat and evaluator | Parsing is separate from permission, confirmation and write-back. Use an external model only after safe local preprocessing. | Measured misses justify a more complex flow. |
 | Poll with reconciliation | The kickoff reports dropped webhook events. Budget by API key, share between background and interactive requests. | Webhooks improve latency while polling remains the fallback. |
 | Working assumption for STOP | Immediately suppress outreach, issue opt-out, allow at most the brief acknowledgement expected by sample labels, then silence. | Organizer guidance clarifies whether to return an empty reply on the initial STOP. |
+
+| 22 Dec 2026 | Why | Revisit when |
+|---|---|---|
+| Bound read request inputs to 128 AWB and 4096 credential characters | Limit query and header size before a request. Preserve exact AWB spelling and case, including leading zeroes. The local limits may reject larger provider values. | Sanitized provider contract evidence establishes different limits or field types. |
+| Preserve validated Retry-After intervals in the reader and both manual tools | Share the parsing rules and report only the numeric interval. A caller must compare seconds with its remaining budget before scheduling a retry, since shortening the interval could retry too early. | The action or ingestion retry scheduler is implemented. |
