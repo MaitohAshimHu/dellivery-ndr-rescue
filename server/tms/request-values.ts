@@ -10,6 +10,11 @@ export function isValidAwb(value: unknown): value is string {
     && new URLSearchParams({ awb: value }).get('awb') === value
 }
 
+// Shipment reads put the AWB in one path segment. Keep query lookup validation separate.
+export function isValidShipmentAwb(value: unknown): value is string {
+  return isValidAwb(value) && /^[A-Za-z0-9._~-]+$/.test(value) && value !== '.' && value !== '..'
+}
+
 // Preserve validated intervals, including large ones. Callers must compare seconds
 // against their remaining budget before scheduling any retry.
 export function retryAfterSeconds(value: string | null): number | undefined {

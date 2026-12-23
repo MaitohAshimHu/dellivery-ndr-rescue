@@ -3,6 +3,8 @@ import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { proposal } from '../../shared/contracts.ts'
 import { deliveryWindow } from '../window.ts'
+import { freezeReattempt } from '../tms/reattempt.ts'
+import { isValidShipmentAwb } from '../tms/request-values.ts'
 import { append, eligible, event, invalidateProposal, locked } from './records.ts'
 import type { Conversation, Ref, Store } from './records.ts'
 
@@ -177,6 +179,7 @@ interface Confirmation {
   proposal: number
   decision: 'confirm' | 'ambiguous' | 'decline'
   pinCheck?: PinCheck
+  shipmentReattempt?: true
 }
 
 async function expireProposal(client: PoolClient, row: Conversation, saved: Saved) {
@@ -201,11 +204,13 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       return null
     const saved = await current(client, row)
     if (!saved) return null
+    if (input.shipmentReattempt && (ref.scope !== 'evaluator' || saved.kind !== 'reattempt' ||
+      row.reasonCode !== 'CUSTOMER_NOT_REACHABLE')) return null
     if (saved.status === 'consumed') {
       const existing = await client.query<{ action_id: string }>(
         `SELECT action_id FROM actions
-        WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3`,
-        [row.tenant, row.id, input.proposal],
+        WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3 AND (NOT $4 OR payload_version=1)`,
+        [row.tenant, row.id, input.proposal, input.shipmentReattempt === true],
       )
       return existing.rows[0]?.action_id ?? null
     }
@@ -243,10 +248,14 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       [row.tenant, row.ndr],
     )
     const action = randomUUID()
+    const awb = shipment.rows[0]!.awb
+    const versioned = input.shipmentReattempt === true && parsed.data.kind === 'reattempt' && ref.scope === 'evaluator'
+    if (versioned && !isValidShipmentAwb(awb)) return null
     const payload = store.config.seal(
       'action',
       [row.tenant, action, saved.kind],
-      JSON.stringify({ awb: shipment.rows[0]!.awb, ...parsed.data }),
+      versioned && parsed.data.kind === 'reattempt'
+        ? freezeReattempt(awb, parsed.data.date, parsed.data.slot) : JSON.stringify({ awb, ...parsed.data }),
     )
     const consumed = await client.query(
       `UPDATE proposals SET status='consumed',consumed_at=clock_timestamp()
@@ -257,9 +266,9 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     if (!consumed.rowCount) return expireProposal(client, row, saved)
     await client.query(
       `INSERT INTO actions
-      (action_id,tenant_id,ndr_id,conversation_id,proposal_version,kind,idempotency_key,payload_ciphertext,expected_version)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint+1)`,
-      [action, row.tenant, row.ndr, row.id, saved.version, saved.kind, randomUUID(), payload, row.version],
+      (action_id,tenant_id,ndr_id,conversation_id,proposal_version,kind,idempotency_key,payload_ciphertext,expected_version,payload_version)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint+1,$10)`,
+      [action, row.tenant, row.ndr, row.id, saved.version, saved.kind, randomUUID(), payload, row.version, versioned ? 1 : 0],
     )
     await client.query(
       `UPDATE conversations SET state='action_pending',action_version=version+1,version=version+1,updated_at=clock_timestamp()

@@ -1,0 +1,122 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { serve } from '@hono/node-server'
+import { Pool } from 'pg'
+import { z } from 'zod'
+import { createApp } from '../server/app.ts'
+import { conversationService } from '../server/conversation.ts'
+import { persistenceConfig } from '../server/persistence/protection.ts'
+import type { Config } from '../server/persistence/protection.ts'
+import { createTmsClient } from '../server/tms/client.ts'
+import { createReattemptClient } from '../server/tms/reattempt.ts'
+import { createTmsReliability } from '../server/tms/reliability.ts'
+import { proposal } from '../shared/contracts.ts'
+import { verifyEvaluator } from './eval-verify.ts'
+import type { Booking, FixtureProvider, Options } from './eval-verify.ts'
+import { migrate } from './db-init.ts'
+
+const reportedBooking = proposal.extend({ id: z.uuid(), event: z.literal('synthetic_booking') })
+const wireBody = proposal.extend({ note: z.literal('Customer confirmed delivery re-attempt') })
+const timeline = z.object({ awb: z.uuid(), timeline: z.array(reportedBooking) })
+type Fixture = { credential: string; booked: Map<string, Booking> }
+
+export async function verifySyntheticEvaluator(pool: Pool, config: Config, options: Options) {
+  const primary = randomUUID()
+  const secondary = randomUUID()
+  const clock = new Date()
+  const now = () => clock
+  const fixtures = new Map<string, Fixture>()
+
+  const sandbox: typeof fetch = async (input, init) => {
+    const url = new URL(String(input))
+    const headers = new Headers(init?.headers)
+    const path = /^\/v1\/shipments\/([\w-]+)(\/reattempt)?$/.exec(url.pathname)
+    const awb = url.pathname === '/v1/ndr' ? url.searchParams.get('awb') : path?.[1]
+    const fixture = awb ? fixtures.get(awb) : undefined
+    if (!fixture || headers.get('Authorization') !== 'Bearer ' + fixture.credential)
+      return init?.method === 'GET' && url.pathname === '/v1/ndr'
+        ? Response.json({ data: [], next_page: null }) : new Response(null, { status: 404 })
+
+    if (init?.method === 'GET' && url.pathname === '/v1/ndr') return Response.json({ data: [{
+      awb, ndr_id: awb, brand: 'synthetic', status: 'open', reason_code: 'CUSTOMER_NOT_REACHABLE',
+      attempted_at: clock.toISOString(),
+    }], next_page: null })
+    if (init?.method === 'GET' && path && !path[2]) return Response.json({
+      awb, status: 'synthetic_open', timeline: [...fixture.booked.values()].map(item => ({ ...item, event: 'synthetic_booking' })),
+    })
+    if (options.allowWrite && init?.method === 'POST' && path?.[2] && typeof init.body === 'string') {
+      const key = z.uuid().safeParse(headers.get('Idempotency-Key'))
+      const body = wireBody.safeParse(JSON.parse(init.body))
+      if (!key.success || !body.success) return new Response(null, { status: 422 })
+      const saved = fixture.booked.get(key.data)
+      if (saved && (saved.date !== body.data.date || saved.slot !== body.data.slot)) return new Response(null, { status: 409 })
+      if (!saved) fixture.booked.set(key.data, { id: key.data, date: body.data.date, slot: body.data.slot })
+      return new Response(null, { status: 204 })
+    }
+    return new Response(null, { status: 405 })
+  }
+
+  const reliability = createTmsReliability()
+  const reader = createTmsClient({ fetch: sandbox, reliability, maxAttempts: 1 })
+  const writer = createReattemptClient({ fetch: sandbox, reliability, evidence: {
+    shipment(events, target) {
+      const parsed = z.array(reportedBooking).safeParse(events)
+      return parsed.success && parsed.data.filter(item => item.id === target.idempotencyKey &&
+        item.date === target.date && item.slot === target.slot).length === 1 ? 'confirmed' : 'unknown'
+    },
+  } })
+  const provider: FixtureProvider = {
+    async create(credential, budget) {
+      budget.signal?.throwIfAborted()
+      if (!options.allowWrite) throw Error('Fixture creation disabled')
+      const awb = randomUUID()
+      fixtures.set(awb, { credential, booked: new Map() })
+      return awb
+    },
+    lookup: (apiKey, awb, budget) => reader.lookupNdr({ apiKey, awb, ...budget }),
+    async bookings(key, awb, budget) {
+      const result = await reliability.readShipment(sandbox, key, awb, { ...budget, maxAttempts: 1, deferRateLimit: true })
+      if (result.kind !== 'ok') return null
+      const parsed = timeline.safeParse(result.body)
+      return parsed.success && parsed.data.awb === awb ? parsed.data.timeline.map(({ date, slot, id }) => ({ date, slot, id })) : null
+    },
+  }
+  const app = createApp(now, { enabled: true, service: conversationService({ pool, config, businessClock: now }, reader, writer) })
+  const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0, overrideGlobalObjects: false })
+  try {
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('Loopback listener unavailable')
+    return await verifyEvaluator({ ...options, origin: 'http://127.0.0.1:' + address.port }, { primary, secondary }, { provider, now })
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()) })
+  }
+}
+
+export async function verifyLocalFixture(options: Options) {
+  const url = new URL(process.env.TEST_DATABASE_URL ?? '')
+  if (!['postgresql:', 'postgres:'].includes(url.protocol) || url.pathname !== '/rescue_test'
+    || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.search || url.hash || !url.username)
+    throw Error('Unsafe test database')
+  const schema = 'eval_verify_' + randomUUID().replaceAll('-', '')
+  const pool = new Pool({ host: url.hostname === '[::1]' ? '::1' : '127.0.0.1', port: Number(url.port || 5432),
+    database: 'rescue_test', user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
+    options: '-c search_path=' + schema, ssl: false, connectionTimeoutMillis: 3000, statement_timeout: 2500 })
+  pool.on('error', () => {})
+  let created = false
+  try {
+    if ((await pool.query('SELECT current_database() AS name')).rows[0]?.name !== 'rescue_test') throw Error('Unsafe test database')
+    await pool.query('CREATE SCHEMA ' + schema)
+    created = true
+    await migrate(pool)
+    const config = persistenceConfig({ IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
+      DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64') })
+    return await verifySyntheticEvaluator(pool, config, options)
+  } finally {
+    try {
+      if (created) await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
+    } finally {
+      await pool.end()
+    }
+  }
+}

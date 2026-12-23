@@ -5,6 +5,7 @@ import type { TurnBudget } from './conversation.ts'
 import { createPool } from './db.ts'
 import { persistenceConfig } from './persistence/protection.ts'
 import { createTmsClient } from './tms/client.ts'
+import { createReattemptClient } from './tms/reattempt.ts'
 import { isValidApiKey, isValidAwb } from './tms/request-values.ts'
 
 type Service = Pick<ReturnType<typeof conversationService>, 'start' | 'message'>
@@ -23,7 +24,8 @@ function defaultService() {
   const config = persistenceConfig()
   const pool = createPool({ statement_timeout: 2500, lock_timeout: 1500 })
   pool.on('error', () => console.error('Conversation database unavailable'))
-  return conversationService({ pool, config }, createTmsClient())
+  // Provider evidence is intentionally absent until the write and reconciliation contract is verified.
+  return conversationService({ pool, config }, createTmsClient(), createReattemptClient())
 }
 
 async function readBody(request: Request, signal: AbortSignal) {
@@ -78,7 +80,8 @@ export function registerEvaluator(app: Hono, options: EvalOptions) {
     const timeout = options.timeoutMs ?? 22000
     const controller = new AbortController()
     const signal = AbortSignal.any([c.req.raw.signal, controller.signal])
-    const budget = { signal, deadlineMs: Date.now() + timeout }
+    const end = performance.now() + timeout
+    const budget = { signal, deadlineMs: Date.now() + timeout, remainingMs: () => end - performance.now() }
     const timer = setTimeout(() => controller.abort(), timeout)
     let onAbort: (() => void) | undefined
     try {

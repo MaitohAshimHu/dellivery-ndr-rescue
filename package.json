@@ -16,10 +16,13 @@
     "db:init": "node --env-file-if-exists=.env scripts/db-init.ts",
     "pilot": "node scripts/profile-pilot.mjs",
     "smoke": "node scripts/smoke.mjs",
+    "eval:verify": "node --env-file-if-exists=.env scripts/eval-verify-cli.ts",
     "test:db": "node --env-file-if-exists=.env tests/postgres.integration.ts",
     "tms:sync": "node --env-file-if-exists=.env scripts/tms-sync.ts",
     "tms:probe": "node --env-file-if-exists=.env scripts/tms-probe.mjs",
     "tms:inspect": "node --env-file-if-exists=.env scripts/tms-inspect.mjs",
+    "tms:shipment-inspect": "node --env-file-if-exists=.env scripts/tms-shipment-inspect.ts",
+    "tms:reattempt-recover": "node --env-file-if-exists=.env scripts/tms-reattempt-recover.ts",
     "tms:verify": "node --env-file-if-exists=.env scripts/tms-verify.ts"
   },
   "dependencies": {

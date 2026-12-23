@@ -82,8 +82,22 @@ Synthetic tests cover rejected requests and sensitive sentinels in response
 errors and application logs. Timeout and caller cancellation propagate to the
 reader and transaction boundaries. Completed responses release deadline resources.
 
-The current evaluator confirmation leaves the proposal presented, reports
-booking unavailable and creates zero re-attempt actions. After any prior
-presentation, confirm the current date and slot explicitly. A refused proposal
-save fails the turn. Hosting and proxy access-log redaction, real sandbox tenant
+Default evaluator confirmation leaves the proposal presented and reports booking
+unavailable pending live provider evidence. The synthetic execution path binds
+immutable request bytes and an attempt history to the originating tenant,
+conversation and grant. Pre-dispatch credential expiry, revocation or integrity
+failure blocks the undispatched action as `authorization_required` and releases
+its lease without incrementing dispatch attempts. Read-only recovery uses that
+grant and keeps inconclusive outcomes in review, rotating failed items to prevent
+starvation. POST 200 bodies are discarded by default when unused, and
+opt-in `readBody` stays bounded to 2 MiB strict UTF-8 JSON with redirect
+protection and single-attempt transport. Upstream HTTP 429 attribution,
+`Retry-After` metadata and cooldown persistence are preserved across timeouts
+and cancellations. The gated `tms:shipment-inspect --discover-contract --allow-write`
+mode projects only allowlisted field names, types, enum classifications, counts
+and boolean key/date/slot match paths—never raw credentials, AWBs, customer
+names, idempotency keys or response values. The result path returns the linked encrypted message only
+while the original continuation, grant and message remain valid and outreach
+is permitted. Receipts use allowlisted events and omit provider bodies, notes
+and credentials. Hosting and proxy access-log redaction, real sandbox tenant
 isolation, provider opt-out and re-attempt execution remain pending verification.

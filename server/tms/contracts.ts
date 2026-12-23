@@ -33,6 +33,10 @@ const openRecord = lookupRecord.extend({
   status: z.string().refine(value => value.toLowerCase() === 'open').default('open'),
 })
 
+export const ndrSampleEnvelope = z.object({
+  data: z.array(z.object({ awb: z.string().refine(isValidAwb) })).max(1),
+})
+
 const projectRecord = (record: z.output<typeof lookupRecord>): NdrRecord => ({
   ndrId: record.ndr_id,
   awb: record.awb,

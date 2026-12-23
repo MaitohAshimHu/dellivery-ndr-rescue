@@ -2,14 +2,10 @@ import { pathToFileURL } from 'node:url'
 import { sharedTmsReliability } from '../server/tms/reliability.ts'
 import type { CoordinationFailure } from '../server/tms/postgres-rate-limiter.ts'
 import type { TmsReliability } from '../server/tms/reliability.ts'
-import { z } from 'zod'
 import { createTmsClient } from '../server/tms/client.ts'
 import type { LookupResult } from '../server/tms/client.ts'
-import { isValidApiKey, isValidAwb } from '../server/tms/request-values.ts'
-
-const sampleEnvelope = z.object({
-  data: z.array(z.object({ awb: z.string().refine(isValidAwb) })).max(1),
-})
+import { ndrSampleEnvelope } from '../server/tms/contracts.ts'
+import { isValidApiKey } from '../server/tms/request-values.ts'
 
 interface VerificationSummary {
   sample_http_status?: number
@@ -47,7 +43,7 @@ export async function verifyTms(
       return summary
     }
 
-    const sample = sampleEnvelope.safeParse(response.body)
+    const sample = ndrSampleEnvelope.safeParse(response.body)
     if (!sample.success) {
       summary.sample_status = 'malformed_response'
       return summary

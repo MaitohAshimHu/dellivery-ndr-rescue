@@ -37,3 +37,62 @@ export async function transaction<T>(client: PoolClient, work: () => Promise<T>)
     throw error
   }
 }
+
+export interface DatabaseBudget { signal: AbortSignal; deadlineMs: number; remainingMs?: () => number }
+
+export function remainingMs(budget: DatabaseBudget) {
+  return Math.floor(budget.remainingMs?.() ?? budget.deadlineMs - Date.now())
+}
+
+export function checkBudget(budget?: DatabaseBudget) {
+  if (budget && (budget.signal.aborted || remainingMs(budget) < 1)) throw Error('Database deadline exceeded')
+}
+
+export async function budgetedTransaction<T>(pool: Pool, budget: DatabaseBudget, work: (client: PoolClient) => Promise<T>) {
+  checkBudget(budget)
+  let client: PoolClient | undefined
+  let stopped = false
+  const release = (discard = false) => {
+    const connection = client
+    client = undefined
+    connection?.release(discard)
+  }
+  let stop: () => void = () => {}
+  const cutoff = new Promise<never>((_, reject) => {
+    stop = () => {
+      stopped = true
+      reject(Error('Database deadline exceeded'))
+      release(true)
+    }
+  })
+  const timer = setTimeout(stop, Math.min(2_147_483_647, Math.max(1, remainingMs(budget))))
+  budget.signal.addEventListener('abort', stop, { once: true })
+  const run = async () => {
+    const connection = await pool.connect()
+    if (stopped) {
+      connection.release()
+      throw Error('Database deadline exceeded')
+    }
+    client = connection
+    checkBudget(budget)
+    return transaction(connection, async () => {
+      checkBudget(budget)
+      const remaining = remainingMs(budget)
+      await connection.query(`SELECT CASE WHEN current_setting('transaction_timeout',true) IS NOT NULL
+          THEN set_config('transaction_timeout',$1,true) END,
+        set_config('statement_timeout',$2,true),set_config('lock_timeout',$3,true)`,
+      [String(remaining), String(Math.min(2500, remaining)), String(Math.min(1500, remaining))])
+      checkBudget(budget)
+      const result = await work(connection)
+      checkBudget(budget)
+      return result
+    })
+  }
+  try {
+    return await Promise.race([run(), cutoff])
+  } finally {
+    clearTimeout(timer)
+    budget.signal.removeEventListener('abort', stop)
+    release()
+  }
+}

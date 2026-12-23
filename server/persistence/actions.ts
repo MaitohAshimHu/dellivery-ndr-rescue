@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
+import { checkBudget, remainingMs } from '../db.ts'
 import { recoverCredential } from './conversations.ts'
+import { decodeReattempt } from '../tms/reattempt.ts'
 import { deliveryWindow } from '../window.ts'
-import { close, eligible, event, inTransaction, lockTenant, readConversation } from './records.ts'
-import type { Conversation, Store, Tenant } from './records.ts'
+import { append, close, eligible, event, inTransaction, lockTenant, locked, readConversation } from './records.ts'
+import type { Conversation, Ref, Store, Tenant } from './records.ts'
 
 interface Claim extends Tenant {
   action: string
@@ -23,6 +25,7 @@ interface Action {
   idempotency_key: string
   payload_ciphertext: Buffer
   attempt_count: number
+  payload_version: number
 }
 
 type Outcome =
@@ -33,10 +36,10 @@ type Outcome =
   | 'lease_expired'
   | { retry: 'verified_safe'; delayMs: number }
 
-export async function claimAction(store: Store, tenant: Tenant): Promise<Claim | null> {
+export async function claimAction(store: Store, tenant: Tenant, target?: { id: string; action: string }): Promise<Claim | null> {
   const lease = randomUUID()
   // A queue-only statement never waits for the lifecycle locks while holding a queue lock.
-  const result = await store.pool.query<{ action_id: string; grant_id: string | null; state: string }>(
+  const result = await inTransaction(store.pool, client => client.query<{ action_id: string; grant_id: string | null; state: string }>(
     `WITH available AS (
       SELECT conversation_id FROM conversations WHERE tenant_id=$1 AND scope='evaluator'
         AND revoked_at IS NULL AND credential_expires_at>clock_timestamp()
@@ -49,8 +52,10 @@ export async function claimAction(store: Store, tenant: Tenant): Promise<Claim |
              ELSE conversation_id END AS grant_id
       FROM actions JOIN tenants USING (tenant_id)
       WHERE tenant_id=$1 AND scope=$2 AND disabled_at IS NULL AND
+        (($4::uuid IS NULL AND payload_version=0) OR
+         (action_id=$4 AND conversation_id=$5 AND kind='reattempt' AND payload_version=1 AND scope='evaluator')) AND
         ((state='pending' AND next_retry_at<=clock_timestamp()) OR
-         (state='blocked' AND block_reason='authorization_required' AND EXISTS(SELECT FROM available)) OR
+         (state='blocked' AND block_reason='authorization_required' AND kind='opt_out' AND EXISTS(SELECT FROM available)) OR
          (state='processing' AND lease_expires_at<=clock_timestamp() AND dispatch_started_at IS NULL))
       ORDER BY next_retry_at,action_id LIMIT 1 FOR UPDATE OF actions SKIP LOCKED
     ) UPDATE actions a SET lease_token=CASE WHEN NOT exhausted THEN $3::uuid END,
@@ -59,8 +64,8 @@ export async function claimAction(store: Store, tenant: Tenant): Promise<Claim |
       block_reason=CASE WHEN exhausted THEN 'lease_limit' END,
       updated_at=clock_timestamp(),state=CASE WHEN exhausted THEN 'blocked' ELSE 'processing' END FROM candidate
       WHERE a.action_id=candidate.action_id RETURNING a.action_id,candidate.grant_id,a.state`,
-    [tenant.tenant, tenant.scope, lease],
-  )
+    [tenant.tenant, tenant.scope, lease, target?.action ?? null, target?.id ?? null],
+  ), store.budget)
   const row = result.rows[0]
   if (row?.state !== 'processing') return null
   const claim = {
@@ -87,6 +92,7 @@ async function withAction<T>(
   work: (client: PoolClient, item: Action, conversation: Conversation | null) => Promise<T>,
 ) {
   return inTransaction(store.pool, async client => {
+    checkBudget(store.budget)
     await lockTenant(client, tenant)
     const parent = await client.query<{ conversation_id: string | null }>(
       `SELECT conversation_id
@@ -101,8 +107,9 @@ async function withAction<T>(
       [tenant.tenant, action],
     )
     const item = result.rows[0]
+    checkBudget(store.budget)
     return item ? work(client, item, conversation) : null
-  })
+  }, store.budget)
 }
 
 type Source = { lease: string } | 'expired' | 'reconciliation'
@@ -123,12 +130,22 @@ async function transition(
   if (outcome === 'confirmed') state = 'succeeded'
   if (outcome === 'unconfirmed' || outcome === 'lease_expired') state = 'uncertain'
   if (retry) state = 'pending'
+  const versioned = item.payload_version === 1
+  const mayReply = conversation && eligible(conversation) && conversation.actionVersion === item.expected_version
+    && conversation.proposal === item.proposal_version
+  let resultSequence: string | null = null
+  if (versioned && state === 'succeeded' && mayReply && item.proposal_version !== null) {
+    const { date, slot } = decodeReattempt(store.config.open('action', [tenant.tenant, item.action_id, item.kind], item.payload_ciphertext))
+    resultSequence = conversation.sequence
+    await append(client, store.config, conversation, 'assistant', `Your delivery is booked for ${date} in the ${slot} (IST).`, item.proposal_version)
+    await event(client, conversation, 'message_saved', 'assistant', item.proposal_version, item.action_id)
+  }
   const result = await client.query(
     `UPDATE actions SET state=$3,outcome_code=$4,updated_at=clock_timestamp(),
     next_retry_at=clock_timestamp()+$5 * interval '1 millisecond',
     dispatch_started_at=CASE WHEN $3='pending' THEN NULL ELSE dispatch_started_at END,
     completed_at=CASE WHEN $3 IN ('failed','succeeded') THEN clock_timestamp() END,
-    lease_token=NULL,lease_expires_at=NULL
+    lease_token=NULL,lease_expires_at=NULL,result_message_seq=$9
     WHERE tenant_id=$1 AND action_id=$2 AND (
       (state='processing' AND lease_token=$6 AND lease_expires_at>clock_timestamp()) OR
       ($7 AND state='processing' AND lease_expires_at<=clock_timestamp() AND dispatch_started_at IS NOT NULL) OR
@@ -142,13 +159,23 @@ async function transition(
       typeof source === 'object' ? source.lease : null,
       source === 'expired',
       source === 'reconciliation',
+      resultSequence,
     ],
   )
-  if (!result.rowCount) return false
+  if (!result.rowCount) {
+    if (resultSequence) throw Error('Re-attempt outcome changed')
+    return false
+  }
   const row = { tenant: tenant.tenant, ndr: item.ndr_id, id: item.conversation_id }
-  await event(client, row, 'action_' + state, 'system', item.proposal_version, item.action_id)
+  await event(client, row, versioned && outcome === 'cancelled' ? 'action_cancelled' : 'action_' + state,
+    'system', item.proposal_version, item.action_id)
+  if (versioned && (outcome === 'confirmed' || outcome === 'rejected')) {
+    const receipt = source === 'reconciliation' ? 'action_evidence_' + outcome : 'action_rejection_received'
+    await event(client, row, receipt, 'system', item.proposal_version, item.action_id)
+  }
   if (!conversation || conversation.closed || item.kind === 'opt_out') return true
   if (conversation.state === 'needs_review' && !conversation.actionVersion) return true
+  if (versioned && (conversation.owner !== 'bot' || (state === 'succeeded' && !resultSequence))) return true
   if (state === 'succeeded') {
     await close(client, store.config, conversation, item.kind === 'rto' ? 'rto' : 'resolved')
   } else if (state !== 'pending') {
@@ -161,14 +188,14 @@ async function transition(
   return true
 }
 
-async function block(client: PoolClient, claim: Claim, item: Action, reason: 'authorization_required' | 'review') {
+async function blockRow(client: PoolClient, claim: Claim, item: Action, reason: 'authorization_required' | 'review') {
   const result = await client.query(
     `UPDATE actions SET state='blocked',block_reason=$4,updated_at=clock_timestamp(),
         lease_token=NULL,lease_expires_at=NULL WHERE tenant_id=$1 AND action_id=$2 AND lease_token=$3
-        AND lease_expires_at>clock_timestamp() AND dispatch_started_at IS NULL`,
+        AND state='processing' AND lease_expires_at>clock_timestamp() AND dispatch_started_at IS NULL`,
     [claim.tenant, claim.action, claim.lease, reason],
   )
-  if (result.rowCount)
+  if (result.rowCount) {
     await event(
       client,
       { tenant: claim.tenant, ndr: item.ndr_id, id: item.conversation_id },
@@ -177,7 +204,21 @@ async function block(client: PoolClient, claim: Claim, item: Action, reason: 'au
       item.proposal_version,
       item.action_id,
     )
+    return true
+  }
+  return false
+}
+
+async function block(client: PoolClient, claim: Claim, item: Action, reason: 'authorization_required' | 'review') {
+  await blockRow(client, claim, item, reason)
   return null
+}
+
+export function blockReattempt(store: Store, claim: Claim, reason: 'authorization_required' | 'review') {
+  return withAction(store, claim, claim.action, async (client, item) => {
+    if (item.payload_version !== 1 || item.state !== 'processing' || item.dispatch_started_at) return false
+    return blockRow(client, claim, item, reason)
+  })
 }
 
 // Obtain quota and resolve the credential before entering this short authorization transaction.
@@ -195,6 +236,18 @@ export function authorizeDispatch(store: Store, claim: Claim) {
       )
         return block(client, claim, item, 'authorization_required')
     }
+    const versioned = item.payload_version === 1
+    if (
+      item.kind !== 'opt_out' &&
+      versioned &&
+      row &&
+      !row.closed &&
+      !row.suppressed &&
+      row.owner === 'bot' &&
+      (!store.budget || !row.authorized || claim.credentialConversationId !== row.id ||
+        !await recoverCredential(row, client, store.config))
+    )
+      return block(client, claim, item, 'authorization_required')
     if (
       item.kind !== 'opt_out' &&
       row &&
@@ -210,19 +263,36 @@ export function authorizeDispatch(store: Store, claim: Claim) {
       return null
     }
     const body = store.config.open('action', [claim.tenant, item.action_id, item.kind], item.payload_ciphertext)
+    if (versioned && item.attempt_count > 0) {
+      const proof = await client.query(`SELECT 1 FROM reattempt_replays WHERE tenant_id=$1 AND ndr_id=$2
+        AND action_id=$3 AND attempt_no=$4 AND expires_at>clock_timestamp()`,
+      [claim.tenant, item.ndr_id, item.action_id, item.attempt_count])
+      if (!proof.rowCount) return block(client, claim, item, 'review')
+    }
+    const clock = versioned ? (await client.query<{ now: Date }>('SELECT clock_timestamp() AS now')).rows[0]!.now : row?.databaseTime
+    let dispatchDate: string | null = null
     if (item.kind === 'reattempt') {
-      const { date } = JSON.parse(body)
-      const window = deliveryWindow(store.businessClock?.() ?? row!.databaseTime)
+      const { date } = versioned ? decodeReattempt(body) : JSON.parse(body)
+      const window = deliveryWindow(store.businessClock?.() ?? clock!)
       if (!window.some(day => day.eligible && day.date === date)) {
         await transition(client, store, claim, item, row, claim, 'cancelled')
         return null
       }
+      if (versioned && !store.businessClock) dispatchDate = date
     }
+    checkBudget(store.budget)
+    const cutoff = store.budget && clock ? new Date(clock.getTime() + remainingMs(store.budget)) : null
     const updated = await client.query(
       `UPDATE actions SET dispatch_started_at=clock_timestamp(),
       attempt_count=attempt_count+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND action_id=$2
-      AND lease_token=$3 AND lease_expires_at>clock_timestamp() AND dispatch_started_at IS NULL`,
-      [claim.tenant, claim.action, claim.lease],
+      AND lease_token=$3 AND lease_expires_at>clock_timestamp() AND dispatch_started_at IS NULL
+      AND ($4::timestamptz IS NULL OR clock_timestamp()<$4)
+      AND ($5::date IS NULL OR ($5 BETWEEN (clock_timestamp() AT TIME ZONE 'Asia/Kolkata')::date
+        AND (clock_timestamp() AT TIME ZONE 'Asia/Kolkata')::date+3 AND extract(isodow FROM $5::date)<>7))
+      AND (payload_version=0 OR attempt_count=0 OR EXISTS (SELECT FROM reattempt_replays r
+        WHERE r.tenant_id=actions.tenant_id AND r.ndr_id=actions.ndr_id AND r.action_id=actions.action_id
+        AND r.attempt_no=actions.attempt_count AND r.expires_at>clock_timestamp()))`,
+      [claim.tenant, claim.action, claim.lease, cutoff, dispatchDate],
     )
     if (!updated.rowCount) return null
     await event(
@@ -244,6 +314,7 @@ export function recordOutcome(
 ) {
   return withAction(store, claim, claim.action, async (client, item, row) => {
     if (!item.dispatch_started_at || item.state !== 'processing') return false
+    if (item.payload_version === 1 && (outcome === 'confirmed' || typeof outcome === 'object')) return false
     return transition(client, store, claim, item, row, claim, outcome)
   })
 }
@@ -251,7 +322,7 @@ export function recordOutcome(
 export async function recoverActions(store: Store, tenant: Tenant) {
   const result = await store.pool.query<{ action_id: string }>(
     `SELECT action_id FROM actions JOIN tenants USING (tenant_id)
-    WHERE tenant_id=$1 AND scope=$2 AND state='processing' AND lease_expires_at<=clock_timestamp()
+    WHERE tenant_id=$1 AND scope=$2 AND payload_version=0 AND state='processing' AND lease_expires_at<=clock_timestamp()
       AND dispatch_started_at IS NOT NULL ORDER BY lease_expires_at LIMIT 50`,
     [tenant.tenant, tenant.scope],
   )
@@ -262,9 +333,153 @@ export async function recoverActions(store: Store, tenant: Tenant) {
   }
 }
 
+export function recoverReattempt(store: Store, ref: Ref, action: string) {
+  return withAction(store, ref, action, async (client, item, row) => {
+    if (ref.scope !== 'evaluator' || item.payload_version !== 1 || item.conversation_id !== ref.id || item.state !== 'processing')
+      return false
+    return transition(client, store, ref, item, row, 'expired', 'lease_expired')
+  })
+}
+
+export type PreDispatchDeferral =
+  | 'quota_deferred'
+  | 'database_deferred'
+  | 'configuration_deferred'
+  | 'deadline_deferred'
+  | 'dispatch_deferred'
+
+const preDispatchEvents: Record<PreDispatchDeferral, string> = {
+  quota_deferred: 'action_quota_deferred',
+  database_deferred: 'action_database_deferred',
+  configuration_deferred: 'action_configuration_deferred',
+  deadline_deferred: 'action_deadline_deferred',
+  dispatch_deferred: 'action_dispatch_deferred',
+}
+
+function deferralDelayMs(reason: PreDispatchDeferral, retryAfterSeconds?: number) {
+  if (reason === 'configuration_deferred') return 60_000
+  if (retryAfterSeconds === undefined || Number.isNaN(retryAfterSeconds)) return 1000
+  if (retryAfterSeconds === Infinity) return 60_000
+  if (retryAfterSeconds <= 0) return 1000
+  return Math.max(1000, Math.ceil(Math.min(60, retryAfterSeconds) * 1000))
+}
+
+export function deferReattempt(
+  store: Store,
+  claim: Claim,
+  reason: PreDispatchDeferral = 'dispatch_deferred',
+  retryAfterSeconds?: number,
+) {
+  if (!Object.hasOwn(preDispatchEvents, reason)) throw Error('Invalid deferral reason')
+  // Queue scheduling is a bounded recheck. Provider embargoes remain in the quota coordinator.
+  const delay = deferralDelayMs(reason, retryAfterSeconds)
+  return withAction(store, claim, claim.action, async (client, item) => {
+    const result = await client.query(`UPDATE actions SET state='pending',lease_token=NULL,lease_expires_at=NULL,
+      outcome_code=$4,next_retry_at=clock_timestamp()+$5 * interval '1 millisecond',updated_at=clock_timestamp()
+      WHERE tenant_id=$1 AND action_id=$2 AND lease_token=$3 AND state='processing' AND lease_expires_at>clock_timestamp()
+        AND payload_version=1 AND dispatch_started_at IS NULL`, [claim.tenant, claim.action, claim.lease, reason, delay])
+    if (result.rowCount) await event(client, { tenant: claim.tenant, ndr: item.ndr_id, id: item.conversation_id },
+      preDispatchEvents[reason], 'system', item.proposal_version, item.action_id)
+    return !!result.rowCount
+  })
+}
+
+export function allowReattemptReplay(store: Store, ref: Ref, action: string, attempt: number, retentionMs: number) {
+  if (!Number.isSafeInteger(retentionMs) || retentionMs < 1 || attempt !== 1 || ref.scope !== 'evaluator') return Promise.resolve(false)
+  return withAction(store, ref, action, async (client, item, row) => {
+    if (!row || !eligible(row) || row.actionVersion !== item.expected_version || row.proposal !== item.proposal_version ||
+      row.state !== 'needs_review' || item.payload_version !== 1 || item.conversation_id !== ref.id || item.state !== 'uncertain' ||
+      item.attempt_count !== attempt) return false
+    const { date } = decodeReattempt(store.config.open('action', [ref.tenant, action, item.kind], item.payload_ciphertext))
+    if (!deliveryWindow(store.businessClock?.() ?? row.databaseTime).some(day => day.eligible && day.date === date)) return false
+    const proof = await client.query(`INSERT INTO reattempt_replays (tenant_id,ndr_id,action_id,attempt_no,expires_at)
+      SELECT tenant_id,ndr_id,action_id,attempt_count,created_at+$3 * interval '1 millisecond'
+      FROM actions WHERE tenant_id=$1 AND action_id=$2 AND created_at+$3 * interval '1 millisecond'>clock_timestamp()
+      ON CONFLICT DO NOTHING`, [ref.tenant, action, Math.min(retentionMs, 86_400_000)])
+    if (!proof.rowCount) return false
+    await client.query(`UPDATE actions SET state='pending',outcome_code='retry_safe',dispatch_started_at=NULL,
+      next_retry_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND action_id=$2`, [ref.tenant, action])
+    await client.query(`UPDATE conversations SET state='action_pending',version=version+1,updated_at=clock_timestamp()
+      WHERE tenant_id=$1 AND conversation_id=$2`, [ref.tenant, ref.id])
+    await event(client, row, 'action_replay_verified', 'system', item.proposal_version, item.action_id)
+    return true
+  })
+}
+
+type ReattemptRow = Omit<Action, 'state'> & { state: 'pending' | 'processing' | 'uncertain' | 'blocked' | 'failed' | 'succeeded';
+  outcome_code: string | null; result_message_seq: string | null }
+
+async function currentReattempt(client: PoolClient, row: Conversation) {
+  return (await client.query<ReattemptRow>(
+    `SELECT * FROM actions WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3
+      AND kind='reattempt' AND payload_version=1`, [row.tenant, row.id, row.proposal],
+  )).rows[0]
+}
+
+export function loadReattempt(store: Store, ref: Ref) {
+  if (ref.scope !== 'evaluator') return Promise.resolve(null)
+  return locked(store, ref, async (client, row) => {
+    const item = await currentReattempt(client, row)
+    if (!item) return null
+    const payload = decodeReattempt(store.config.open('action', [row.tenant, item.action_id, item.kind], item.payload_ciphertext))
+    return { id: item.action_id, state: item.state, attempt: item.attempt_count, outcome: item.outcome_code,
+      version: item.proposal_version, mayDispatch: eligible(row) && row.actionVersion === item.expected_version && row.state === 'action_pending',
+      target: { ...payload, idempotencyKey: item.idempotency_key } }
+  })
+}
+
+export function reattemptResult(store: Store, ref: Ref, action: string) {
+  if (ref.scope !== 'evaluator') return Promise.resolve(null)
+  return locked(store, ref, async (client, row) => {
+    if (!row.authorized || row.suppressed || row.owner !== 'bot') return null
+    const item = await currentReattempt(client, row)
+    if (!item || item.action_id !== action) return null
+    if (row.closed) {
+      if (row.closeReason !== 'resolved' || item.state !== 'succeeded' || !item.result_message_seq) return null
+      const result = await client.query<{ content_ciphertext: Buffer }>(
+        `SELECT content_ciphertext FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND sequence_no=$3
+          AND actor='assistant' AND content_ciphertext IS NOT NULL AND purge_after>clock_timestamp()`,
+        [ref.tenant, ref.id, item.result_message_seq],
+      )
+      const message = result.rows[0]
+      return message ? store.config.open('message', [ref.tenant, ref.id, item.result_message_seq, 'assistant'], message.content_ciphertext) : null
+    }
+    if (item.state === 'failed' && item.outcome_code === 'rejected') return row.actionVersion === item.expected_version
+      ? 'The delivery system rejected this appointment. Please choose another date or slot.' : null
+    if (item.state === 'failed' && item.outcome_code === 'cancelled') return item.attempt_count === 0
+      ? 'This appointment request was cancelled before dispatch.' : 'I stopped this appointment request before sending it again.'
+    if (!row.actionVersion) return null
+    if (item.state === 'blocked') return 'This delivery appointment needs review before it can be confirmed.'
+    return 'I’m still waiting to verify your delivery appointment.'
+  })
+}
+
+export function recordReconciliationPending(store: Store, ref: Ref, action: string, attempt?: number) {
+  return withAction(store, ref, action, async (client, item, row) => {
+    if (!row || item.conversation_id !== ref.id || item.payload_version !== 1) return
+    if (attempt !== undefined ? (item.state !== 'uncertain' || item.attempt_count !== attempt)
+      : (item.state !== 'uncertain' && !(item.state === 'processing' && item.dispatch_started_at !== null))) return
+    await event(client, row, 'action_reconciliation_pending', 'system', item.proposal_version, action)
+  })
+}
+
+export function listReattemptRecovery(store: Store) {
+  return inTransaction(store.pool, async client => (await client.query<Ref & { action: string }>(
+    `SELECT a.tenant_id AS tenant,a.conversation_id AS id,t.scope,a.action_id AS action
+    FROM actions a JOIN tenants t USING (tenant_id) JOIN conversations c USING (tenant_id,conversation_id)
+    WHERE a.payload_version=1 AND t.scope='evaluator' AND t.disabled_at IS NULL AND c.revoked_at IS NULL
+      AND c.credential_expires_at>clock_timestamp() AND a.dispatch_started_at IS NOT NULL
+      AND (a.state='uncertain' OR (a.state='processing' AND a.lease_expires_at<=clock_timestamp()))
+    ORDER BY greatest(a.updated_at,(SELECT max(e.created_at) FROM timeline_events e
+      WHERE e.tenant_id=a.tenant_id AND e.ndr_id=a.ndr_id AND e.action_id=a.action_id
+        AND e.event_type='action_reconciliation_pending')),a.action_id LIMIT 10`,
+  )).rows, store.budget)
+}
+
 // Only authoritative remote evidence may resolve an uncertain dispatch.
-export function reconcile(store: Store, tenant: Tenant, action: string, evidence: 'confirmed' | 'rejected') {
-  return withAction(store, tenant, action, (client, item, row) =>
-    transition(client, store, tenant, item, row, 'reconciliation', evidence),
-  )
+export function reconcile(store: Store, tenant: Tenant, action: string, evidence: 'confirmed' | 'rejected', attempt?: number) {
+  return withAction(store, tenant, action, async (client, item, row) => {
+    if (item.payload_version === 1 && item.attempt_count !== attempt) return false
+    return transition(client, store, tenant, item, row, 'reconciliation', evidence)
+  })
 }

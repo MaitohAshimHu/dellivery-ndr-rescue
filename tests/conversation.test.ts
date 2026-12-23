@@ -17,6 +17,19 @@ const service = {
   message: vi.fn(async () => ({ messages: [{ text: 'When?' }] })),
 }
 const app = createApp(undefined, { enabled: true, service })
+
+it.each([
+  ['2026-12-25T23:59:59+05:30', 'in 2 days morning', undefined],
+  ['2026-12-26T23:59:59+05:30', 'tomorrow morning', undefined],
+  ['2026-12-27T23:59:59+05:30', 'tomorrow morning', '2026-12-28'],
+  ['2026-12-25T23:59:59+05:30', 'in 3 days morning', '2026-12-28'],
+  ['2026-12-25T23:59:59+05:30', 'in 4 days morning', undefined],
+  ['2026-04-30T23:59:59+05:30', 'tomorrow morning', '2026-05-01'],
+  ['2026-12-31T23:59:59+05:30', 'tomorrow morning', '2027-01-01'],
+])('evaluates %s and %s in the customer conversation window', (clock, text, date) => {
+  expect(interpret(text, new Date(clock))).toEqual(date === undefined
+    ? { kind: 'invalid', slot: 'morning' } : { kind: 'choice', choice: { date, slot: 'morning' } })
+})
 function post(url: string, data: unknown, type = 'application/json') {
   return app.request(url, {
     method: 'POST', headers: { 'Content-Type': type },

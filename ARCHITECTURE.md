@@ -201,18 +201,28 @@ authorized customer web chat. The current web UI provides a scheduling preview.
    supersede the old version. After an earlier presentation, require an explicit
    matching date and slot. Unrelated or ambiguous text requests clarification.
    Human-owned sessions accept inbound messages and pause automated replies.
-5. A valid confirmation currently leaves the proposal presented and returns
-   `Booking is currently unavailable. No delivery appointment has been booked.`
-   The service creates zero re-attempt actions and records no shipment resolution.
-   STOP returns an empty message array, closes affected conversations and creates
-   the existing deduplicated local opt-out work. Provider dispatch and remote
-   reconciliation belong to Commit 8 and require fresh confirmation where applicable.
+5. With a verified evidence adapter, a fresh confirmation consumes the current
+   proposal and commits one versioned encrypted wire payload and action key.
+   Concurrent matching confirmations converge on that action. The executor
+   commits an exact-action dispatch marker before invoking the single-attempt
+   POST outside the transaction. It reads the shipment for correlated evidence
+   before success. The verified success message commits with the outcome and
+   conversation closure. An authorized result-only continuation can retrieve
+   it without reopening the chat.
+6. The default evidence adapter leaves the proposal presented and reports
+   booking unavailable. The operator observed a matching AWB, status string
+   and a timeline event string. Live correlation, booking and rejection
+   semantics and replay guarantees remain open for Prompt 11. STOP remains
+   local, returns an empty message array and records deduplicated opt-out work.
 
 The adapter uses a single 22-second response deadline spanning body reading,
 interactive TMS reads and persistence. It reserves up to three seconds for
 the opening transaction and keeps the reader's four-second attempt cap. The
 lazy conversation pool has five connections, a five-second acquisition timeout,
-a 2.5-second statement timeout and a 1.5-second lock timeout. Cancellation
+a 2.5-second statement timeout and a 1.5-second lock timeout. Request-scoped
+checkout, lock and statement waits also obey the remaining budget. The final
+marker statement checks a database-clock cutoff and the IST window, and the
+executor reserves time for the shipment read and result commit. Cancellation
 propagates to body reads, the TMS client and transaction boundaries. The
 response clears its timeout and abort listener on completion. A database
 operation already in progress may finish after an HTTP timeout. Check durable
@@ -325,8 +335,8 @@ because pg returns bigint as text.
   supersedes the previous version. Confirmation checks the captured versions,
   current IST window and applicable PIN evidence. A clear latest confirmation
   passed directly to the persistence confirmation API consumes the proposal and
-  commits one encrypted `actions` body and UUID key. The evaluator service defers
-  this operation until Commit 8 can execute and reconcile it.
+  commits one encrypted `actions` body and UUID key. Commit 8 adds a versioned
+  evaluator re-attempt payload containing the exact serialized provider body.
   PostgreSQL compares proposal expiry at presentation and consumption. Equality
   means expired. The injectable business clock governs IST delivery dates only
   and defaults to the database time. When PIN validation is unavailable, the
@@ -346,9 +356,23 @@ because pg returns bigint as text.
   dispatch. Lease expiry before authorization allows
   two automatic reclaims. A third expired claim leaves a blocked action
   with its payload and key for review. Only dispatch authorization increments
-  provider attempts. Expiry after authorization requires reconciliation. A verified safe
-  retry uses the stored body and key. An uncertain action leaves the dispatch
-  queue until authoritative success or rejection is recorded.
+  provider attempts. Expiry after authorization requires reconciliation.
+  Migration 005 records each versioned marker immutably. Migration 006 adds
+  distinct pre-dispatch deferral outcome codes (`database_deferred`,
+  `configuration_deferred`, `deadline_deferred`, `dispatch_deferred`) alongside
+  `quota_deferred`, with matching timeline events and strict lease/attempt
+  guards. Every pre-dispatch failure releases its lease cleanly back to
+  `pending` with overflow-safe scheduling without incrementing
+  `attempt_count`, or blocks as `authorization_required` on credential
+  expiry/revocation/integrity failure (keeping blocked `reattempt` actions
+  excluded from queue claims). A proof-backed replay
+  can requeue the same action once, with the same body and key, while the original
+  authorization and proof expiry still permit it. Material corrections,
+  cancellations, STOP and takeover revoke authorization even during review.
+  The bounded operator recovery pass can read marked actions after a restart.
+  It uses the original grant and can record an outcome without scheduling a POST.
+  Failed or unresolvable recovery attempts rotate their queue position via
+  `action_reconciliation_pending` to prevent head-of-line starvation.
 - `scheduled_jobs` enforces one reminder and one silence handoff. Completion
   records a local scheduling decision. The default reminder delay is 15 minutes.
   A second 15-minute delay starts at reminder completion. Jobs count claims

@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg'
-import { transaction } from '../db.ts'
+import { budgetedTransaction, checkBudget, transaction } from '../db.ts'
+import type { DatabaseBudget } from '../db.ts'
 import { policy } from './protection.ts'
 import type { Config } from './protection.ts'
 
@@ -16,6 +17,7 @@ export interface Store {
   businessClock?: () => Date
   transactionClient?: PoolClient
   signal?: AbortSignal
+  budget?: DatabaseBudget
 }
 export type Actor = 'assistant' | 'human' | 'customer' | 'system'
 export interface Conversation extends Ref {
@@ -41,9 +43,11 @@ export interface Conversation extends Ref {
   hasInbound: boolean
   identified: boolean
   suppressed: boolean
+  closeReason?: 'stop' | 'resolved' | 'rto' | 'closed' | null
 }
 
-export async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>) {
+export async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>, budget?: DatabaseBudget) {
+  if (budget) return budgetedTransaction(pool, budget, work)
   const client = await pool.connect()
   try {
     return await transaction(client, () => work(client))
@@ -86,7 +90,7 @@ export async function readConversation(db: Pool | PoolClient, ref: Ref, lock = f
   const result = await db.query<Conversation>(
     `SELECT c.tenant_id AS tenant,c.scope,c.conversation_id AS id,
     clock_timestamp() AS "databaseTime",c.ndr_id AS ndr,n.reason_code AS "reasonCode",c.version,c.action_version AS "actionVersion",c.state,c.owner,c.owner_ref AS "ownerRef",c.current_proposal_version AS proposal,
-    c.next_message_seq AS sequence,c.closed_at IS NOT NULL AS closed,
+    c.next_message_seq AS sequence,c.closed_at IS NOT NULL AS closed,c.close_reason AS "closeReason",
     t.disabled_at IS NULL AND c.revoked_at IS NULL AND (c.scope='demo' OR
       (c.credential_expires_at>clock_timestamp() AND c.session_expires_at>clock_timestamp())) AS authorized,
     n.customer_ref IS NOT NULL AS identified,c.last_inbound_at IS NOT NULL AS "hasInbound",
@@ -108,17 +112,19 @@ export async function locked<T>(
   work: (client: PoolClient, row: Conversation) => Promise<T>,
 ) {
   async function run(client: PoolClient) {
+    checkBudget(store.budget)
     store.signal?.throwIfAborted()
     await lockTenant(client, ref)
     const row = await readConversation(client, ref, true)
     if (!row) throw Error('Conversation unavailable')
     store.signal?.throwIfAborted()
     const result = await work(client, row)
+    checkBudget(store.budget)
     store.signal?.throwIfAborted()
     return result
   }
   // Re-read state after each operation, keeping the outer turn's locks through commit.
-  return store.transactionClient ? run(store.transactionClient) : inTransaction(store.pool, run)
+  return store.transactionClient ? run(store.transactionClient) : inTransaction(store.pool, run, store.budget)
 }
 
 export function eligible(row: Conversation) {
@@ -186,6 +192,16 @@ export async function invalidateProposal(client: PoolClient, row: Conversation) 
   if (result.rowCount) await event(client, row, 'proposal_superseded', 'system', row.proposal)
 }
 
+export async function cancelUndispatchedReattempt(client: PoolClient, row: Conversation) {
+  const cancelled = await client.query<{ action_id: string; proposal_version: number }>(
+    `UPDATE actions SET state='failed',outcome_code='cancelled',lease_token=NULL,lease_expires_at=NULL,
+      updated_at=clock_timestamp(),completed_at=clock_timestamp() WHERE tenant_id=$1 AND conversation_id=$2
+        AND payload_version=1 AND state IN ('pending','processing') AND dispatch_started_at IS NULL
+      RETURNING action_id,proposal_version`, [row.tenant, row.id],
+  )
+  for (const action of cancelled.rows) await event(client, row, 'action_cancelled', 'system', action.proposal_version, action.action_id)
+}
+
 export async function close(
   client: PoolClient,
   config: Config,
@@ -197,9 +213,11 @@ export async function close(
   await cancelJobs(client, row, reason === 'stop' ? 'stop' : 'closed')
   await client.query(
     `UPDATE conversations SET state=$3,closed_at=clock_timestamp(),close_reason=$4,
+    action_version=CASE WHEN $4='stop' OR $4='closed' THEN NULL ELSE action_version END,
     updated_at=clock_timestamp(),version=version+1 WHERE tenant_id=$1 AND conversation_id=$2`,
     [row.tenant, row.id, reason === 'resolved' || reason === 'rto' ? 'resolved' : 'closed', reason],
   )
+  if (reason === 'stop' || reason === 'closed') await cancelUndispatchedReattempt(client, row)
   await client.query(
     `UPDATE messages m SET purge_after=c.closed_at+$3 * interval '24 hours'
     FROM conversations c WHERE m.tenant_id=$1 AND m.conversation_id=$2

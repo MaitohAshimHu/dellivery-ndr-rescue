@@ -11,11 +11,21 @@ export type ReadResult = { status?: number } & (
 
 interface ReadAttemptOptions {
   signal?: AbortSignal
+  readBody?: boolean
   onResponseSettled?: () => void
   onRateLimit?: (seconds: number | undefined) => void | Promise<void>
 }
 
-async function consume(response: Response, signal: AbortSignal, onRateLimit?: ReadAttemptOptions['onRateLimit']): Promise<ReadResult> {
+export type ReadTarget = { params: Record<string, string> } | { shipmentAwb: string }
+export type ReattemptWire = { awb: string; idempotencyKey: string; body: string }
+const sandboxOrigin = 'https://d2fx6o52qv8n2b.cloudfront.net'
+
+async function consume(
+  response: Response,
+  signal: AbortSignal,
+  onRateLimit?: ReadAttemptOptions['onRateLimit'],
+  readBody = true,
+): Promise<ReadResult> {
   const { status, redirected } = response
   if (signal.aborted || status !== 200 || redirected) {
     void response.body?.cancel().catch(() => {})
@@ -29,6 +39,11 @@ async function consume(response: Response, signal: AbortSignal, onRateLimit?: Re
       }
     }
     return { kind: 'http_failure', status, redirected, retryAfterSeconds: seconds }
+  }
+
+  if (!readBody) {
+    void response.body?.cancel().catch(() => {})
+    return { kind: 'ok', status, body: undefined }
   }
 
   const reader = response.body?.getReader()
@@ -68,16 +83,13 @@ async function consume(response: Response, signal: AbortSignal, onRateLimit?: Re
 }
 
 // One deadline covers headers and body even if the transport ignores abort.
-export async function readNdrJson(
-  request: typeof fetch, apiKey: string, params: Record<string, string>, timeoutMs: number,
-  options: ReadAttemptOptions = {},
+async function requestJson(
+  request: typeof fetch, url: URL, init: RequestInit, timeoutMs: number, options: ReadAttemptOptions,
 ): Promise<ReadResult> {
   if (options.signal?.aborted) {
     options.onResponseSettled?.()
     return { kind: 'cancelled' }
   }
-  const url = new URL('/v1/ndr', 'https://d2fx6o52qv8n2b.cloudfront.net')
-  url.search = new URLSearchParams(params).toString()
   const controller = new AbortController()
   let status: number | undefined
   let finish: (result: ReadResult) => void
@@ -91,12 +103,9 @@ export async function readNdrJson(
   options.signal?.addEventListener('abort', cancel, { once: true })
   async function fetchAndConsume(): Promise<ReadResult> {
     try {
-      const response = await request(url, {
-        method: 'GET', headers: { Authorization: 'Bearer ' + apiKey },
-        redirect: 'error', signal: controller.signal,
-      })
+      const response = await request(url, { ...init, redirect: 'error', signal: controller.signal })
       status = response.status
-      return consume(response, controller.signal, options.onRateLimit)
+      return consume(response, controller.signal, options.onRateLimit, options.readBody ?? true)
     } finally {
       // A timeout can win the race before fetch returns its headers.
       options.onResponseSettled?.()
@@ -111,4 +120,21 @@ export async function readNdrJson(
     clearTimeout(timer)
     options.signal?.removeEventListener('abort', cancel)
   }
+}
+
+export function readTmsJson(request: typeof fetch, apiKey: string, target: ReadTarget, timeoutMs: number,
+  options: ReadAttemptOptions = {}) {
+  const path = 'shipmentAwb' in target ? '/v1/shipments/' + encodeURIComponent(target.shipmentAwb) : '/v1/ndr'
+  const url = new URL(path, sandboxOrigin)
+  if ('params' in target) url.search = new URLSearchParams(target.params).toString()
+  return requestJson(request, url, { method: 'GET', headers: { Authorization: 'Bearer ' + apiKey } }, timeoutMs,
+    { ...options, readBody: true })
+}
+
+export function postReattemptJson(request: typeof fetch, apiKey: string, wire: ReattemptWire, timeoutMs: number,
+  options: ReadAttemptOptions = {}) {
+  const url = new URL('/v1/shipments/' + encodeURIComponent(wire.awb) + '/reattempt', sandboxOrigin)
+  return requestJson(request, url, { method: 'POST', body: wire.body, headers: {
+    Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json', 'Idempotency-Key': wire.idempotencyKey,
+  } }, timeoutMs, { ...options, readBody: options.readBody === true })
 }

@@ -1,7 +1,12 @@
 import { conversationChecks } from './conversation.integration.ts'
+import { reattemptChecks } from './reattempt.integration.ts'
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { delimiter, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { Pool } from 'pg'
 import { persistenceChecks } from './persistence.integration.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
@@ -12,6 +17,48 @@ import { createTmsReliability } from '../server/tms/reliability.ts'
 
 let stage = 'configuration'
 let category = 'missing_configuration'
+
+async function checkEvaluatorCli(pool: Pool, testDatabaseUrl: string) {
+  const run = promisify(execFile)
+  const options = {
+    cwd: fileURLToPath(new URL('..', import.meta.url)), timeout: 30_000, maxBuffer: 32_768,
+    env: { ...process.env, TEST_DATABASE_URL: testDatabaseUrl,
+      PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter) },
+  }
+  const fixtureSchemas = async () => (await pool.query(`SELECT nspname FROM pg_namespace
+    WHERE starts_with(nspname,'eval_verify_') ORDER BY nspname`)).rows
+  const initialSchemas = await fixtureSchemas()
+  for (const isolation of [false, true]) {
+    const { stdout, stderr } = await run('npm', ['run', '--silent', 'eval:verify', '--', '--synthetic', '--allow-write',
+      ...(isolation ? ['--check-isolation'] : [])], options)
+    assert.doesNotMatch(stderr, /unsettled top-level await/i)
+    assert.deepEqual(JSON.parse(stdout), {
+      ok: true, http: { start: 200, ...(isolation ? { isolation_a: 404, isolation_b: 404, isolation_start: 200 } : {}),
+        proposal: 200, confirm: 200, repeat: 200 },
+      fixture_created: true, unreachable_verified: true, clean_baseline: true,
+      ...(isolation ? { tenant_isolation_verified: true } : {}), proposal_verified: true,
+      unchanged_before_confirmation: true, reply_verified: true, booking_delta: 1,
+      repeated_reply_verified: true, bookings_after_repeat: 1,
+    })
+    assert.deepEqual(await fixtureSchemas(), initialSchemas)
+  }
+  for (const [args, failure, databaseUrl] of [
+    [['--synthetic'], 'write_approval_required', testDatabaseUrl],
+    [['--allow-write'], 'sandbox_contract_unavailable', testDatabaseUrl],
+    [['--synthetic', '--allow-write'], 'synthetic_database_unavailable', 'postgresql://rescue@127.0.0.1/not_rescue_test'],
+  ] as const) {
+    await assert.rejects(run('npm', ['run', '--silent', 'eval:verify', '--', ...args], {
+      ...options, env: { ...options.env, TEST_DATABASE_URL: databaseUrl },
+    }), error => {
+      const result = error as { code?: number; stdout?: string; stderr?: string }
+      assert.equal(result.code, 1)
+      assert.doesNotMatch(result.stderr ?? '', /unsettled top-level await/i)
+      assert.deepEqual(JSON.parse(result.stdout ?? ''), { ok: false, failure })
+      return true
+    })
+  }
+  assert.deepEqual(await fixtureSchemas(), initialSchemas)
+}
 
 async function testDatabase() {
   const input = process.env.TEST_DATABASE_URL
@@ -45,7 +92,7 @@ async function testDatabase() {
     await Promise.all([migrate(pool), migrate(pool)])
     await migrate(pool)
     const files = async () => (await pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql'])
     const config = persistenceConfig({
       IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
       DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
@@ -70,7 +117,7 @@ async function testDatabase() {
     // Exercise migration from an untracked 001 installation all the way through 004.
     await pool.query('DROP TABLE schema_migrations')
     await migrate(pool)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql'])
     assert.equal((await pool.query('SELECT reason_code FROM ndr_events')).rows[0].reason_code, 'original')
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
     await pool.query('CREATE SCHEMA ' + schema)
@@ -150,10 +197,22 @@ async function testDatabase() {
       'uncertain',
     )
     await pool.query('DROP INDEX actions_blocked')
+    // Force 005 to fail after adding action columns on an installed 004 schema.
+    await pool.query('CREATE TABLE reattempt_replays(placeholder integer)')
+    await assert.rejects(migrate(pool))
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql'])
+    assert(!(await pool.query('SELECT * FROM actions LIMIT 0')).fields.some(field => field.name === 'payload_version'))
+    await pool.query('DROP TABLE reattempt_replays')
+    // Force 006 to fail after dropping the v1 outcome constraint on an installed 005 schema.
+    await pool.query("ALTER TABLE actions ADD CONSTRAINT actions_outcome_code_v2_check CHECK (true)")
+    await assert.rejects(migrate(pool))
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql'])
+    await pool.query('ALTER TABLE actions DROP CONSTRAINT actions_outcome_code_v2_check')
     await Promise.all([migrate(pool), migrate(pool)])
     const repaired = (await pool.query('SELECT * FROM actions WHERE action_id=$1', [oldAction])).rows[0]
     assert.equal(repaired.state, 'blocked')
     assert.equal(repaired.block_reason, 'authorization_required')
+    assert.equal(repaired.payload_version, 0)
     assert(repaired.idempotency_key === oldKey && repaired.payload_ciphertext.equals(oldPayload))
     await assert.rejects(pool.query("UPDATE actions SET payload_ciphertext='altered' WHERE action_id=$1", [oldAction]))
     assert.deepEqual(
@@ -166,7 +225,7 @@ async function testDatabase() {
       ).rows[0].credential_fingerprint.equals(fingerprint),
     )
     await migrate(pool)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql'])
     assert.equal((await pool.query("SELECT next_page FROM ndr_poll_progress WHERE tenant_id='progress-only'")).rows[0].next_page, 7)
     assert.deepEqual(await beforeUpgrade(), original)
     assert.deepEqual((await pool.query('SELECT * FROM ndr_poll_progress')).rows, progress)
@@ -299,6 +358,9 @@ async function testDatabase() {
     try {
       await persistenceChecks(pool, second, name => { stage = name })
       await conversationChecks(pool, second, config, name => { stage = name })
+      await reattemptChecks(pool, second, config, name => { stage = name })
+      stage = 'operator_eval_verify_http'
+      await checkEvaluatorCli(pool, input)
       stage = 'cleanup'
       assert.equal(pool.waitingCount + second.waitingCount, 0)
       assert.equal(pool.totalCount, pool.idleCount)

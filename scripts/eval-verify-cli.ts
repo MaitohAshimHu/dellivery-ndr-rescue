@@ -1,0 +1,19 @@
+import { parseOptions, verifyEvaluator } from './eval-verify.ts'
+import type { Summary } from './eval-verify.ts'
+
+const options = parseOptions(process.argv.slice(2))
+let summary: Summary
+if (!options) summary = { ok: false, failure: 'invalid_arguments' }
+else if (options.synthetic && options.allowWrite) {
+  try {
+    const { verifyLocalFixture } = await import('./eval-verify-local.ts')
+    summary = await verifyLocalFixture(options)
+  } catch {
+    summary = { ok: false, failure: 'synthetic_database_unavailable' }
+  }
+} else {
+  // No live fixture creation or booking timeline contract is currently verified.
+  summary = await verifyEvaluator(options, { primary: process.env.TMS_API_KEY, secondary: process.env.EVAL_VERIFY_SECOND_TMS_API_KEY })
+}
+console.log(JSON.stringify(summary))
+if (!summary.ok) process.exitCode = 1

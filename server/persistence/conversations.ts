@@ -7,6 +7,7 @@ import {
   append,
   bindTenant,
   cancelJobs,
+  cancelUndispatchedReattempt,
   close,
   eligible,
   event,
@@ -24,11 +25,12 @@ export async function takeOver(client: PoolClient, row: Conversation, operator: 
   await invalidateProposal(client, row)
   await cancelJobs(client, row, 'takeover')
   await client.query(
-    `UPDATE conversations SET owner='human',owner_ref=$3,version=version+1,
+    `UPDATE conversations SET owner='human',owner_ref=$3,version=version+1,action_version=NULL,
     state=CASE WHEN state='awaiting_confirmation' THEN 'collecting' ELSE state END,
     updated_at=clock_timestamp() WHERE tenant_id=$1 AND conversation_id=$2`,
     [row.tenant, row.id, operator],
   )
+  await cancelUndispatchedReattempt(client, row)
   await event(client, row, 'human_takeover', operator ? 'human' : 'system')
 }
 
@@ -69,11 +71,33 @@ export function isStop(text: string) {
   return /^stop[.!]?$/i.test(text.trim())
 }
 
-export function conversations(pool: Pool, config: Config, options: Pick<Store, 'transactionClient' | 'signal'> = {}) {
-  const store = { pool, config, transactionClient: options.transactionClient, signal: options.signal }
+export function conversations(pool: Pool, config: Config, options: Pick<Store, 'transactionClient' | 'signal' | 'budget'> = {}) {
+  const store = { pool, config, ...options }
 
   function tokenFor(ref: Ref) {
     return config.digest('continuation', ref.tenant, ref.id).toString('base64url')
+  }
+
+  async function resolve(token: string, resolved: boolean): Promise<Ref | null> {
+    if (!/^[\w-]{43}$/.test(token)) return null
+    return inTransaction(pool, async client => {
+      const result = await client.query<Ref>(
+        `SELECT tenant_id AS tenant,conversation_id AS id,scope
+        FROM conversations JOIN tenants USING (tenant_id,scope)
+        WHERE scope='evaluator' AND token_digest=$1 AND disabled_at IS NULL AND revoked_at IS NULL
+          AND (CASE WHEN $2 THEN close_reason='resolved' AND EXISTS (SELECT FROM actions a
+            WHERE a.tenant_id=conversations.tenant_id AND a.conversation_id=conversations.conversation_id
+              AND a.proposal_version=conversations.current_proposal_version AND a.payload_version=1
+              AND a.state='succeeded' AND a.result_message_seq IS NOT NULL) ELSE closed_at IS NULL END)
+          AND session_expires_at>clock_timestamp() AND credential_expires_at>clock_timestamp()`,
+        [config.digest('lookup', token), resolved],
+      )
+      const ref = result.rows[0]
+      if (!ref || tokenFor(ref) !== token) return null
+      const row = await readConversation(client, ref)
+      return row?.authorized && (resolved ? row.closeReason === 'resolved' : !row.closed) && !row.suppressed
+        && (await recoverCredential(ref, client, config)) ? ref : null
+    }, options.budget)
   }
 
   // Cleanup uses the same lock order, including for disabled tenants. It never grants access.
@@ -185,28 +209,15 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         const greeting = await openingMessage(client, config, row, opening)
         store.signal?.throwIfAborted()
         return { ...ref, token, greeting }
-      })
+      }, options.budget)
     },
 
-    async resume(token: string): Promise<Ref | null> {
-      if (!/^[\w-]{43}$/.test(token)) return null
-      const result = await pool.query<Ref>(
-        `SELECT tenant_id AS tenant,conversation_id AS id,scope
-        FROM conversations JOIN tenants USING (tenant_id,scope)
-        WHERE scope='evaluator' AND token_digest=$1 AND disabled_at IS NULL AND revoked_at IS NULL
-          AND closed_at IS NULL AND session_expires_at>clock_timestamp() AND credential_expires_at>clock_timestamp()`,
-        [config.digest('lookup', token)],
-      )
-      const ref = result.rows[0]
-      if (!ref || tokenFor(ref) !== token) return null
-      const row = await readConversation(pool, ref)
-      return row?.authorized && !row.closed && !row.suppressed && (await recoverCredential(ref, pool, config))
-        ? ref
-        : null
-    },
+    resume: (token: string) => resolve(token, false),
+    resumeResolved: (token: string) => resolve(token, true),
 
     async load(ref: Ref) {
-      const row = await readConversation(pool, ref)
+      const row = options.budget ? await inTransaction(pool, client => readConversation(client, ref), options.budget)
+        : await readConversation(pool, ref)
       return row?.authorized ? row : null
     },
 
@@ -239,12 +250,13 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
           options.pendingIntent === 'unrelated' ||
           (!options.pendingIntent &&
             /^(?:ok(?:ay)?(?:[, ]+thanks)?|thanks|thank you|yes)[.!]?$/i.test(text.trim()))
-        if (row.state === 'action_pending' && !benign) {
+        if ((row.state === 'action_pending' || row.state === 'needs_review') && row.actionVersion && !benign) {
           await client.query(
             `UPDATE conversations SET state='needs_review',action_version=NULL
             WHERE tenant_id=$1 AND conversation_id=$2`,
             [ref.tenant, ref.id],
           )
+          await cancelUndispatchedReattempt(client, row)
           await event(client, row, 'action_review_requested', 'customer', row.proposal)
         }
         return { ...result, accepted: true }

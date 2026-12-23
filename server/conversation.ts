@@ -2,11 +2,15 @@ import type { PoolClient } from 'pg'
 import type { z } from 'zod'
 import { slots } from '../shared/contracts.ts'
 import type { proposal, startInput } from '../shared/contracts.ts'
+import type { DatabaseBudget } from './db.ts'
+import { loadReattempt, reattemptResult } from './persistence/actions.ts'
 import { conversations, isStop } from './persistence/conversations.ts'
-import { loadProposal, saveProposal } from './persistence/proposals.ts'
+import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
 import { locked, readConversation } from './persistence/records.ts'
 import type { Ref, Store } from './persistence/records.ts'
 import type { TmsClient } from './tms/client.ts'
+import type { ReattemptClient, StoredReattempt } from './tms/reattempt.ts'
+import { advanceReattempt } from './reattempt.ts'
 import { deliveryWindow } from './window.ts'
 
 const reason = 'CUSTOMER_NOT_REACHABLE'
@@ -14,10 +18,7 @@ const opening = "We couldn't complete your delivery. Which date and slot would y
 const askDate = 'Please choose today or one of the next three days in IST, excluding Sundays.'
 const askSlot = 'Which slot would you like, morning, afternoon or evening?'
 type Choice = Partial<z.infer<typeof proposal>>
-export interface TurnBudget {
-  signal: AbortSignal
-  deadlineMs: number
-}
+export type TurnBudget = DatabaseBudget
 
 type Failure = 'missing' | 'conflict' | 'authentication' | 'rate_limit' | 'timeout' | 'provider' | 'unavailable'
 
@@ -103,7 +104,8 @@ export function interpret(text: string, now: Date) {
   return { kind: confirm ? 'confirm' : 'choice', choice } as const
 }
 
-async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref, version: string, text: string, now: Date) {
+async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref, version: string, text: string, now: Date,
+  dispatchEnabled = false) {
   const current = await loadProposal(store, ref)
   if (current && current.value.kind !== 'reattempt') return output()
   const previous: Choice = current?.value.kind === 'reattempt' ? current.value : {}
@@ -129,7 +131,10 @@ async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref
         (current.corrected && (!date || !slot))) {
       return reply(`Please confirm the current choice by saying "confirm ${previous.date} ${previous.slot}".`)
     }
-    // Until dispatch and reconciliation exist, leave the proposal unconsumed.
+    if (dispatchEnabled && ref.scope === 'evaluator') {
+      const action = await confirmProposal(store, ref, { version, proposal: current.version, decision: 'confirm', shipmentReattempt: true })
+      if (action) return { action }
+    }
     return reply('Booking is currently unavailable. No delivery appointment has been booked.')
   }
   if (input.kind !== 'choice') {
@@ -149,30 +154,74 @@ async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref
   return reply(date && !slot ? askSlot : askDate)
 }
 
-export function conversationService(store: Store, tms: TmsClient) {
-  const sessions = conversations(store.pool, store.config)
+function matchesConfirmation(text: string, target: StoredReattempt, now: Date) {
+  const decision = interpret(text, text.includes(target.date) ? new Date(target.date + 'T12:00:00+05:30') : now)
+  return decision.kind === 'confirm' && (!decision.choice.date || decision.choice.date === target.date)
+    && (!decision.choice.slot || decision.choice.slot === target.slot)
+}
+
+function statusRequest(text: string) {
+  return /^booking status[.!?]?$/i.test(text.trim())
+}
+
+export function conversationService(store: Store, tms: TmsClient, client?: ReattemptClient) {
+  async function resolveAction(ref: Ref, action: string, budget: TurnBudget, advance: boolean) {
+    const scoped = { ...store, budget, signal: budget.signal }
+    if (client && advance) {
+      try {
+        await advanceReattempt(scoped, ref, action, client, budget)
+      } catch {
+        // A marked action survives transport, finalization and ambiguous commit failures.
+      }
+    }
+    budget.signal.throwIfAborted()
+    return output(await reattemptResult(scoped, ref, action) ?? undefined)
+  }
+
   async function turn(ref: Ref, text: string, budget: TurnBudget) {
+    const sessions = conversations(store.pool, store.config, { budget })
     const before = await sessions.load(ref)
     if (!before) throw new ConversationError('missing')
-    return locked({ ...store, signal: budget.signal }, ref, async (client, row) => {
-      if (!row.authorized || row.closed || row.suppressed) throw new ConversationError('missing')
-      const scoped = { ...store, transactionClient: client, signal: budget.signal }
+    const result = await locked({ ...store, signal: budget.signal, budget }, ref, async (db, row) => {
+      if (!row.authorized || row.suppressed) throw new ConversationError('missing')
+      const scoped = { ...store, transactionClient: db, signal: budget.signal, budget }
       const chat = conversations(store.pool, store.config, scoped)
+      const now = store.businessClock?.() ?? row.databaseTime
+      if (isStop(text)) {
+        if (row.closed && row.closeReason !== 'resolved') throw new ConversationError('missing')
+        await chat.inbound(ref, text)
+        return output()
+      }
+      const existing = await loadReattempt(scoped, ref)
+      const duplicate = existing && (statusRequest(text) || matchesConfirmation(text, existing.target, now))
+      if (row.closed) {
+        if (row.closeReason === 'resolved' && duplicate) return { action: existing.id }
+        throw new ConversationError('missing')
+      }
+      if (row.owner !== 'human' && duplicate) {
+        await chat.inbound(ref, text, undefined, { pendingIntent: 'unrelated' })
+        return { action: existing.id }
+      }
+      if (existing && (row.state === 'action_pending' || row.state === 'needs_review')) {
+        await chat.inbound(ref, text)
+        return output()
+      }
       if (row.version !== before.version && !isStop(text))
         throw new ConversationError('conflict')
       const result = await chat.inbound(ref, text)
       if (!result.accepted) throw new ConversationError('missing')
       if (result.suppressed || row.owner === 'human' || row.reasonCode !== reason ||
           row.state === 'action_pending' || row.state === 'needs_review') return output()
-      const updated = await readConversation(client, ref)
+      const updated = await readConversation(db, ref)
       if (!updated?.authorized) throw new ConversationError('missing')
-      return answer(scoped, ref, updated.version, text, store.businessClock?.() ?? updated.databaseTime)
+      return answer(scoped, ref, updated.version, text, store.businessClock?.() ?? updated.databaseTime, client?.dispatchEnabled)
     })
+    return 'action' in result && result.action ? resolveAction(ref, result.action, budget, true) : result
   }
   return {
     turn,
     async start(input: z.infer<typeof startInput>, budget: TurnBudget) {
-      const chat = conversations(store.pool, store.config, { signal: budget.signal })
+      const chat = conversations(store.pool, store.config, { signal: budget.signal, budget })
       const ref = await chat.start(interactiveReader(tms, budget), {
         scope: 'evaluator', awb: input.awb, apiKey: input.tms_api_key,
       }, opening)
@@ -180,9 +229,20 @@ export function conversationService(store: Store, tms: TmsClient) {
       return { conversation_id: ref.token, ...output(ref.greeting) }
     },
     async message(id: string, text: string, budget: TurnBudget) {
+      const scoped = { ...store, budget, signal: budget.signal }
+      const sessions = conversations(store.pool, store.config, scoped)
       const ref = await sessions.resume(id)
-      if (!ref) throw new ConversationError('missing')
-      return turn(ref, text, budget)
+      if (ref) return turn(ref, text, budget)
+      const resolved = await sessions.resumeResolved(id)
+      if (!resolved) throw new ConversationError('missing')
+      if (isStop(text)) {
+        await sessions.inbound(resolved, text)
+        return output()
+      }
+      const action = await loadReattempt(scoped, resolved)
+      if (!action || !(statusRequest(text) || matchesConfirmation(text, action.target, store.businessClock?.() ?? new Date())))
+        throw new ConversationError('missing')
+      return resolveAction(resolved, action.id, budget, false)
     },
   }
 }
