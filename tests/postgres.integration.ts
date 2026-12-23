@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { Pool } from 'pg'
+import { persistenceChecks } from './persistence.integration.ts'
+import { persistenceConfig } from '../server/persistence/protection.ts'
 import { migrate } from '../scripts/db-init.ts'
 import { scanOpenNdrs } from '../server/tms/ingestion.ts'
+import { postgresLimiter } from '../server/tms/postgres-rate-limiter.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
 
 let stage = 'configuration'
@@ -22,11 +25,12 @@ async function testDatabase() {
   const schema = 'ndr_test_' + randomUUID().replaceAll('-', '')
   // Only the internally generated identifier is interpolated. The search path
   // excludes public, even when the isolated schema has no tables yet.
-  const pool = new Pool({
+  const testOptions = {
     host: url.hostname === '[::1]' ? '::1' : '127.0.0.1', port: Number(url.port || 5432),
     database: 'rescue_test', user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
     options: '-c search_path=' + schema, connectionTimeoutMillis: 3000,
-  })
+  }
+  const pool = new Pool({ ...testOptions, max: 5 })
   let created = false
   try {
     assert.equal((await pool.query('SELECT current_database() AS name')).rows[0].name, 'rescue_test')
@@ -39,19 +43,133 @@ async function testDatabase() {
     category = 'migration_check'
     await Promise.all([migrate(pool), migrate(pool)])
     await migrate(pool)
-    assert.equal((await pool.query('SELECT * FROM schema_migrations')).rowCount, 2)
+    const files = async () => (await pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql'])
+    const config = persistenceConfig({
+      IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
+      DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
+    })
+    const fresh = await scanOpenNdrs(pool, {
+      tenant: 'fresh', apiKey: 'fixture', maxPages: 1, reliability: createTmsReliability(), config,
+      fetch: async () => Response.json({ page: 1, next_page: null, data: [] }),
+    })
+    assert.equal(fresh.status, 'complete')
+    assert.equal((await pool.query("SELECT 1 FROM ndr_poll_progress WHERE tenant_id='fresh'")).rowCount, 1)
     // Recreate only this disposable schema's tables in the original 001 state.
-    await pool.query(`DROP TABLE ${schema}.ndr_events, ${schema}.ndr_poll_progress, ${schema}.schema_migrations`)
+    await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
+    await pool.query('CREATE SCHEMA ' + schema)
     await pool.query(await readFile(new URL('../db/001.sql', import.meta.url), 'utf8'))
-    await pool.query(`INSERT INTO ndr_events VALUES ('a','legacy','001','original','2025-01-01','2025-01-02')`)
+    await pool.query(`INSERT INTO ndr_events VALUES ('a','legacy','001','original','2025-01-01','2025-01-02T00:00:00Z')`)
     // A conflicting table makes 002 fail after ALTER TABLE. The entire migration must roll back.
     await pool.query('CREATE TABLE ndr_poll_progress (placeholder integer)')
     await assert.rejects(migrate(pool))
     assert.equal((await pool.query('SELECT * FROM schema_migrations')).rowCount, 1)
     assert.equal((await pool.query('SELECT * FROM ndr_events')).fields.length, 6)
     await pool.query(`DROP TABLE ${schema}.ndr_poll_progress`)
+    // Exercise migration from an untracked 001 installation all the way through 004.
+    await pool.query('DROP TABLE schema_migrations')
     await migrate(pool)
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql'])
+    assert.equal((await pool.query('SELECT reason_code FROM ndr_events')).rows[0].reason_code, 'original')
+    await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
+    await pool.query('CREATE SCHEMA ' + schema)
+    await pool.query(await readFile(new URL('../db/001.sql', import.meta.url), 'utf8'))
+    await pool.query(`INSERT INTO ndr_events VALUES ('a','legacy','001','original','2025-01-01','2025-01-02T00:00:00Z')`)
+    await pool.query(await readFile(new URL('../db/002.sql', import.meta.url), 'utf8'))
+    await pool.query(`CREATE TABLE schema_migrations(filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`)
+    await pool.query("INSERT INTO schema_migrations(filename) VALUES ('001.sql'),('002.sql')")
+    await pool.query("INSERT INTO ndr_poll_progress VALUES ('progress-only',7,'2026-01-01')")
+    const beforeUpgrade = async () => (await pool.query(`SELECT tenant_id,ndr_id,awb,reason_code,attempted_at,
+      received_at,brand,status,preferred_language FROM ndr_events`)).rows
+    const original = await beforeUpgrade()
+    const progress = (await pool.query('SELECT * FROM ndr_poll_progress')).rows
+    const ledger = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
+    const unmigrated = createTmsReliability({ limiter: postgresLimiter(pool, config) })
+    let requests = 0
+    const denied = await unmigrated.read(
+      async () => {
+        requests++
+        return Response.json({})
+      },
+      'synthetic',
+      {},
+    )
+    assert.equal(denied.kind, 'migration_required')
+    assert.equal(requests, 0)
+    await pool.query('CREATE TABLE scheduled_jobs(placeholder integer)')
+    await assert.rejects(migrate(pool))
+    assert.deepEqual(await files(), ['001.sql', '002.sql'])
+    assert.equal((await pool.query("SELECT to_regclass('tenants') AS t")).rows[0].t, null)
+    await pool.query('DROP TABLE scheduled_jobs')
+    // Recreate an installation where 003 has already been applied and a tenant bound.
+    await pool.query(await readFile(new URL('../db/003.sql', import.meta.url), 'utf8'))
+    await pool.query("INSERT INTO schema_migrations(filename) VALUES ('003.sql')")
+    const fingerprint = config.digest('tenant', 'SYNTHETIC-a')
+    await pool.query("UPDATE tenants SET credential_fingerprint=$1 WHERE tenant_id='a'", [fingerprint])
+    const applied = (await pool.query("SELECT applied_at FROM schema_migrations WHERE filename='003.sql'")).rows[0]
+    // A 003 opt-out with no dispatch marker must retain its identity and become blocked.
+    const oldAction = randomUUID()
+    const oldKey = randomUUID()
+    const oldPayload = config.seal(
+      'action',
+      ['a', oldAction, 'opt_out'],
+      JSON.stringify({ kind: 'opt_out', awb: '001' }),
+    )
+    await pool.query(
+      `WITH prior AS (
+          INSERT INTO suppressions (suppression_id,tenant_id,policy_scope,target_type,target_ndr_id,target_ref)
+          VALUES (gen_random_uuid(),'a','delivery-chat','ndr','legacy',$1) RETURNING suppression_id
+        ) INSERT INTO actions (tenant_id,ndr_id,action_id,kind,suppression_id,shipment_ref,idempotency_key,payload_ciphertext)
+          SELECT 'a','legacy',$2,'opt_out',suppression_id,$3,$4,$5 FROM prior`,
+      [
+        config.digest('ndr', 'a', 'delivery-chat', 'legacy'),
+        oldAction,
+        config.digest('shipment', 'a', '001'),
+        oldKey,
+        oldPayload,
+      ],
+    )
+    await pool.query(
+      `UPDATE actions SET state='processing',lease_token=gen_random_uuid(),lease_expires_at=now()
+          WHERE action_id=$1`,
+      [oldAction],
+    )
+    await pool.query(
+      `UPDATE actions SET state='uncertain',outcome_code='unconfirmed',
+          lease_token=NULL,lease_expires_at=NULL WHERE action_id=$1`,
+      [oldAction],
+    )
+    // Force 004 to fail after its first ALTER, then check for a clean rollback.
+    await pool.query('CREATE INDEX actions_blocked ON actions(tenant_id)')
+    await assert.rejects(migrate(pool))
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql'])
+    assert(!(await pool.query('SELECT * FROM conversations LIMIT 0')).fields.some(f => f.name === 'action_version'))
+    assert.equal(
+      (await pool.query('SELECT state FROM actions WHERE action_id=$1', [oldAction])).rows[0].state,
+      'uncertain',
+    )
+    await pool.query('DROP INDEX actions_blocked')
+    await Promise.all([migrate(pool), migrate(pool)])
+    const repaired = (await pool.query('SELECT * FROM actions WHERE action_id=$1', [oldAction])).rows[0]
+    assert.equal(repaired.state, 'blocked')
+    assert.equal(repaired.block_reason, 'authorization_required')
+    assert(repaired.idempotency_key === oldKey && repaired.payload_ciphertext.equals(oldPayload))
+    await assert.rejects(pool.query("UPDATE actions SET payload_ciphertext='altered' WHERE action_id=$1", [oldAction]))
+    assert.deepEqual(
+      (await pool.query("SELECT applied_at FROM schema_migrations WHERE filename='003.sql'")).rows[0],
+      applied,
+    )
+    assert(
+      (
+        await pool.query("SELECT credential_fingerprint FROM tenants WHERE tenant_id='a'")
+      ).rows[0].credential_fingerprint.equals(fingerprint),
+    )
     await migrate(pool)
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql'])
+    assert.equal((await pool.query("SELECT next_page FROM ndr_poll_progress WHERE tenant_id='progress-only'")).rows[0].next_page, 7)
+    assert.deepEqual(await beforeUpgrade(), original)
+    assert.deepEqual((await pool.query('SELECT * FROM ndr_poll_progress')).rows, progress)
+    assert.deepEqual((await pool.query('SELECT * FROM schema_migrations ORDER BY filename LIMIT 2')).rows, ledger)
     stage = 'ingestion'
     category = 'ingestion_check'
     const reliability = createTmsReliability()
@@ -62,7 +180,7 @@ async function testDatabase() {
     const page = (number: number, next: number | null, ...ids: string[]) =>
       Response.json({ page: number, next_page: next, data: ids.map(event) })
     const scan = (tenant: string, fetch: typeof globalThis.fetch, maxPages = 5, replay = false) =>
-      scanOpenNdrs(pool, { tenant, apiKey: 'SYNTHETIC', fetch, maxPages, replay, reliability })
+      scanOpenNdrs(pool, { tenant, config, apiKey: 'SYNTHETIC-' + tenant, fetch, maxPages, replay, reliability })
     const cursor = async () => (await pool.query('SELECT next_page FROM ndr_poll_progress WHERE tenant_id=$1', ['a'])).rows[0].next_page
     const count = async () => (await pool.query('SELECT 1 FROM ndr_events')).rowCount
     const first = await scan('a', async () => page(1, 2, 'legacy', 'one', 'one'), 1)
@@ -73,10 +191,17 @@ async function testDatabase() {
     const legacy = (await pool.query("SELECT * FROM ndr_events WHERE ndr_id='legacy'")).rows[0]
     assert.equal(legacy.reason_code, 'original')
     assert.equal(legacy.attempted_at.getUTCFullYear(), 2025)
-    assert.equal(legacy.received_at.getUTCFullYear(), 2025)
+    assert.equal(legacy.received_at.toISOString(), '2025-01-02T00:00:00.000Z')
     assert.equal(legacy.preferred_language, 'hi')
     assert.equal(legacy.brand, 'synthetic')
     assert(!JSON.stringify(legacy).includes('PRIVATE'))
+    const conflict = await scan('a', async () => Response.json({
+      page: 2, next_page: null, data: [event('discarded'), { ...event('legacy'), awb: '002' }],
+    }))
+    assert.equal(conflict.stage, 'persist')
+    assert.equal(conflict.status, 'failed')
+    assert.equal(await count(), 2)
+    assert.equal(await cursor(), 2)
     await pool.query("UPDATE ndr_events SET status='owned' WHERE ndr_id='one'")
     assert.equal((await scan('a', async () => page(1, null, 'one'), 1, true)).existing, 1)
     assert.equal(await cursor(), 2)
@@ -120,7 +245,7 @@ async function testDatabase() {
     let elapsed = 0
     const clocked = createTmsReliability({ now: () => elapsed })
     const paced = (fetch: typeof globalThis.fetch, replay = false) => scanOpenNdrs(pool, {
-      tenant: 'cooldown-check', apiKey: 'SYNTHETIC_COOLDOWN', fetch, maxPages: 2,
+      tenant: 'cooldown-check', config, apiKey: 'SYNTHETIC_COOLDOWN', fetch, maxPages: 2,
       replay, reliability: clocked,
     })
     const cooldownCursor = async () => (await pool.query(
@@ -167,6 +292,18 @@ async function testDatabase() {
     assert.equal(deduplicated.inserted, 0)
     assert.equal(deduplicated.existing, 2)
     assert.equal(await cooldownCount(), 2)
+    stage = 'persistence'
+    category = 'persistence_check'
+    const second = new Pool({ ...testOptions, max: 2 })
+    try {
+      await persistenceChecks(pool, second, name => { stage = name })
+      stage = 'cleanup'
+      assert.equal(pool.waitingCount + second.waitingCount, 0)
+      assert.equal(pool.totalCount, pool.idleCount)
+      assert.equal(second.totalCount, second.idleCount)
+    } finally {
+      await second.end()
+    }
   } finally {
     try {
       if (created) await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
@@ -176,7 +313,7 @@ async function testDatabase() {
   }
 }
 
-testDatabase().then(() => console.log('PostgreSQL ingestion checks passed.')).catch(() => {
+testDatabase().then(() => console.log('PostgreSQL ingestion and persistence checks passed.')).catch(() => {
   console.error(JSON.stringify({ stage, error: category, variable: 'TEST_DATABASE_URL' }))
   process.exitCode = 1
 })

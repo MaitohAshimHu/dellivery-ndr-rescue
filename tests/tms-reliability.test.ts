@@ -24,7 +24,8 @@ describe('shared TMS reliability', () => {
 
   it('shares 30 attempts across separate clients and blocks the 31st', async () => {
     const request = vi.fn<typeof fetch>().mockImplementation(async () => empty())
-    const clients = Array.from({ length: 31 }, () => createTmsClient({ fetch: request }))
+    const reliability = createTmsReliability()
+    const clients = Array.from({ length: 31 }, () => createTmsClient({ fetch: request, reliability }))
     const results = await Promise.all(clients.map(client => client.lookupNdr({ apiKey, awb })))
     expect(request).toHaveBeenCalledTimes(30)
     expect(results.filter(result => result.kind === 'not_found')).toHaveLength(30)

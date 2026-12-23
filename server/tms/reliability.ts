@@ -1,4 +1,9 @@
 import { createHmac, randomBytes } from 'node:crypto'
+import { Pool } from 'pg'
+import { poolOptions } from '../db.ts'
+import { ConfigurationError, persistenceConfig } from '../persistence/protection.ts'
+import type { CoordinationFailure } from './postgres-rate-limiter.ts'
+import { databaseFailure, postgresLimiter } from './postgres-rate-limiter.ts'
 import { createInProcessLimiter } from './rate-limiter.ts'
 import type { AttemptLimiter, RequestPriority, RateLimitSource } from './rate-limiter.ts'
 import { readNdrJson } from './read-json.ts'
@@ -21,6 +26,7 @@ type Sleep = (ms: number, signal?: AbortSignal) => Promise<boolean>
 
 export type ReliableReadResult = (
   | ReadResult
+  | { kind: CoordinationFailure; status?: undefined; variables?: string[] }
   | { kind: 'invalid_input'; status?: undefined }
   | { kind: 'rate_limit'; status?: undefined }
 ) & { rateLimitSource?: RateLimitSource; retryAfterSeconds?: number }
@@ -52,7 +58,7 @@ export function createTmsReliability(options: {
   now?: () => number
   sleep?: Sleep
   random?: () => number
-  limiter?: AttemptLimiter
+  limiter?: AttemptLimiter | ReturnType<typeof postgresLimiter>
 } = {}): TmsReliability {
   const now = options.now ?? (() => performance.now())
   const sleep = options.sleep ?? sleepUntilReady
@@ -72,15 +78,26 @@ export function createTmsReliability(options: {
 
       const budget = deadlineMs === undefined ? timeoutMs : deadlineMs - Date.now()
       const deadline = now() + budget
-      const credentialId = createHmac('sha256', fingerprintSecret).update(apiKey).digest('hex')
+      const credentialId = 'fingerprint' in limiter
+        ? limiter.fingerprint(apiKey)
+        : createHmac('sha256', fingerprintSecret).update(apiKey).digest('hex')
       let attempts = 0
 
       while (true) {
         if (signal?.aborted) return { kind: 'cancelled' }
         if (deadline - now() < 1) return { kind: 'timeout' }
 
-        const admission = limiter.tryAcquire(credentialId, priority)
-        // Admission and any future persistence coordination consume budget too.
+        let admission
+        try {
+          const reservation = limiter.tryAcquire(credentialId, priority)
+          admission = reservation instanceof Promise
+            ? await boundedAdmission(reservation, deadline - now(), signal) : reservation
+        } catch (error) {
+          if (signal?.aborted) return { kind: 'cancelled' }
+          if (deadline - now() < 1) return { kind: 'timeout' }
+          return { kind: 'fingerprint' in limiter ? databaseFailure(error) : 'unavailable' }
+        }
+        // Include PostgreSQL coordination time before deciding whether to dispatch.
         const remaining = Math.floor(deadline - now())
         if (signal?.aborted) return { kind: 'cancelled' }
         if (remaining < 1) return { kind: 'timeout' }
@@ -101,15 +118,20 @@ export function createTmsReliability(options: {
         let observedRateLimit: { rateLimitSource: 'upstream'; retryAfterSeconds?: number } | undefined
         const result = await readNdrJson(request, apiKey, params, Math.min(timeoutMs, remaining), {
           signal,
-          onResponseSettled: limiter.trackResponse?.(credentialId),
+          onResponseSettled: 'trackResponse' in limiter ? limiter.trackResponse?.(credentialId) : undefined,
           onRateLimit(seconds) {
             observedRateLimit = { rateLimitSource: 'upstream', retryAfterSeconds: seconds }
             rateDelay = seconds === undefined ? backoff(attempt) : seconds * 1000
-            limiter.imposeCooldown(credentialId, rateDelay)
+            return limiter.imposeCooldown(credentialId, rateDelay)
           },
         })
         if (signal?.aborted) return { kind: 'cancelled' }
 
+        if (result.kind === 'timeout' && observedRateLimit) {
+          return { kind: 'http_failure', status: 429, redirected: false, ...observedRateLimit,
+            cooldownError: 'quota_coordination_unavailable' }
+        }
+        if (result.kind === 'http_failure' && result.cooldownError) return { ...result, rateLimitSource: 'upstream' }
         const timeLeft = deadline - now()
         if (timeLeft <= 0) return { kind: 'timeout', ...observedRateLimit }
         if (result.kind === 'http_failure' && result.status === 429 && !result.redirected) {
@@ -129,5 +151,39 @@ export function createTmsReliability(options: {
   }
 }
 
-// Shared across all default application clients and manual read entry points.
-export const sharedTmsReliability = createTmsReliability()
+async function boundedAdmission<T>(reservation: Promise<T>, remaining: number, signal?: AbortSignal) {
+  const controller = new AbortController()
+  const abort = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
+  const cutoff = sleepUntilReady(Math.min(maxTimerMs, Math.ceil(remaining)), abort).then(() => {
+    throw Error('Admission interrupted')
+  })
+  try {
+    return await Promise.race([reservation, cutoff])
+  } finally {
+    controller.abort()
+  }
+}
+
+// Separate bounded capacity: no checkout depends on releasing a scan's session lock.
+let coordinated: TmsReliability | undefined
+export const sharedTmsReliability: TmsReliability = {
+  async read(...args) {
+    try {
+      if (!coordinated) {
+        if (!process.env.DATABASE_URL?.trim()) return { kind: 'missing_configuration', variables: ['DATABASE_URL'] }
+        const config = persistenceConfig(process.env,'quota')
+        const pool = new Pool({
+          ...poolOptions(process.env.DATABASE_URL ?? '', process.env.PG_CA_FILE),
+          max: 2, allowExitOnIdle: true, statement_timeout: 2500, lock_timeout: 1500, connectionTimeoutMillis: 2500,
+        })
+        pool.on('error', () => console.error('Quota connection unavailable'))
+        coordinated = createTmsReliability({ limiter: postgresLimiter(pool, config) })
+      }
+      return await coordinated.read(...args)
+    } catch (error) {
+      if (error instanceof ConfigurationError) return { kind: error.kind, variables: error.variables }
+      if (!coordinated) return { kind: 'invalid_configuration', variables: ['DATABASE_URL', 'PG_CA_FILE'] }
+      return { kind: 'quota_coordination_unavailable' }
+    }
+  },
+}

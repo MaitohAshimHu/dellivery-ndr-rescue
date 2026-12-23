@@ -62,6 +62,7 @@ export async function inspectTms(apiKey, request = fetch, report = line => conso
     if (result.status !== undefined) report({ http_status: result.status })
     if (result.retryAfterSeconds !== undefined) report({ retry_after_seconds: result.retryAfterSeconds })
     if (result.kind !== 'ok') {
+      if (result.cooldownError) report({ cooldown_error: 'quota_coordination_unavailable' })
       if (result.kind !== 'http_failure') report({ status: result.kind })
       throw new Error()
     }

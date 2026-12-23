@@ -5,14 +5,14 @@ export const maxResponseBytes = 2 * 1024 * 1024
 
 export type ReadResult = { status?: number } & (
   | { kind: 'ok'; body: unknown }
-  | { kind: 'http_failure'; status: number; redirected: boolean; retryAfterSeconds?: number }
+  | { kind: 'http_failure'; status: number; redirected: boolean; retryAfterSeconds?: number; cooldownError?: 'quota_coordination_unavailable' }
   | { kind: 'timeout' | 'cancelled' | 'unavailable' | 'malformed_response' }
 )
 
 interface ReadAttemptOptions {
   signal?: AbortSignal
   onResponseSettled?: () => void
-  onRateLimit?: (seconds: number | undefined) => void
+  onRateLimit?: (seconds: number | undefined) => void | Promise<void>
 }
 
 async function consume(response: Response, signal: AbortSignal, onRateLimit?: ReadAttemptOptions['onRateLimit']): Promise<ReadResult> {
@@ -20,7 +20,14 @@ async function consume(response: Response, signal: AbortSignal, onRateLimit?: Re
   if (signal.aborted || status !== 200 || redirected) {
     void response.body?.cancel().catch(() => {})
     const seconds = status === 429 && !redirected ? retryAfterSeconds(response.headers.get('Retry-After')) : undefined
-    if (status === 429 && !redirected) onRateLimit?.(seconds)
+    if (status === 429 && !redirected) {
+      try {
+        await onRateLimit?.(seconds)
+      } catch {
+        return { kind: 'http_failure', status, redirected, retryAfterSeconds: seconds,
+          cooldownError: 'quota_coordination_unavailable' }
+      }
+    }
     return { kind: 'http_failure', status, redirected, retryAfterSeconds: seconds }
   }
 

@@ -1,4 +1,10 @@
 import type { Pool, PoolClient } from 'pg'
+import { extractCustomer } from './client.ts'
+import { bindTenant } from '../persistence/records.ts'
+import { applySuppression } from '../persistence/suppressions.ts'
+import type { Config } from '../persistence/protection.ts'
+import { databaseFailure } from './postgres-rate-limiter.ts'
+import { ConfigurationError, persistenceConfig } from '../persistence/protection.ts'
 import { transaction } from '../db.ts'
 import type { ZodError } from 'zod'
 import { openListEnvelope } from './contracts.ts'
@@ -22,6 +28,7 @@ export interface SyncOptions {
 }
 
 interface ScanOptions extends SyncOptions {
+  config?: Config
   apiKey: string
   tenant: string
   fetch?: typeof fetch
@@ -29,13 +36,13 @@ interface ScanOptions extends SyncOptions {
 }
 
 interface Page {
-  records: NdrRecord[]
+  records: (NdrRecord & { customer?: Buffer | null })[]
   next: number | null
 }
 
 type Stage = 'arguments' | 'configuration' | 'connect' | 'lock' | 'checkpoint' | 'fetch' | 'persist' | 'wait'
 type Category = 'missing_configuration' | 'invalid_configuration' | 'invalid_arguments'
-  | 'database_connection' | 'migration_required' | 'database_operation' | 'busy'
+  | 'database_unavailable' | 'migration_required' | 'database_operation' | 'quota_coordination_unavailable' | 'busy'
   | 'authentication' | 'upstream_timeout' | 'upstream_failure' | 'malformed_response' | 'rate_limit'
   | 'cancelled' | 'wait_budget_exhausted'
 
@@ -56,6 +63,8 @@ interface ValidationCount {
 export type Summary = ReturnType<typeof counters> & {
   stage?: Stage
   error?: Category
+  variables?: string[]
+  cooldown_error?: 'quota_coordination_unavailable'
   validation?: ValidationCount[]
   rate_limit_source?: RateLimitSource
   retry_after_seconds?: number
@@ -92,6 +101,17 @@ async function listOpenNdrs(options: ScanOptions, page: number, signal: AbortSig
   }, { priority: 'background', deadlineMs, signal, deferRateLimit: options.wait })
   if (result.kind !== 'ok') {
     if (signal.aborted) return
+    if (result.kind === 'missing_configuration' || result.kind === 'invalid_configuration') {
+      summary.variables = result.variables
+      failure('configuration', result.kind, summary)
+      return
+    }
+    if (result.kind === 'database_unavailable' || result.kind === 'migration_required'
+      || result.kind === 'quota_coordination_unavailable') {
+      failure('fetch', result.kind, summary)
+      return
+    }
+    if (result.kind === 'http_failure' && result.cooldownError) summary.cooldown_error = result.cooldownError
     const provider429 = result.kind === 'http_failure' && result.status === 429 && !result.redirected
     if (result.kind === 'rate_limit' || result.rateLimitSource || provider429
       || (result.kind !== 'http_failure' && result.status === 429)) {
@@ -124,11 +144,17 @@ async function listOpenNdrs(options: ScanOptions, page: number, signal: AbortSig
     summary.rejected += count
     return
   }
-  return { records: parsed.data.data, next: parsed.data.next_page }
+  const records = parsed.data.data.map((record, index) => ({
+    ...record, customer: options.config ? extractCustomer(body, index, options.tenant, options.config) : null,
+  }))
+  return { records, next: parsed.data.next_page }
 }
 
-async function savePage(client: PoolClient, tenant: string, page: Page, first: boolean, replay: boolean) {
+async function savePage(client: PoolClient, options: ScanOptions, page: Page, first: boolean) {
+  const { tenant, replay, apiKey } = options
+  const config = options.config ?? persistenceConfig(process.env, 'ingestion')
   return transaction(client, async () => {
+    await bindTenant(client, { tenant, scope: 'demo' }, config.digest('tenant', apiKey))
     let inserted = 0
     for (const record of page.records) {
       const values = [tenant, record.ndrId, record.awb, record.reasonCode, record.attemptedAt,
@@ -138,11 +164,25 @@ async function savePage(client: PoolClient, tenant: string, page: Page, first: b
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (tenant_id, ndr_id) DO NOTHING`, values)
       if (result.rowCount) inserted++
       else {
+        if (!record.customer) {
+          const conflict = await client.query(
+            'SELECT 1 FROM ndr_events WHERE tenant_id=$1 AND ndr_id=$2 AND awb<>$3',
+            [tenant, record.ndrId, record.awb],
+          )
+          if (conflict.rowCount) throw Error('Shipment identity conflict')
+        }
         // Enrich legacy 001 rows once, preserving the original event and any operational state.
         await client.query(`UPDATE ndr_events SET brand=$3, status=$4, preferred_language=$5
           WHERE tenant_id=$1 AND ndr_id=$2 AND awb=$6 AND brand IS NULL AND status IS NULL
           AND preferred_language IS NULL`,
         [tenant, record.ndrId, record.brand, record.status, record.preferredLanguage, record.awb])
+      }
+      if (record.customer) {
+        const update = await client.query(`UPDATE ndr_events SET customer_ref=$3
+          WHERE tenant_id=$1 AND ndr_id=$2 AND awb=$4 AND (customer_ref IS NULL OR customer_ref=$3)`,
+        [tenant, record.ndrId, record.customer, record.awb])
+        if (!update.rowCount) throw Error('Shipment identity conflict')
+        await applySuppression(client, config, { tenant, ndr: record.ndrId, customer: record.customer })
       }
     }
     if (!replay) {
@@ -186,17 +226,25 @@ export async function scanOpenNdrs(pool: Pool, options: ScanOptions): Promise<Su
   }
 
   try {
-    if (!isValidApiKey(options.apiKey) || !options.tenant.trim()) return failure('configuration', 'invalid_configuration', summary)
+    if (!isValidApiKey(options.apiKey) || !options.tenant.trim() || options.tenant !== options.tenant.trim() || options.tenant === options.apiKey) return failure('configuration', 'invalid_configuration', summary)
     if (!Number.isInteger(options.maxPages) || options.maxPages < 1 || options.maxPages > pageLimit
       || (options.wait && (!Number.isInteger(waitBudget) || waitBudget < 1 || waitBudget > maxWaitBudgetMs))) {
       return failure('arguments', 'invalid_arguments', summary)
     }
 
+    if (!options.config) {
+      try {
+        options = { ...options, config: persistenceConfig(process.env, options.dryRun ? 'quota' : 'ingestion') }
+      } catch (error) {
+        if (error instanceof ConfigurationError) return { ...failure('configuration', error.kind, summary), variables: error.variables }
+        return failure('configuration', 'invalid_configuration', summary)
+      }
+    }
     let page = 1
     let resuming = false
     while (summary.pages_read < options.maxPages) {
       if (options.signal?.aborted) return cancelled()
-      if (controller.signal.aborted) return failure('connect', 'database_connection', summary)
+      if (controller.signal.aborted) return failure('connect', 'database_unavailable', summary)
       if (options.wait && remaining() < 1) return budgetExhausted()
       if (!client) {
         stage = 'connect'
@@ -204,7 +252,10 @@ export async function scanOpenNdrs(pool: Pool, options: ScanOptions): Promise<Su
         client.on('error', lostSession)
         if (options.signal?.aborted) return cancelled()
         stage = 'lock'
-        const lock = await client.query('SELECT pg_try_advisory_lock(174302, hashtext($1)) AS acquired', [options.tenant])
+        const lock = await client.query(`SELECT pg_try_advisory_lock(174302, hashtext($1)) AS acquired,
+          EXISTS (SELECT 1 FROM tenants WHERE tenant_id=$1 AND (scope<>'demo' OR disabled_at IS NOT NULL
+            OR credential_fingerprint<>$2)) AS conflict`, [options.tenant, options.config?.digest('tenant', options.apiKey)])
+        if (lock.rows[0].conflict) return failure('configuration', 'invalid_configuration', summary)
         if (!lock.rows[0].acquired) {
           summary.status = 'busy'
           if (resuming) summary.resumable = resumable
@@ -225,17 +276,17 @@ export async function scanOpenNdrs(pool: Pool, options: ScanOptions): Promise<Su
         }
       }
       if (options.signal?.aborted) return cancelled()
-      if (controller.signal.aborted) return failure('connect', 'database_connection', summary)
+      if (controller.signal.aborted) return failure('connect', 'database_unavailable', summary)
       if (page < 1 || page > pageLimit) return failure('checkpoint', 'database_operation', summary)
       const pageBudget = options.wait ? Math.min(pageDeadlineMs, Math.floor(remaining())) : pageDeadlineMs
       if (pageBudget < 1) return budgetExhausted()
       stage = 'fetch'
       const batch = await listOpenNdrs(options, page, signal, summary, Date.now() + pageBudget)
       if (options.signal?.aborted) return cancelled()
-      if (controller.signal.aborted) return failure('connect', 'database_connection', summary)
+      if (controller.signal.aborted) return failure('connect', 'database_unavailable', summary)
       if (options.wait && remaining() < 1) return budgetExhausted()
       if (!batch) {
-        if (!options.wait || summary.status !== 'rate_limit' || summary.retry_after_seconds === undefined) return summary
+        if (!options.wait || summary.cooldown_error || summary.status !== 'rate_limit' || summary.retry_after_seconds === undefined) return summary
         stage = 'wait'
         // Rate-limit waiting owns neither a transaction nor a PostgreSQL session.
         release()
@@ -256,7 +307,7 @@ export async function scanOpenNdrs(pool: Pool, options: ScanOptions): Promise<Su
       }
       if (!options.dryRun) {
         stage = 'persist'
-        const inserted = await savePage(client, options.tenant, batch, page === 1, !!options.replay)
+        const inserted = await savePage(client, options, batch, page === 1)
         summary.inserted += inserted
         summary.existing += batch.records.length - inserted
       }
@@ -269,10 +320,10 @@ export async function scanOpenNdrs(pool: Pool, options: ScanOptions): Promise<Su
     summary.status = 'limited'
   } catch (error) {
     if (options.signal?.aborted) return cancelled()
-    const code = error instanceof Error && 'code' in error ? error.code : undefined
+    const category = databaseFailure(error)
     if (stage === 'fetch') return failure(stage, 'upstream_failure', summary)
-    if (stage === 'connect' || controller.signal.aborted) return failure(stage, 'database_connection', summary)
-    if (code === '42P01' || code === '42703') return failure(stage, 'migration_required', summary)
+    if (stage === 'connect' || controller.signal.aborted || category === 'database_unavailable') return failure(stage, 'database_unavailable', summary)
+    if (category === 'migration_required') return failure(stage, 'migration_required', summary)
     return failure(stage, 'database_operation', summary)
   } finally {
     release()

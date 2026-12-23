@@ -1,7 +1,7 @@
 # System Architecture
 
-**Status:** Target architecture with local preview and read-only TMS components implemented
-**Last updated:** 22 December 2026
+**Status:** Local preview, read-only TMS integration and PostgreSQL persistence implemented
+**Last updated:** 23 December 2026
 
 This document outlines the proposed architecture for
 Dellivery NDR Rescue based on the client brief, kickoff
@@ -13,7 +13,7 @@ operational requirements and evaluation results are
 verified. The diagram and component responsibilities below describe
 the target system. The local preview serves the UI, health and
 delivery scheduling endpoints. Both evaluator endpoints still return
-HTTP 404. Shipment actions and conversation persistence remain planned.
+HTTP 404. Persistence supports local action authorization and recovery. Provider writes remain planned.
 
 ## 1. Design Objectives
 
@@ -83,7 +83,7 @@ reliability result retains observed rate-limit metadata for ingestion
 diagnostics.
 
 `server/tms/reliability.ts` coordinates reads through the shared
-`AttemptLimiter` boundary in `server/tms/rate-limiter.ts`. Admission reserves
+limiter in `server/tms/postgres-rate-limiter.ts`. Admission reserves
 one attempt immediately before dispatch, including retries and failed requests.
 The slot stays charged if the final pre-dispatch check finds cancellation
 or an expired deadline.
@@ -106,25 +106,26 @@ Missing or invalid metadata uses bounded jittered backoff. Ordinary
 Cancellation clears its pending wait or aborts the active fetch and discards
 late response bodies. The manual tools retain one attempt per diagnostic GET.
 
-The limiter is scoped to one process and uses process-private HMAC-SHA256
-credential fingerprints and monotonic timestamps. Expired windows are
-reclaimed on access. The limiter holds up to 4,096 active windows with up
-to 30 attempts each. If fetch ignores abort and outlives the rolling window,
-a separate table holds up to 4,096 fingerprints awaiting headers or serving
-a late cooldown. Each late 429 affects its originating credential. When
-both tables fill, outstanding requests retain their slots until capacity
-frees up. A transport that never settles can therefore delay new admissions.
-Independent processes, including separately launched manual commands, have
-independent windows. Restarts lose window state and the fingerprint secret.
-Use the default shared reliability instance for application reads. Injected
-instances allow isolated tests and future coordinated state.
+All default server and CLI reads share `reserve_tms_attempt` in migration 003.
+A separate pool of up to two connections avoids competing with sessions
+holding scan locks. The function locks one credential row, reads the database
+clock, discards old timestamps and admits or defers in one statement.
+The keyed quota identity spans demo and evaluator scopes. Authorization
+continues to require the tenant and scope. Responses can extend the durable
+cooldown even after the reader times out. Numeric epoch milliseconds preserve
+large intervals. A failed cooldown write preserves the upstream 429 and
+validated delay and stops automatic retries. Before admission, the observing
+process retries storage of the outstanding delay. It tracks up to 4,096
+fingerprints and blocks all local admissions during any overflow delay.
+An outage can prevent publication to peers. A restart loses uncommitted delays.
+Database admission failure prevents dispatch. An injected in-memory limiter
+supports deterministic offline tests.
 
-For PostgreSQL coordination, adapt the limiter's atomic admission and cooldown
-operations to transactions keyed by a stable, protected credential fingerprint.
-Use a shared time source and account for asynchronous coordination in the
-operation deadline. Durable mutation idempotency,
-reconciliation and write-back remain pending. Mutation execution will use
-a separate path with the saved action and idempotency key.
+The quota pool limits acquisition and SQL execution to 2.5 seconds each
+and lock waits to 1.5 seconds. A shorter caller deadline or cancellation
+prevents dispatch but can leave an already queued statement to finish.
+Keep any committed slot charged for its full window. Pool queries release
+their clients on completion. No transaction spans network I/O or retry waits.
 
 The developer reported HTTP 200 with envelope field names `data`,
 `next_page`, `page`, and `total`. The nested schema and provider tenant
@@ -148,7 +149,7 @@ metadata and advances the tenant checkpoint. The provider supplies attempted
 time and PostgreSQL assigns first receipt time. A failed transaction rolls
 back both changes. Disconnect releases the lock. A retry after uncertain
 commit reads durable progress and the tenant/event primary key guards replay.
-Only projected event fields and preferred language reach storage.
+Storage includes the projected event, language and optional protected customer reference.
 
 The default sync and poller stop at rate-limit deferrals that exceed the
 page budget or retry allowance. The poller skips subsequent ticks during
@@ -161,9 +162,7 @@ The invocation counts all processed pages and caps reads and waits at one
 hour, while an in-progress database operation finishes safely. Cancellation
 clears the wait or aborts fetch, and cleanup releases the session. The
 12-second individual page budget and interactive reserve still apply.
-The limiter and cooldowns remain process-local. Database-backed quota
-coordination across CLI and server processes belongs to the next
-persistence milestone.
+Each dry run also participates in PostgreSQL quota accounting.
 
 ## 4. Technology Selection
 
@@ -183,23 +182,90 @@ The initial architecture follows a modular monolith
 approach to reduce deployment complexity and maintain
 clear boundaries between application components.
 
-## 5. Proposed Data Model
+## 5. PostgreSQL persistence
 
-The application is expected to maintain the following
-core entities.
+Migration 003 preserves the two ingestion tables. It backfills demo tenants
+from both, including progress-only labels, before adding foreign keys.
+Migration 004 adds the action authorization version, blocked work and bounded
+lease recovery. It retains the nine-table design and upgrades an installed 003
+in place. It repairs opt-outs labeled uncertain without a dispatch marker,
+preserving payloads, keys and history. Previously pending confirmations with
+unexplained version drift require review.
+`tenants` and `conversations` isolate scope, credentials and ownership. Only
+a successful exact lookup of an open NDR can start a conversation. A partial
+unique index permits one active conversation per tenant and NDR. Repeated
+verified starts recover the same active token. Expired, revoked, closed or
+suppressed sessions fail closed. The evaluator identifier is a bearer token
+derived from a random conversation UUID and tenant. Only a separate keyed
+digest is stored. Internal UUIDs are for trusted server operations. Only the
+opaque token will be exposed as the evaluator's `conversation_id`. Neither
+the token nor the credential falls back to the demo configuration.
 
-| Entity | Purpose |
-|---|---|
-| NDR Event | Failed delivery information |
-| Conversation | Customer interaction state and ownership |
-| Message | Customer and agent communication history |
-| Shipment Action | Proposed and executed shipment updates |
-| Timeline Event | Chronological operational history |
-| Scheduled Job | Reminders and deferred processing |
-| Brand Configuration | Brand-specific communication and action policies |
+Credential and session TTLs default to 45 days from verified creation.
+Expiry of either blocks continuation. Explicit revocation invalidates
+the lookup and erases the encrypted credential. Maintenance closes expired
+chats under the tenant lock. Session expiry alone leaves any still-valid
+credential under its own deadline. Closed conversations cannot restart
+automatically. Closure cancels outstanding jobs and sets each message's
+retention deadline from the same recorded closure timestamp.
 
-Detailed relationships, database constraints and schema
-definitions will be documented during implementation.
+Short lifecycle transactions in `server/persistence` acquire the tenant row
+first. This serializes STOP across shipments with starts, corrections, replies,
+takeover, confirmation and dispatch authorization. Within that boundary,
+lock shipment and conversation rows before changing dependent work.
+Independent queue claims use a single `SKIP LOCKED` statement and release
+their locks before authorization. Keep HTTP, inference and backoff outside
+transactions. Caller-supplied conversation versions are decimal strings
+because pg returns bigint as text.
+
+- `messages` uses a locked per-conversation sequence. `timeline_events`
+  records ordered allowlisted events linked to the NDR, proposal and action.
+- `proposals` stores encrypted drafts and immutable versions. A correction
+  supersedes the previous version. Confirmation checks the captured versions,
+  current IST window and applicable PIN evidence. A clear latest confirmation
+  consumes the proposal and commits one encrypted `actions` body and UUID key.
+  PostgreSQL compares proposal expiry at presentation and consumption. Equality
+  means expired. The injectable business clock governs IST delivery dates only
+  and defaults to the database time. When PIN validation is unavailable, the
+  same presentation can be rechecked. A confirmed unserviceable PIN supersedes
+  it and retains the fields in a correction draft.
+- Confirmation sets `conversations.action_version` to the new version captured
+  by the immutable action. Normal inbound messages advance the conversation
+  version for stale reply protection. Short acknowledgments or turns classified
+  as unrelated by trusted application code preserve the authorization version.
+  Cancellation, changes and unclassified turns clear it and require review.
+  STOP, ownership, active proposal, expiry and lease checks still apply.
+  A dispatch already authorized retains its marker and outcome history.
+- Workers claim a 30-second lease, obtain credentials and quota outside the
+  transaction, then authorize one dispatch. Authorization checks the current
+  version, owner, grant, suppression, lease and applicable IST delivery window.
+  A delayed instruction outside that window returns to collection without a
+  dispatch. Lease expiry before authorization allows
+  two automatic reclaims. A third expired claim leaves a blocked action
+  with its payload and key for review. Only dispatch authorization increments
+  provider attempts. Expiry after authorization requires reconciliation. A verified safe
+  retry uses the stored body and key. An uncertain action leaves the dispatch
+  queue until authoritative success or rejection is recorded.
+- `scheduled_jobs` enforces one reminder and one silence handoff. Completion
+  records a local scheduling decision. The default reminder delay is 15 minutes.
+  A second 15-minute delay starts at reminder completion. Jobs count claims
+  separately and enter review after three expired leases. Reply, takeover
+  and STOP cancel outstanding work.
+- `suppressions` gates all outreach in the tenant's delivery-chat policy.
+  A customer STOP closes matching conversations and queues one opt-out per
+  distinct AWB. An unidentified STOP blocks the NDR immediately. A later
+  trusted match extends it across shipments. Operator replies require human
+  ownership in demo scope. External opt-out failure preserves suppression.
+  STOP defaults to silence. Only the first STOP transaction may reserve one
+  acknowledgment if explicitly allowed. The first STOP stores a restricted
+  canonical message, language and safe event in the suppression transaction.
+  Promotion preserves the acknowledgment timestamp. No transport runs here.
+  Opt-outs use their immutable tenant and shipment target. A worker selects
+  an unexpired evaluator grant within that tenant, including from a closed
+  chat, and rechecks its binding, authenticated ciphertext and revocation
+  before dispatch. No extra conversation is created. Missing authorization
+  blocks the action until another valid grant exists for the same tenant.
+- `tms_rate_limits` stores rolling admission and provider cooldowns.
 
 ## 6. AI and Business Logic
 

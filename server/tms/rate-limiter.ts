@@ -4,7 +4,7 @@ export type RequestPriority = 'interactive' | 'background'
 
 export type RateLimitSource = 'local' | 'upstream' | 'unknown'
 
-type Admission = { kind: 'admitted' } | {
+export type Admission = { kind: 'admitted' } | {
   kind: 'deferred'
   delayMs: number
   source?: RateLimitSource

@@ -1,3 +1,4 @@
+import { ConfigurationError, persistenceConfig } from '../persistence/protection.ts'
 import { createPool } from '../db.ts'
 import { failure, scanOpenNdrs } from './ingestion.ts'
 import type { Summary, SyncOptions } from './ingestion.ts'
@@ -15,6 +16,13 @@ export async function syncDemo(options: SyncOptions): Promise<Summary & { variab
   if (!isValidApiKey(apiKey)) {
     return { ...failure('configuration', 'invalid_configuration'), variables: ['TMS_API_KEY'] }
   }
+  let config
+  try {
+    config = persistenceConfig(process.env, options.dryRun ? 'quota' : 'ingestion')
+  } catch (error) {
+    if (error instanceof ConfigurationError) return { ...failure('configuration', error.kind), variables: error.variables }
+    return failure('configuration', 'invalid_configuration')
+  }
   let pool
   try {
     pool = createPool()
@@ -23,12 +31,12 @@ export async function syncDemo(options: SyncOptions): Promise<Summary & { variab
   }
   try {
     try {
-      return await scanOpenNdrs(pool, { ...options, apiKey, tenant })
+      return await scanOpenNdrs(pool, { ...options, apiKey, tenant, config })
     } finally {
       await pool.end()
     }
   } catch {
-    return failure('connect', 'database_connection')
+    return failure('connect', 'database_unavailable')
   }
 }
 

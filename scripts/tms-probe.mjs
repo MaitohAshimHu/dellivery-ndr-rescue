@@ -14,6 +14,7 @@ export async function probeTms(key, request = fetch, report = console.log, relia
   if (result.status !== undefined) report('HTTP', result.status)
   if (result.kind !== 'ok') {
     report(result.kind)
+    if (result.cooldownError) report('cooldown_error', 'quota_coordination_unavailable')
     if (result.retryAfterSeconds !== undefined) report('retry_after_seconds', result.retryAfterSeconds)
     else if (result.status === 429) report('Respect Retry-After before trying again.')
     return 1

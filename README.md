@@ -32,18 +32,21 @@ Build a delivery recovery system that can:
 | Area | Current status |
 |---|---|
 | Local preview | Implemented and locally tested. Server-side IST date and slot validation and the health endpoint are available. |
-| Database foundation | Ordered transactional migrations and tenant-scoped NDR event and checkpoint persistence verified on disposable PostgreSQL 17. |
+| Database foundation | Migrations 001–004, tenant isolation, encrypted conversations, versioned proposals, immutable actions, scheduled jobs, suppression and safe timelines tested on disposable PostgreSQL 17. |
 | Read-only TMS AWB reader | Implemented and tested with synthetic responses. A valid lookup uses credential-scoped GETs with a shared rolling quota, deadline-aware read retries, a four-second attempt cap, a 2 MiB streamed body limit, exact AWB matching and runtime response validation. |
-| TMS reliability | Locally tested in-process admission of 30 attempts/minute per credential, with background admission capped at 24 total attempts and six slots reserved for interactive calls. Up to three read attempts, shared 429 cooldown and cancellation. |
-| Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes and distinguishes AWB presence from a unique, complete typed match. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals and use one attempt per diagnostic GET within the shared process quota. |
+| TMS reliability | PostgreSQL coordinates admission of 30 attempts/minute per credential, with background admission capped at 24 total attempts and six slots reserved for interactive calls. Up to three read attempts, shared 429 cooldown and cancellation. |
+| Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes and distinguishes AWB presence from a unique, complete typed match. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals and use one attempt per diagnostic GET within the shared PostgreSQL quota. |
 | Demo ingestion | Paginated read-only sync, durable recovery, replay, opt-in paced CLI and background polling. Operator-reported live ingestion and recovery passed. |
 | Sandbox contract | Operator observed an open-list record without status and an AWB lookup record with status. Operator-reported ingestion processed full 50-record pages. Live tenant isolation remains pending. |
-| Remaining integration | Planned. Full M2, evaluator routes, conversation persistence, Gemini integration, cross-process quota coordination and durable shipment write-back remain outstanding. |
+| Remaining integration | Planned. Full M2, evaluator routes, Gemini integration, provider write-back and remote reconciliation remain outstanding. |
 | Hosted preview | Heroku eligibility, credit activation and expiry, deployment and fresh-browser verification are pending. |
 
-**Local verification (23 Dec 2026, Node 24.24.0)** — 286 focused TMS
-tests, 297 total tests, strict type checking, production build and
-loopback production smoke passed. The PostgreSQL ingestion integration suite passed twice on a disposable PostgreSQL 17 instance. Automated TMS responses were synthetic.
+**Local verification (23 Dec 2026, Node 24.24.0)** — 208 focused persistence
+and TMS tests passed. The full offline run passed all 308 tests in seven
+files, strict type checking, production build and loopback smoke. A separate
+PostgreSQL 17 suite covers fresh and upgrade migrations through 004, rollback, ingestion
+recovery, competing confirmations, restart recovery, retention, STOP and
+shared quotas. All automated provider responses were synthetic.
 See the [Foundation](docs/phases/01-foundation.md) and
 [TMS integration](docs/phases/02-tms.md) checklists.
 
@@ -86,8 +89,9 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] Preliminary requirements analysis
 - [x] Initial architecture proposal
 - [x] Development and testing environment
-- [x] Read-only AWB reader, shared in-process reliability and manual verification tools (locally tested)
+- [x] Read-only AWB reader, deadline-aware retries and manual verification tools (locally tested)
 - [x] Local read-only ingestion and durable polling checkpoints
+- [x] Day 2, Commit 6 persistence mechanisms and shared quota coordination (locally tested)
 - [ ] Full TMS integration and sandbox acceptance
 - [ ] Conversation orchestration
 - [ ] Multilingual intent extraction
@@ -133,9 +137,66 @@ uses the application `DATABASE_URL` and optional `PG_CA_FILE`.
 
 ```bash
 npm run test:db
+```
+
+For application setup, verify the intended database first. Run the migration
+command twice to check repeatability. Existing installations with 003 recorded
+will apply only 004. Keep the migration ledger and previously applied files intact.
+
+```bash
 npm run db:init
 npm run db:init
 ```
+
+### Day 2, Commit 6 configuration
+
+The persistence changes build on the five commits through `645bd65`. Apply
+migrations through `db/004.sql` with the command above before running any TMS command.
+Keep the same PostgreSQL database and server secrets across all deployments,
+pollers and CLI processes through 31 January 2027. Generate two independent
+random 32-byte values and store each in canonical padded Base64 in the
+server environment. The loader rejects missing, malformed and reused keys.
+
+| Server setting | Purpose |
+|---|---|
+| `IDENTITY_HMAC_KEY` | Stable tenant, continuation, customer, shipment and quota identities |
+| `DATA_ENCRYPTION_KEY` | AES-256-GCM protection for evaluator credentials, messages, proposals and action bodies |
+
+These secrets and `DATABASE_URL` are required for shared TMS admission, including
+inspection, verification and dry runs. Keep both keys outside the database
+and client build. Changing them requires a coordinated data migration.
+The preview and synthetic tests run independently of these deployment secrets.
+
+| Evaluation setting | Default | Starts at |
+|---|---:|---|
+| `EVALUATOR_CREDENTIAL_TTL_SECONDS` | 3888000 | Verified creation |
+| `EVALUATOR_SESSION_TTL_SECONDS` | 3888000 | Verified creation |
+| `MESSAGE_RETENTION_DAYS` | 45 | Conversation closure |
+| `REMINDER_DELAY_MS` | 900000 | Scheduling the reminder |
+| `HANDOFF_DELAY_MS` | 900000 | Recording reminder completion |
+
+Use positive integer overrides. The 45-day grants cover delayed evaluation
+and inactivity across restarts. The original expiry also applies to a repeated
+verified start. If `EVALUATOR_SESSION_TTL_SECONDS` is omitted, its independent
+default is 3888000 seconds. Neither inactivity nor deployment refreshes these
+deadlines. Review shorter retention periods before production rollout.
+
+Grant expiry blocks access immediately. The server maintenance method
+`purgeExpired()` closes expired chats and removes expired credential material.
+Explicit revocation closes the chat and clears the credential immediately.
+Message deletion is due 45 days after closure by default. Maintenance still
+needs a scheduler. Pending, blocked and uncertain action bodies remain available.
+
+A short acknowledgment keeps a confirmed action eligible. A change, cancellation
+or unclassified follow-up pauses new dispatch for review. STOP suppresses outreach
+immediately. A shipment-specific opt-out without a valid evaluator credential
+waits for authorization. Three expired pre-dispatch claims require review.
+Possible dispatch with a lost result requires remote reconciliation.
+
+The persistence API can claim and complete jobs locally. External delivery,
+the evaluator HTTP service and shipment execution are future work.
+
+### Manual ingestion
 
 For an existing installation, add `TMS_DEMO_TENANT_ID` manually. Use a
 stable, nonsecret local label such as `demo` for a new demo tenant. Reuse
@@ -203,7 +264,17 @@ after the entire page validates and its transaction commits.
 Failures include a fixed `stage` and `error`. Configuration failures can
 list variable names. Check those settings before retrying. A
 `migration_required` result means the selected application database lacks
-a required table or column. Verify the target before running `npm run db:init`.
+a required table, column or function. Verify the target before running `npm run db:init`.
+Missing or malformed settings report `missing_configuration` or
+`invalid_configuration`. Database connectivity and quota coordination failures
+report `database_unavailable` or `quota_coordination_unavailable` and prevent
+provider dispatch. Read-only scans ignore reminder and handoff settings.
+
+If recording a 429 fails, sync keeps the upstream source and validated delay,
+reports `cooldown_error` and stops even in paced mode. The observing process
+protects the delay locally. Other instances and restarted processes can only
+see committed database cooldowns. Pause competing workers during a complete
+database outage and respect any outstanding provider delay before resuming.
 
 Polling defaults to off. Set `TMS_POLL_ENABLED=true` to enable it in the
 development or production server. `TMS_POLL_INTERVAL_MS` defaults to 60000
@@ -216,12 +287,16 @@ older than one hour restarts from page 1 on the next invocation. Choose an
 interval that allows a pass to finish within that hour. The manual page bound
 defaults to 1000, also the maximum accepted page number. Page size is 50.
 Changing page boundaries are reconciled on subsequent passes. Missing events
-retain their stored state. This milestone only stores events and progress.
-The shared rolling quota and provider cooldowns are per-process.
-Restarting a process loses these timers, while PostgreSQL preserves events
-and checkpoints. Separate CLI and server processes have independent quota
-windows. PostgreSQL-backed coordination is deferred to the next persistence
-milestone.
+retain their stored state. The first successful persistent page binds a
+legacy demo label to its configured credential fingerprint. A conflicting
+credential fails closed. A conflicting AWB or protected customer identity
+for an existing NDR rolls back the page and leaves the checkpoint unchanged.
+Provider reads charge the same rolling quota in
+every process. Dry runs write quota reservations and provider cooldowns
+while skipping event and checkpoint writes. Ingestion derives a protected
+reference from a complete, explicitly country-qualified Indian mobile
+identifier when available and applies existing STOP records to newly
+discovered shipments.
 
 **Operator-reported live verification (23 Dec 2026).** PostgreSQL integration
 checks passed. Two dry runs processed 100 records each, initial ingestion
@@ -259,3 +334,4 @@ as development progresses.
 | 23 Dec 2026 | Codex | Aligned test database environment loading, added bounded sync diagnostics and verified manual sync with polling disabled using synthetic inputs. All 271 offline tests, typecheck, build and loopback smoke passed. |
 | 23 Dec 2026 | Codex | Reproduced the reported open-list schema mismatch with 50 synthetic records, separated lookup and list validation, added aggregate diagnostics and verified 275 offline tests, typecheck, build and smoke. |
 | 23 Dec 2026 | Codex | Added source-aware rate-limit summaries, bounded opt-in CLI pacing, poller cooldown skipping and 22 synthetic regression cases. Verified 297 offline tests, typecheck, build, loopback smoke and the extended disposable PostgreSQL 17 suite twice. |
+| 23 Dec 2026 | Codex | Day 2, Commit 6. Added migrations 003–004, encrypted persistence, suppression, leases and shared quota coordination. Remediated confirmation, opt-out, PIN and cooldown handling. Verified 308 offline tests, typecheck, build, smoke and disposable PostgreSQL 17. |

@@ -9,4 +9,6 @@
 - [ ] Use a masked, schema-validated model call for ambiguous intents if it improves measured results. Check the exact outbound prompt. If safe preprocessing or intent fails, clarify or hand over.
 - [ ] Gate every outbound path on suppression. Protect opt-out against duplicates. Verify one acknowledgment at most, then silence.
 
+**Commit 6 persistence evidence** — `tests/persistence.integration.ts` verifies corrected PIN field retention, stale and ambiguous confirmation rejection, and IST eligibility across midnight at confirmation and dispatch. Concurrent STOPs across two shipments reserve at most one acknowledgment. Transient PIN outages allow revalidation. An unserviceable PIN requires a corrected presentation. Local suppression survives provider rejection and preserves acknowledgment evidence when promoted. A second suppressed evaluator shipment uses an existing grant without starting a chat. Intent handling, live PIN validation and actual delivery remain open.
+
 **Exit evidence** — T3–7, T10–11 and T13. Store synthetic regression cases for a changed date, replaced PIN, code switching and double STOP.

@@ -1,0 +1,193 @@
+import type { Pool, PoolClient } from 'pg'
+import { transaction } from '../db.ts'
+import { policy } from './protection.ts'
+import type { Config } from './protection.ts'
+
+export interface Tenant {
+  tenant: string
+  scope: 'demo' | 'evaluator'
+}
+export interface Ref extends Tenant {
+  id: string
+}
+export interface Store {
+  pool: Pool
+  config: Config
+  businessClock?: () => Date
+}
+export type Actor = 'assistant' | 'human' | 'customer' | 'system'
+export interface Conversation extends Ref {
+  ndr: string
+  version: string
+  actionVersion: string | null
+  databaseTime: Date
+  state:
+    | 'open'
+    | 'collecting'
+    | 'awaiting_confirmation'
+    | 'action_pending'
+    | 'needs_review'
+    | 'resolved'
+    | 'closed'
+  owner: 'bot' | 'human'
+  ownerRef: string | null
+  proposal: number | null
+  sequence: string
+  authorized: boolean
+  closed: boolean
+  hasInbound: boolean
+  identified: boolean
+  suppressed: boolean
+}
+
+export async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>) {
+  const client = await pool.connect()
+  try {
+    return await transaction(client, () => work(client))
+  } finally {
+    client.release()
+  }
+}
+
+// A tenant row serializes short lifecycle transactions, including STOP across multiple NDRs.
+// Claims lock only queue rows and commit before any lifecycle authorization.
+export async function lockTenant(client: PoolClient, ref: Tenant) {
+  const result = await client.query(
+    `SELECT 1 FROM tenants WHERE tenant_id=$1 AND scope=$2
+    AND disabled_at IS NULL FOR UPDATE`,
+    [ref.tenant, ref.scope],
+  )
+  if (!result.rowCount) throw Error('Tenant unavailable')
+}
+
+export async function bindTenant(client: PoolClient, ref: Tenant, fingerprint: Buffer) {
+  const result = await client.query(
+    `INSERT INTO tenants(tenant_id,scope,credential_fingerprint)
+    VALUES ($1,$2,$3) ON CONFLICT (tenant_id) DO UPDATE SET credential_fingerprint=excluded.credential_fingerprint
+    WHERE tenants.scope=excluded.scope AND tenants.disabled_at IS NULL
+      AND (tenants.credential_fingerprint IS NULL OR tenants.credential_fingerprint=excluded.credential_fingerprint)`,
+    [ref.tenant, ref.scope, fingerprint],
+  )
+  if (result.rowCount === 0) throw Error('Tenant binding unavailable')
+}
+
+export async function readConversation(db: Pool | PoolClient, ref: Ref, lock = false) {
+  const result = await db.query<Conversation>(
+    `SELECT c.tenant_id AS tenant,c.scope,c.conversation_id AS id,
+    clock_timestamp() AS "databaseTime",c.ndr_id AS ndr,c.version,c.action_version AS "actionVersion",c.state,c.owner,c.owner_ref AS "ownerRef",c.current_proposal_version AS proposal,
+    c.next_message_seq AS sequence,c.closed_at IS NOT NULL AS closed,
+    t.disabled_at IS NULL AND c.revoked_at IS NULL AND (c.scope='demo' OR
+      (c.credential_expires_at>clock_timestamp() AND c.session_expires_at>clock_timestamp())) AS authorized,
+    n.customer_ref IS NOT NULL AS identified,c.last_inbound_at IS NOT NULL AS "hasInbound",
+    EXISTS (SELECT FROM suppressions s WHERE s.tenant_id=c.tenant_id AND s.policy_scope=$4 AND
+      ((s.target_type='customer' AND s.target_ref=n.customer_ref) OR
+       (s.target_type='ndr' AND s.target_ndr_id=c.ndr_id))) AS suppressed
+    FROM conversations c JOIN tenants t USING (tenant_id,scope)
+    JOIN ndr_events n USING (tenant_id,ndr_id)
+    WHERE c.tenant_id=$1 AND c.scope=$2 AND c.conversation_id=$3
+    ${lock ? 'FOR UPDATE OF n,c' : ''}`,
+    [ref.tenant, ref.scope, ref.id, policy],
+  )
+  return result.rows[0] ?? null
+}
+
+export async function locked<T>(
+  store: Store,
+  ref: Ref,
+  work: (client: PoolClient, row: Conversation) => Promise<T>,
+) {
+  return inTransaction(store.pool, async client => {
+    await lockTenant(client, ref)
+    const row = await readConversation(client, ref, true)
+    if (!row) throw Error('Conversation unavailable')
+    return work(client, row)
+  })
+}
+
+export function eligible(row: Conversation) {
+  return row.authorized && !row.closed && !row.suppressed && row.owner === 'bot'
+}
+
+export async function event(
+  client: PoolClient,
+  row: { tenant: string; ndr: string; id?: string | null },
+  type: string,
+  actor: Actor = 'system',
+  proposal?: number | null,
+  action?: string,
+) {
+  await client.query(
+    `INSERT INTO timeline_events
+    (tenant_id,ndr_id,conversation_id,event_type,actor,proposal_version,action_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [row.tenant, row.ndr, row.id, type, actor, proposal, action],
+  )
+}
+
+export async function append(
+  client: PoolClient,
+  config: Config,
+  row: Conversation,
+  actor: Actor,
+  text: string,
+  proposal?: number,
+  language?: string,
+) {
+  if (!text.trim() || text.length > 8192) throw Error('Invalid message')
+  const content = config.seal('message', [row.tenant, row.id, row.sequence, actor], text)
+  await client.query(
+    `INSERT INTO messages
+    (tenant_id,conversation_id,sequence_no,actor,content_ciphertext,proposal_version,language)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [row.tenant, row.id, row.sequence, actor, content, proposal, language],
+  )
+  await client.query(
+    `UPDATE conversations SET next_message_seq=next_message_seq+1,version=version+1,
+    updated_at=clock_timestamp(),language=coalesce($3,language),
+    last_inbound_at=CASE WHEN $4 THEN clock_timestamp() ELSE last_inbound_at END
+    WHERE tenant_id=$1 AND conversation_id=$2`,
+    [row.tenant, row.id, language, actor === 'customer'],
+  )
+}
+
+export async function cancelJobs(client: PoolClient, row: Conversation, reason: string) {
+  const result = await client.query(
+    `UPDATE scheduled_jobs SET state='cancelled',cancel_reason=$3,
+    lease_token=NULL,lease_expires_at=NULL,completed_at=clock_timestamp()
+    WHERE tenant_id=$1 AND conversation_id=$2 AND state IN ('pending','leased','review')`,
+    [row.tenant, row.id, reason],
+  )
+  if (result.rowCount) await event(client, row, 'reminder_cancelled')
+}
+
+export async function invalidateProposal(client: PoolClient, row: Conversation) {
+  const result = await client.query(
+    `UPDATE proposals SET status='superseded'
+    WHERE tenant_id=$1 AND conversation_id=$2 AND status IN ('draft','presented')`,
+    [row.tenant, row.id],
+  )
+  if (result.rowCount) await event(client, row, 'proposal_superseded', 'system', row.proposal)
+}
+
+export async function close(
+  client: PoolClient,
+  config: Config,
+  row: Conversation,
+  reason: 'stop' | 'resolved' | 'rto' | 'closed',
+) {
+  if (row.closed) return
+  await invalidateProposal(client, row)
+  await cancelJobs(client, row, reason === 'stop' ? 'stop' : 'closed')
+  await client.query(
+    `UPDATE conversations SET state=$3,closed_at=clock_timestamp(),close_reason=$4,
+    updated_at=clock_timestamp(),version=version+1 WHERE tenant_id=$1 AND conversation_id=$2`,
+    [row.tenant, row.id, reason === 'resolved' || reason === 'rto' ? 'resolved' : 'closed', reason],
+  )
+  await client.query(
+    `UPDATE messages m SET purge_after=c.closed_at+$3 * interval '24 hours'
+    FROM conversations c WHERE m.tenant_id=$1 AND m.conversation_id=$2
+      AND c.tenant_id=m.tenant_id AND c.conversation_id=m.conversation_id`,
+    [row.tenant, row.id, config.retentionDays],
+  )
+  await event(client, row, 'conversation_closed')
+}

@@ -1,3 +1,5 @@
+import type { CoordinationFailure } from './postgres-rate-limiter.ts'
+import type { Config } from '../persistence/protection.ts'
 import { ndrEnvelope } from './contracts.ts'
 import type { NdrRecord } from './contracts.ts'
 import { isValidApiKey, isValidAwb } from './request-values.ts'
@@ -5,21 +7,34 @@ import { maxAttemptTimeoutMs, sharedTmsReliability } from './reliability.ts'
 import type { OperationOptions, TmsReliability } from './reliability.ts'
 
 export type LookupResult =
-  | { kind: 'found'; ndr: NdrRecord }
+  | { kind: CoordinationFailure }
+  | { kind: 'found'; ndr: NdrRecord; customerRef?: Buffer | null }
   | { kind: 'not_found' }
   | { kind: 'ambiguous' }
   | { kind: 'awb_mismatch' }
   | { kind: 'invalid_input' }
   | { kind: 'authentication' }
-  | { kind: 'rate_limit'; retryAfterSeconds?: number }
+  | { kind: 'rate_limit'; retryAfterSeconds?: number; cooldownError?: 'quota_coordination_unavailable' }
   | { kind: 'unavailable' }
   | { kind: 'malformed_response' }
   | { kind: 'timeout' }
   | { kind: 'cancelled' }
   | { kind: 'request_rejected'; httpStatus: number }
 
+interface LookupOptions extends OperationOptions {
+  apiKey: string
+  awb: string
+  identity?: { tenant: string; config: Config }
+}
+
 export interface TmsClient {
-  lookupNdr(input: OperationOptions & { apiKey: string; awb: string }): Promise<LookupResult>
+  lookupNdr(input: LookupOptions): Promise<LookupResult>
+}
+
+// Call only after validating the entire envelope. The public business projection omits the source field.
+export function extractCustomer(body: unknown, index: number, tenant: string, config: Config) {
+  const envelope = body as { data: Array<{ customer?: { phone?: unknown } | null }> }
+  return config.customer(tenant, envelope.data[index]?.customer?.phone)
 }
 
 export function classifyLookup(body: unknown, awb: string): LookupResult {
@@ -43,7 +58,7 @@ export function createTmsClient(options: {
   // The supplied key scopes the read. No tenant identifier was observed in the
   // response, so actual cross-tenant isolation needs live verification.
   return {
-    async lookupNdr({ apiKey, awb, timeoutMs = maxAttemptTimeoutMs, deadlineMs, priority, signal }): Promise<LookupResult> {
+    async lookupNdr({ apiKey, awb, identity, timeoutMs = maxAttemptTimeoutMs, deadlineMs, priority, signal }): Promise<LookupResult> {
       if (!isValidApiKey(apiKey)) return { kind: 'authentication' }
       if (!isValidAwb(awb)) return { kind: 'invalid_input' }
       if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maxAttemptTimeoutMs) return { kind: 'invalid_input' }
@@ -54,7 +69,13 @@ export function createTmsClient(options: {
       const response = await reliability.read(request, apiKey, { awb }, {
         timeoutMs, deadlineMs, priority, signal, maxAttempts: options.maxAttempts,
       })
-      if (response.kind === 'ok') return classifyLookup(response.body, awb)
+      if (response.kind === 'ok') {
+        const result = classifyLookup(response.body, awb)
+        if (result.kind === 'found' && identity) {
+          result.customerRef = extractCustomer(response.body, 0, identity.tenant, identity.config)
+        }
+        return result
+      }
       if (response.kind === 'rate_limit') {
         return response.retryAfterSeconds === undefined
           ? { kind: 'rate_limit' } : { kind: 'rate_limit', retryAfterSeconds: response.retryAfterSeconds }
@@ -64,6 +85,8 @@ export function createTmsClient(options: {
         || (response.status >= 300 && response.status < 400)) return { kind: 'unavailable' }
       if (response.status === 401 || response.status === 403) return { kind: 'authentication' }
       if (response.status === 429) {
+        if (response.cooldownError) return { kind: 'rate_limit', retryAfterSeconds: response.retryAfterSeconds,
+          cooldownError: response.cooldownError }
         const seconds = response.retryAfterSeconds
         return seconds === undefined ? { kind: 'rate_limit' } : { kind: 'rate_limit', retryAfterSeconds: seconds }
       }

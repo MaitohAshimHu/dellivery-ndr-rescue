@@ -1,7 +1,8 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
+import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import type { Pool } from 'pg'
 import { counters, scanOpenNdrs } from '../server/tms/ingestion.ts'
-import { createTmsReliability } from '../server/tms/reliability.ts'
+import { createTmsReliability, sharedTmsReliability } from '../server/tms/reliability.ts'
 import { createTmsClient } from '../server/tms/client.ts'
 import * as db from '../server/db.ts'
 import { startPolling, syncDemo } from '../server/tms/poll.ts'
@@ -28,6 +29,11 @@ function fixture() {
   })
   return { run, request, query, reliability, pool }
 }
+
+beforeEach(() => {
+  vi.stubEnv('IDENTITY_HMAC_KEY', randomBytes(32).toString('base64'))
+  vi.stubEnv('DATA_ENCRYPTION_KEY', randomBytes(32).toString('base64'))
+})
 
 afterEach(() => {
   vi.useRealTimers()
@@ -126,6 +132,7 @@ it('runs manual sync with polling disabled and synthetic demo configuration', as
   const { pool, request } = fixture()
   vi.spyOn(db, 'createPool').mockReturnValue(Object.assign(pool, { end: vi.fn() }))
   request.mockResolvedValueOnce(page(1, null))
+  vi.spyOn(sharedTmsReliability, 'read').mockImplementation(createTmsReliability().read)
   vi.stubGlobal('fetch', request)
   try {
     expect(await syncDemo({ maxPages: 2, dryRun: true })).toMatchObject({ status: 'complete', pages_read: 1 })
@@ -162,7 +169,7 @@ it('distinguishes a missing migration from a database connection failure', async
   expect(JSON.stringify(result)).not.toContain('SYNTHETIC')
   const offline = { connect: async () => { throw Error('SYNTHETIC_PRIVATE') } } as unknown as Pool
   const failed = await scanOpenNdrs(offline, options)
-  expect(failed).toMatchObject({ stage: 'connect', error: 'database_connection' })
+  expect(failed).toMatchObject({ stage: 'connect', error: 'database_unavailable' })
   expect(JSON.stringify(failed)).not.toContain('SYNTHETIC')
   expect(request).not.toHaveBeenCalled()
 })
@@ -551,4 +558,41 @@ it('exits without setting an oversized timer when a validated cooldown exceeds t
   expect(request).toHaveBeenCalledOnce()
   expect(locked()).toBe(false)
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('does not require unrelated reminder settings for a read-only sync', async () => {
+  vi.stubEnv('REMINDER_DELAY_MS', 'invalid')
+  vi.stubEnv('HANDOFF_DELAY_MS', 'invalid')
+  vi.stubEnv('TMS_API_KEY', apiKey)
+  vi.stubEnv('TMS_DEMO_TENANT_ID', 'synthetic')
+  vi.stubEnv('DATABASE_URL', 'synthetic')
+  const { pool } = fixture()
+  vi.spyOn(db, 'createPool').mockReturnValue(Object.assign(pool, { end: vi.fn() }))
+  vi.spyOn(sharedTmsReliability, 'read').mockResolvedValue({
+    kind: 'ok',
+    body: { page: 1, next_page: null, data: [] },
+  })
+  expect(await syncDemo({ dryRun: true, maxPages: 1 })).toMatchObject({ status: 'complete' })
+})
+
+it('rejects untrimmed tenant labels before checkout', async () => {
+  const { pool, request, query, reliability } = fixture()
+  const result = await scanOpenNdrs(pool, { apiKey, tenant: ' demo ', maxPages: 1, fetch: request, reliability })
+  expect(result.error).toBe('invalid_configuration')
+  expect(query).not.toHaveBeenCalled()
+})
+
+it('reports only the invalid setting and distinguishes missing database configuration', async () => {
+  vi.stubEnv('DATABASE_URL', undefined)
+  vi.stubEnv('TMS_API_KEY', apiKey)
+  vi.stubEnv('TMS_DEMO_TENANT_ID', 'synthetic')
+  expect(await sharedTmsReliability.read(vi.fn(), apiKey, {})).toMatchObject({
+    kind: 'missing_configuration',
+    variables: ['DATABASE_URL'],
+  })
+  vi.stubEnv('DATABASE_URL', 'synthetic')
+  vi.stubEnv('DATA_ENCRYPTION_KEY', 'PRIVATE_INVALID')
+  const result = await syncDemo({ maxPages: 1 })
+  expect(result).toMatchObject({ error: 'invalid_configuration', variables: ['DATA_ENCRYPTION_KEY'] })
+  expect(JSON.stringify(result)).not.toContain('PRIVATE')
 })
