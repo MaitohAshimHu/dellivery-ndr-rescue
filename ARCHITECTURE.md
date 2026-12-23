@@ -1,6 +1,6 @@
 # System Architecture
 
-**Status:** Local preview, read-only TMS integration and PostgreSQL persistence implemented
+**Status:** Local preview, read-only TMS integration, PostgreSQL persistence and initial evaluator conversation service implemented and locally tested
 **Last updated:** 23 December 2026
 
 This document outlines the proposed architecture for
@@ -11,9 +11,11 @@ dataset.
 The architecture will evolve as integration behaviour,
 operational requirements and evaluation results are
 verified. The diagram and component responsibilities below describe
-the target system. The local preview serves the UI, health and
-delivery scheduling endpoints. Both evaluator endpoints still return
-HTTP 404. Persistence supports local action authorization and recovery. Provider writes remain planned.
+the target system. The local preview serves the UI, health and delivery
+scheduling endpoints. The evaluator hooks are available with `EVAL_ENABLED=true`.
+Persistence supports local action authorization and recovery. Provider writes,
+the customer web chat, sandbox evaluator acceptance and hosted deployment remain
+planned.
 
 ## 1. Design Objectives
 
@@ -132,6 +134,105 @@ The developer reported HTTP 200 with envelope field names `data`,
 isolation still require sandbox verification. The manual inspector discovers
 response shapes, and the separate verifier exercises the typed reader.
 
+### Implemented evaluator lifecycle
+
+Both development and production entry points use `server/app.ts`. The Hono
+adapter in `server/eval.ts` registers these two hooks when the server setting
+`EVAL_ENABLED` is exactly `true`. Disabled requests return HTTP 404. The
+database pool and persistence configuration initialize on the first valid
+enabled request.
+
+`POST /api/eval/conversations` accepts this request envelope.
+
+```json
+{"awb":"00012345","tms_api_key":"synthetic-key"}
+```
+
+Example response
+
+```json
+{"conversation_id":"<opaque-continuation-token>","messages":[{"text":"We couldn't complete your delivery. Which date and slot would you like for another attempt?"}]}
+```
+
+`POST /api/eval/conversations/{id}/messages` accepts this request envelope.
+
+```json
+{"text":"Tomorrow morning"}
+```
+
+Example response for an IST business date of 24 December 2026
+
+```json
+{"messages":[{"text":"Please confirm 2026-12-25 in the morning (IST)."}]}
+```
+
+Success returns HTTP 200 with the exact envelope and may contain an empty
+`messages` array. Requests require JSON and accept only the documented fields.
+The adapter bounds streamed input to 64 KiB, validates UTF-8, limits AWBs to
+128 characters, keys to 4096 and messages to 8192, and preserves the exact AWB.
+The 43-character opaque `conversation_id` is the continuation credential for
+later turns. The API requires only the JSON request and the specified credential
+or continuation token. Responses carry `Cache-Control: no-store`.
+
+`server/conversation.ts` contains the Hono-independent service. Its `turn()`
+accepts a trusted conversation reference and can be reused by a future
+authorized customer web chat. The current web UI provides a scheduling preview.
+
+1. The start operation performs an exact credential-scoped typed lookup outside
+   the database transaction. It accepts an open `CUSTOMER_NOT_REACHABLE` NDR.
+   The current reason code has synthetic fixture evidence. The existing tenant
+   binding and AES-GCM credential storage create or recover the active session.
+2. Concurrent initial starts share the tenant binding. The insert handles
+   conflicts on either the tenant or scoped fingerprint constraint and verifies
+   the winning binding under lock. The opening is persisted at most once.
+   Repeated verified starts for the same NDR reuse the token and original expiry. They return the
+   stored opening before inbound activity or an empty array after progress.
+   Unidentified recipients receive an empty opening and may initiate a turn.
+3. A later message resolves the bearer token and verifies both grant deadlines,
+   suppression and scope. The service captures the current version, locks the
+   tenant and conversation, then rechecks the version and authorization. Normal
+   conflicting turns receive HTTP 409. Explicit STOP bypasses a stale version
+   check, records suppression and cancels outreach under the same lock.
+4. The accepted inbound message, any proposal transition and the current turn's
+   outbound message commit in one transaction. The English parser accepts
+   explicit ISO dates, unambiguous relative days, the three slots, incomplete
+   choices and limited correction and confirmation phrases. The IST window
+   rejects Sunday and dates outside today through day three. Corrections
+   supersede the old version. After an earlier presentation, require an explicit
+   matching date and slot. Unrelated or ambiguous text requests clarification.
+   Human-owned sessions accept inbound messages and pause automated replies.
+5. A valid confirmation currently leaves the proposal presented and returns
+   `Booking is currently unavailable. No delivery appointment has been booked.`
+   The service creates zero re-attempt actions and records no shipment resolution.
+   STOP returns an empty message array, closes affected conversations and creates
+   the existing deduplicated local opt-out work. Provider dispatch and remote
+   reconciliation belong to Commit 8 and require fresh confirmation where applicable.
+
+The adapter uses a single 22-second response deadline spanning body reading,
+interactive TMS reads and persistence. It reserves up to three seconds for
+the opening transaction and keeps the reader's four-second attempt cap. The
+lazy conversation pool has five connections, a five-second acquisition timeout,
+a 2.5-second statement timeout and a 1.5-second lock timeout. Cancellation
+propagates to body reads, the TMS client and transaction boundaries. The
+response clears its timeout and abort listener on completion. A database
+operation already in progress may finish after an HTTP timeout. Check durable
+state on a subsequent request when the commit result is uncertain.
+
+Errors use fixed safe codes. Invalid input returns 400, invalid TMS credentials
+401, unavailable sessions or missing AWBs 404, ambiguous or unsupported lookups
+and conflicting turns 409, oversized bodies 413, incorrect content type 415,
+rate limits 429 with `Retry-After` when the interval is known, malformed or mismatched
+provider responses and rejected upstream requests 502, unavailable dependencies
+503 and elapsed or cancelled requests 504. Customer scheduling errors receive
+a normal clarification turn. Application errors omit request contents and
+internal identifiers. Hosting request-path redaction and live provider semantics
+still require verification.
+
+Local Vitest and isolated PostgreSQL tests exercise both routes, versioned
+corrections, concurrent starts and messages, grant expiry, cross-scope isolation,
+restart recovery, STOP, cancellation and sensitive sentinels. The provider is
+synthetic throughout these tests.
+
 ### Demo polling and storage
 
 The manual sync and optional timer use a configured demo identity and the shared
@@ -198,7 +299,7 @@ verified starts recover the same active token. Expired, revoked, closed or
 suppressed sessions fail closed. The evaluator identifier is a bearer token
 derived from a random conversation UUID and tenant. Only a separate keyed
 digest is stored. Internal UUIDs are for trusted server operations. Only the
-opaque token will be exposed as the evaluator's `conversation_id`. Neither
+opaque token is exposed as the evaluator's `conversation_id`. Neither
 the token nor the credential falls back to the demo configuration.
 
 Credential and session TTLs default to 45 days from verified creation.
@@ -223,7 +324,9 @@ because pg returns bigint as text.
 - `proposals` stores encrypted drafts and immutable versions. A correction
   supersedes the previous version. Confirmation checks the captured versions,
   current IST window and applicable PIN evidence. A clear latest confirmation
-  consumes the proposal and commits one encrypted `actions` body and UUID key.
+  passed directly to the persistence confirmation API consumes the proposal and
+  commits one encrypted `actions` body and UUID key. The evaluator service defers
+  this operation until Commit 8 can execute and reconcile it.
   PostgreSQL compares proposal expiry at presentation and consumption. Equality
   means expired. The injectable business clock governs IST delivery dates only
   and defaults to the database time. When PIN validation is unavailable, the

@@ -1,3 +1,4 @@
+import { conversationChecks } from './conversation.integration.ts'
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -297,6 +298,7 @@ async function testDatabase() {
     const second = new Pool({ ...testOptions, max: 2 })
     try {
       await persistenceChecks(pool, second, name => { stage = name })
+      await conversationChecks(pool, second, config, name => { stage = name })
       stage = 'cleanup'
       assert.equal(pool.waitingCount + second.waitingCount, 0)
       assert.equal(pool.totalCount, pool.idleCount)

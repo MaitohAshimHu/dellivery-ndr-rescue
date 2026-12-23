@@ -21,9 +21,9 @@ export function poolOptions(connectionString: string, caFile?: string) {
   }
 }
 
-export function createPool() {
+export function createPool(timeouts: { statement_timeout?: number; lock_timeout?: number } = {}) {
   if (!process.env.DATABASE_URL) throw Error('Missing DATABASE_URL')
-  return new Pool(poolOptions(process.env.DATABASE_URL, process.env.PG_CA_FILE))
+  return new Pool({ ...poolOptions(process.env.DATABASE_URL, process.env.PG_CA_FILE), ...timeouts })
 }
 
 export async function transaction<T>(client: PoolClient, work: () => Promise<T>): Promise<T> {

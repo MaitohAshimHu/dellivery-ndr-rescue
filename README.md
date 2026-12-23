@@ -38,15 +38,17 @@ Build a delivery recovery system that can:
 | Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers response shapes and distinguishes AWB presence from a unique, complete typed match. `npm run --silent tms:verify` exercises the typed reader. Both report validated rate-limit intervals and use one attempt per diagnostic GET within the shared PostgreSQL quota. |
 | Demo ingestion | Paginated read-only sync, durable recovery, replay, opt-in paced CLI and background polling. Operator-reported live ingestion and recovery passed. |
 | Sandbox contract | Operator observed an open-list record without status and an AWB lookup record with status. Operator-reported ingestion processed full 50-record pages. Live tenant isolation remains pending. |
-| Remaining integration | Planned. Full M2, evaluator routes, Gemini integration, provider write-back and remote reconciliation remain outstanding. |
+| Evaluator API | Both exact POST hooks and a shared deterministic English customer-unreachable conversation service are implemented and locally tested. Disabled by default. Date and slot proposals, corrections, continued sessions and local STOP handling work with synthetic TMS responses and isolated PostgreSQL. Confirmation reports booking unavailable and leaves the proposal presented. |
+| Remaining integration | Provider write-back, remote reconciliation, customer web chat, broader conversation flows and Gemini integration are planned. Full M2, M3, M4 and Phase 02 acceptance remain open. |
 | Hosted preview | Heroku eligibility, credit activation and expiry, deployment and fresh-browser verification are pending. |
 
-**Local verification (23 Dec 2026, Node 24.24.0)** — 208 focused persistence
-and TMS tests passed. The full offline run passed all 308 tests in seven
-files, strict type checking, production build and loopback smoke. A separate
-PostgreSQL 17 suite covers fresh and upgrade migrations through 004, rollback, ingestion
-recovery, competing confirmations, restart recovery, retention, STOP and
-shared quotas. All automated provider responses were synthetic.
+**Local verification (23 Dec 2026, Node 24.24.0)** — 30 focused evaluator,
+starter and persistence tests passed. The full offline run passed all 319 tests
+in eight files, strict type checking, production build and loopback smoke.
+The isolated PostgreSQL suite passed with evaluator starts and turns across
+two pools, migration and ingestion checks, competing confirmations, restart
+recovery, retention, STOP and shared quotas. All automated provider responses
+were synthetic. Sandbox evaluator and hosted acceptance remain pending.
 See the [Foundation](docs/phases/01-foundation.md) and
 [TMS integration](docs/phases/02-tms.md) checklists.
 
@@ -92,8 +94,9 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] Read-only AWB reader, deadline-aware retries and manual verification tools (locally tested)
 - [x] Local read-only ingestion and durable polling checkpoints
 - [x] Day 2, Commit 6 persistence mechanisms and shared quota coordination (locally tested)
+- [x] Day 2, Commit 7 evaluator hooks and initial English re-attempt conversation (locally tested)
 - [ ] Full TMS integration and sandbox acceptance
-- [ ] Conversation orchestration
+- [ ] Full conversation orchestration and customer web chat
 - [ ] Multilingual intent extraction
 - [ ] Idempotent shipment updates
 - [ ] Operations console and human takeover
@@ -193,8 +196,32 @@ immediately. A shipment-specific opt-out without a valid evaluator credential
 waits for authorization. Three expired pre-dispatch claims require review.
 Possible dispatch with a lost result requires remote reconciliation.
 
-The persistence API can claim and complete jobs locally. External delivery,
-the evaluator HTTP service and shipment execution are future work.
+The persistence API can claim and complete jobs locally. External reminder
+delivery and shipment execution are future work.
+
+### Evaluator API (Day 2, Commit 7)
+
+The existing `EVAL_ENABLED` setting defaults to `false`. Set it to literal
+`true` to register the two evaluator POST routes. Both return HTTP 404 when
+disabled. The enabled service requires `DATABASE_URL`, `IDENTITY_HMAC_KEY`,
+`DATA_ENCRYPTION_KEY` and migrations through 004. The start request supplies
+its own TMS key. Demo polling remains independently configured.
+
+The [evaluator lifecycle](ARCHITECTURE.md#implemented-evaluator-lifecycle)
+documents the exact envelopes, response errors and service behavior. The
+initial flow recognizes `CUSTOMER_NOT_REACHABLE` and a bounded English date,
+slot and confirmation vocabulary. It preserves stored language preference.
+An unidentified customer receives an empty opening and can initiate an
+inbound turn. A repeat verified start for the same NDR reuses the active grant and returns
+the same saved opening while the conversation is still at its opening stage.
+
+A complete date and slot produce a versioned presentation. After an earlier
+presentation, confirmation requires the current date and slot. Valid
+confirmation leaves the proposal presented and returns a booking-unavailable
+message. STOP suppresses local outreach and records deduplicated opt-out work.
+Commit 8 will connect a fresh valid confirmation to immutable action creation,
+provider execution and remote reconciliation. Live evaluator testing and
+deployment remain pending.
 
 ### Manual ingestion
 
@@ -335,3 +362,4 @@ as development progresses.
 | 23 Dec 2026 | Codex | Reproduced the reported open-list schema mismatch with 50 synthetic records, separated lookup and list validation, added aggregate diagnostics and verified 275 offline tests, typecheck, build and smoke. |
 | 23 Dec 2026 | Codex | Added source-aware rate-limit summaries, bounded opt-in CLI pacing, poller cooldown skipping and 22 synthetic regression cases. Verified 297 offline tests, typecheck, build, loopback smoke and the extended disposable PostgreSQL 17 suite twice. |
 | 23 Dec 2026 | Codex | Day 2, Commit 6. Added migrations 003–004, encrypted persistence, suppression, leases and shared quota coordination. Remediated confirmation, opt-out, PIN and cooldown handling. Verified 308 offline tests, typecheck, build, smoke and disposable PostgreSQL 17. |
+| 23 Dec 2026 | Codex | Day 2, Commit 7. Implemented both evaluator hooks and the deterministic conversation service. Reproduced and fixed three review findings covering deadline resource cleanup, confirmation parsing and rejected proposal saves. Added synthetic 429 and cancellation tests. Verified 30 focused tests, 319 offline tests, typecheck, build, loopback smoke and isolated PostgreSQL integration. |

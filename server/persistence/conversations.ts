@@ -15,7 +15,7 @@ import {
   locked,
   readConversation,
 } from './records.ts'
-import type { Conversation, Ref, Tenant } from './records.ts'
+import type { Conversation, Ref, Store, Tenant } from './records.ts'
 import { applySuppression, recordStop } from './suppressions.ts'
 
 type Start = { apiKey: string; awb: string } & ({ scope: 'evaluator' } | { scope: 'demo'; tenant: string })
@@ -47,8 +47,30 @@ export async function recoverCredential(ref: Ref, db: Pool | PoolClient, config:
   return value
 }
 
-export function conversations(pool: Pool, config: Config) {
-  const store = { pool, config }
+async function openingMessage(client: PoolClient, config: Config, row: Conversation, text: string) {
+  if (!eligible(row) || !row.identified || row.hasInbound || row.state !== 'open') return
+  if (row.sequence === '1') {
+    await append(client, config, row, 'assistant', text)
+    await event(client, row, 'message_saved', 'assistant')
+    return text
+  }
+  if (row.sequence !== '2') return
+  const prior = await client.query<{ content_ciphertext: Buffer }>(
+    `SELECT content_ciphertext FROM messages WHERE tenant_id=$1 AND conversation_id=$2
+     AND sequence_no=1 AND actor='assistant' AND content_ciphertext IS NOT NULL`,
+    [row.tenant, row.id],
+  )
+  if (!prior.rows[0]) return
+  const greeting = config.open('message', [row.tenant, row.id, '1', 'assistant'], prior.rows[0].content_ciphertext)
+  if (greeting === text) return greeting
+}
+
+export function isStop(text: string) {
+  return /^stop[.!]?$/i.test(text.trim())
+}
+
+export function conversations(pool: Pool, config: Config, options: Pick<Store, 'transactionClient' | 'signal'> = {}) {
+  const store = { pool, config, transactionClient: options.transactionClient, signal: options.signal }
 
   function tokenFor(ref: Ref) {
     return config.digest('continuation', ref.tenant, ref.id).toString('base64url')
@@ -77,7 +99,7 @@ export function conversations(pool: Pool, config: Config) {
 
   return {
     credential: (ref: Ref) => recoverCredential(ref, pool, config),
-    async start(tms: TmsClient, input: Start): Promise<(Ref & { token?: string }) | null> {
+    async start(tms: TmsClient, input: Start, opening?: string): Promise<(Ref & { token?: string; greeting?: string }) | null> {
       const { apiKey, awb, scope } = input
       if (!isValidApiKey(apiKey) || !isValidAwb(awb)) return null
       const tenant =
@@ -85,11 +107,13 @@ export function conversations(pool: Pool, config: Config) {
           ? input.tenant
           : 'eval_' + config.digest('tenant', 'evaluator', apiKey).toString('hex')
       if (!tenant.trim() || tenant !== tenant.trim() || tenant === apiKey) return null
+      store.signal?.throwIfAborted()
       const result = await tms.lookupNdr({ apiKey, awb, identity: { tenant, config } })
       if (result.kind !== 'found' || result.ndr.awb !== awb || result.ndr.status.toLowerCase() !== 'open')
         return null
       const n = result.ndr
       return inTransaction(pool, async client => {
+        store.signal?.throwIfAborted()
         await bindTenant(client, { tenant, scope }, config.digest('tenant', apiKey))
         const stored = await client.query<{ customer: Buffer | null }>(
           `INSERT INTO ndr_events
@@ -153,7 +177,14 @@ export function conversations(pool: Pool, config: Config) {
           )
           await event(client, { ...ref, ndr: n.ndrId }, 'conversation_started')
         }
-        return { ...ref, token }
+        store.signal?.throwIfAborted()
+        if (!opening) return { ...ref, token }
+        const row = await readConversation(client, ref, true)
+        if (!row?.authorized || row.closed || row.suppressed) return null
+        if (row.reasonCode !== n.reasonCode) throw Error('Shipment reason changed')
+        const greeting = await openingMessage(client, config, row, opening)
+        store.signal?.throwIfAborted()
+        return { ...ref, token, greeting }
       })
     },
 
@@ -192,7 +223,7 @@ export function conversations(pool: Pool, config: Config) {
         pendingIntent?: 'unrelated' | 'change' | 'cancel'
       } = {},
     ) {
-      if (/^stop[.!]?$/i.test(text.trim())) {
+      if (isStop(text)) {
         const result = await recordStop(store, ref, options.allowAcknowledgement, language)
         return { accepted: result.suppressed, ...result }
       }

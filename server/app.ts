@@ -1,9 +1,11 @@
+import { registerEvaluator } from './eval.ts'
+import type { EvalOptions } from './eval.ts'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { proposal } from '../shared/contracts.ts'
 import { deliveryWindow } from './window.ts'
 
-export function createApp(now = () => new Date()) {
+export function createApp(now = () => new Date(), evaluator: EvalOptions = { enabled: process.env.EVAL_ENABLED === 'true' }) {
   const app = new Hono()
   app.onError((_error, c) => c.json({ error: 'Request failed' }, 500))
   app.use('/api/*', async (c, next) => {
@@ -24,7 +26,7 @@ export function createApp(now = () => new Date()) {
     if (!day.eligible) return c.json({ error: 'Sunday is unavailable.' }, 422)
     return c.json({ date, slot, kind: 'preview' })
   })
-  // Never accept a real evaluator credential until tenant binding and write-back work.
+  if (evaluator.enabled) registerEvaluator(app, evaluator)
   app.all('/api/*', c => c.json({ error: 'Unknown API route' }, 404))
   return app
 }

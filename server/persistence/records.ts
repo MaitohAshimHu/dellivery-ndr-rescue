@@ -14,10 +14,13 @@ export interface Store {
   pool: Pool
   config: Config
   businessClock?: () => Date
+  transactionClient?: PoolClient
+  signal?: AbortSignal
 }
 export type Actor = 'assistant' | 'human' | 'customer' | 'system'
 export interface Conversation extends Ref {
   ndr: string
+  reasonCode: string
   version: string
   actionVersion: string | null
   databaseTime: Date
@@ -61,12 +64,20 @@ export async function lockTenant(client: PoolClient, ref: Tenant) {
 }
 
 export async function bindTenant(client: PoolClient, ref: Tenant, fingerprint: Buffer) {
-  const result = await client.query(
+  // Concurrent first starts can conflict on either the tenant or the scoped fingerprint.
+  // A second statement sees the winning insert and verifies its binding under lock.
+  const values = [ref.tenant, ref.scope, fingerprint]
+  const inserted = await client.query(
     `INSERT INTO tenants(tenant_id,scope,credential_fingerprint)
-    VALUES ($1,$2,$3) ON CONFLICT (tenant_id) DO UPDATE SET credential_fingerprint=excluded.credential_fingerprint
-    WHERE tenants.scope=excluded.scope AND tenants.disabled_at IS NULL
-      AND (tenants.credential_fingerprint IS NULL OR tenants.credential_fingerprint=excluded.credential_fingerprint)`,
-    [ref.tenant, ref.scope, fingerprint],
+    VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+    values,
+  )
+  if (inserted.rowCount) return
+  const result = await client.query(
+    `UPDATE tenants SET credential_fingerprint=$3
+    WHERE tenant_id=$1 AND scope=$2 AND disabled_at IS NULL
+      AND (credential_fingerprint IS NULL OR credential_fingerprint=$3)`,
+    values,
   )
   if (result.rowCount === 0) throw Error('Tenant binding unavailable')
 }
@@ -74,7 +85,7 @@ export async function bindTenant(client: PoolClient, ref: Tenant, fingerprint: B
 export async function readConversation(db: Pool | PoolClient, ref: Ref, lock = false) {
   const result = await db.query<Conversation>(
     `SELECT c.tenant_id AS tenant,c.scope,c.conversation_id AS id,
-    clock_timestamp() AS "databaseTime",c.ndr_id AS ndr,c.version,c.action_version AS "actionVersion",c.state,c.owner,c.owner_ref AS "ownerRef",c.current_proposal_version AS proposal,
+    clock_timestamp() AS "databaseTime",c.ndr_id AS ndr,n.reason_code AS "reasonCode",c.version,c.action_version AS "actionVersion",c.state,c.owner,c.owner_ref AS "ownerRef",c.current_proposal_version AS proposal,
     c.next_message_seq AS sequence,c.closed_at IS NOT NULL AS closed,
     t.disabled_at IS NULL AND c.revoked_at IS NULL AND (c.scope='demo' OR
       (c.credential_expires_at>clock_timestamp() AND c.session_expires_at>clock_timestamp())) AS authorized,
@@ -96,12 +107,18 @@ export async function locked<T>(
   ref: Ref,
   work: (client: PoolClient, row: Conversation) => Promise<T>,
 ) {
-  return inTransaction(store.pool, async client => {
+  async function run(client: PoolClient) {
+    store.signal?.throwIfAborted()
     await lockTenant(client, ref)
     const row = await readConversation(client, ref, true)
     if (!row) throw Error('Conversation unavailable')
-    return work(client, row)
-  })
+    store.signal?.throwIfAborted()
+    const result = await work(client, row)
+    store.signal?.throwIfAborted()
+    return result
+  }
+  // Re-read state after each operation, keeping the outer turn's locks through commit.
+  return store.transactionClient ? run(store.transactionClient) : inTransaction(store.pool, run)
 }
 
 export function eligible(row: Conversation) {

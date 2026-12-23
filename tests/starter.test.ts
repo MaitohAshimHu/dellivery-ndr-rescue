@@ -4,7 +4,7 @@ import { deliveryWindow } from '../server/window.ts'
 import { poolOptions } from '../server/db.ts'
 import { messageInput, startInput, startOutput, turnOutput } from '../shared/contracts.ts'
 
-const app = createApp(() => new Date('2026-12-25T10:00:00+05:30'))
+const app = createApp(() => new Date('2026-12-25T10:00:00+05:30'), { enabled: false })
 const send = (body: unknown) => app.request('/api/preview', {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 })
@@ -44,7 +44,7 @@ it('checks evaluator envelopes independently from implementation', () => {
   expect(turnOutput.safeParse({ messages: [] }).success).toBe(true)
   expect(turnOutput.safeParse({ messages: [], tms_api_key: 'placeholder' }).success).toBe(false)
 })
-it('leaves both evaluation routes unavailable until implemented', async () => {
+it('leaves both evaluation routes unavailable when disabled', async () => {
   for (const path of ['/api/eval/conversations', '/api/eval/conversations/id/messages']) {
     expect((await app.request(path, { method: 'POST' })).status).toBe(404)
   }

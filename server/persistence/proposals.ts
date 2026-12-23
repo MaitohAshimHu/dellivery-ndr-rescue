@@ -67,6 +67,7 @@ function valid(value: Operation, now: Date, check?: PinCheck) {
 interface ProposalInput {
   version: string
   change: Change
+  replace?: boolean
   prompt?: string
   pinCheck?: PinCheck
   expiresAt?: Date
@@ -94,6 +95,7 @@ export function saveProposal(store: Store, ref: Ref, input: ProposalInput) {
     const previous = await current(client, row)
     let value = parsed.data
     if (
+      !input.replace &&
       previous?.kind === value.kind &&
       (value.kind === 'address_update' || value.kind === 'reattempt') &&
       !previous.expired &&
@@ -158,7 +160,15 @@ export function loadProposal(store: Store, ref: Ref) {
     if (!row.authorized || row.closed || row.suppressed) return null
     const saved = await current(client, row)
     if (!saved || saved.expired || !['draft', 'presented'].includes(saved.status)) return null
-    return { version: saved.version, value: decode(store, row, saved), status: saved.status }
+    return {
+      version: saved.version,
+      value: decode(store, row, saved),
+      status: saved.status,
+      corrected: saved.status === 'presented' && !!(await client.query(
+        `SELECT 1 FROM proposals WHERE tenant_id=$1 AND conversation_id=$2 AND version<$3
+          AND presented_message_seq IS NOT NULL LIMIT 1`, [ref.tenant, ref.id, saved.version],
+      )).rowCount,
+    }
   })
 }
 

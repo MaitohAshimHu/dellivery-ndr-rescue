@@ -27,7 +27,7 @@ credential, message, proposal and action content. HMAC domains separate lookup
 tokens, customer and shipment references, tenant binding and shared quota.
 
 Treat continuation IDs as bearer secrets. Redact evaluator request paths and
-headers in future HTTP and proxy logging. Restrict access to decrypted chat,
+headers when configuring hosting and proxy logging. Restrict access to decrypted chat,
 action bodies and credential recovery to authorized server code. A validated
 provider phone is normalized locally into a keyed reference. Missing, masked
 or ambiguous identities block proactive automation. Local suppression applies
@@ -61,3 +61,29 @@ the underlying credential grant. Scheduling maintenance remains an operations
 task. Preserve action evidence for pending, blocked and uncertain work. Define terminal
 payload deletion, backup retention and shorter production lifetimes before
 real customer rollout.
+
+## Evaluator HTTP boundary · Day 2, Commit 7
+
+The two evaluator routes default to disabled and return HTTP 404 in that state.
+Literal `EVAL_ENABLED=true` enables the routes, with lazy server-side persistence
+configuration. The JSON adapter enforces strict input fields, valid UTF-8 and
+a streamed 64 KiB limit. Lookup uses the supplied credential and exact AWB.
+Subsequent turns resolve only the opaque evaluator continuation token and check
+both grant deadlines, tenant scope, suppression and ownership. The tenant and
+conversation locks protect persisted inbound messages, proposal versions and
+outbound replies. STOP closes affected conversations and records local opt-out
+work in the same transaction.
+
+HTTP responses use `Cache-Control: no-store` and fixed error codes. The app
+returns the continuation token only in the start response. The service outputs
+generated messages and keeps customer text, credentials and proposal bodies in
+the encrypted persistence layer. The timeline uses allowlisted event fields.
+Synthetic tests cover rejected requests and sensitive sentinels in response
+errors and application logs. Timeout and caller cancellation propagate to the
+reader and transaction boundaries. Completed responses release deadline resources.
+
+The current evaluator confirmation leaves the proposal presented, reports
+booking unavailable and creates zero re-attempt actions. After any prior
+presentation, confirm the current date and slot explicitly. A refused proposal
+save fails the turn. Hosting and proxy access-log redaction, real sandbox tenant
+isolation, provider opt-out and re-attempt execution remain pending verification.
