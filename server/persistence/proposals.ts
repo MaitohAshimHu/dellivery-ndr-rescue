@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { proposal } from '../../shared/contracts.ts'
+import { allowsReattempt } from '../ndr-policy.ts'
 import { deliveryWindow } from '../window.ts'
 import { freezeReattempt } from '../tms/reattempt.ts'
 import { isValidShipmentAwb } from '../tms/request-values.ts'
@@ -205,7 +206,7 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     const saved = await current(client, row)
     if (!saved) return null
     if (input.shipmentReattempt && (ref.scope !== 'evaluator' || saved.kind !== 'reattempt' ||
-      row.reasonCode !== 'CUSTOMER_NOT_REACHABLE')) return null
+      !allowsReattempt(row.reasonCode) || row.ndrStatus?.toLowerCase() !== 'open')) return null
     if (saved.status === 'consumed') {
       const existing = await client.query<{ action_id: string }>(
         `SELECT action_id FROM actions
@@ -221,6 +222,10 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       saved.status !== 'presented'
     )
       return null
+    if (input.shipmentReattempt && row.reasonCode === 'COD_NOT_READY' && (await client.query(
+      `SELECT 1 FROM actions WHERE tenant_id=$1 AND ndr_id=$2
+        AND kind<>'opt_out' AND state IN ('pending','processing','uncertain','blocked') LIMIT 1`, [row.tenant, row.ndr],
+    )).rowCount) return null
     const parsed = operation.safeParse(decode(store, row, saved))
     if (parsed.success && !saved.expired && parsed.data.kind === 'address_update') {
       const result = input.pinCheck?.pin === parsed.data.pin ? input.pinCheck.result : 'unavailable'

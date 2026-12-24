@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
+import { responseCopy } from '../conversation-copy.ts'
 import { checkBudget, remainingMs } from '../db.ts'
 import { recoverCredential } from './conversations.ts'
 import { decodeReattempt } from '../tms/reattempt.ts'
@@ -139,7 +140,7 @@ async function transition(
   if (versioned && state === 'succeeded' && mayReply && item.proposal_version !== null) {
     const { date, slot } = decodeReattempt(store.config.open('action', [tenant.tenant, item.action_id, item.kind], item.payload_ciphertext))
     resultSequence = conversation.sequence
-    await append(client, store.config, conversation, 'assistant', `Your delivery is booked for ${date} in the ${slot} (IST).`, item.proposal_version)
+    await append(client, store.config, conversation, 'assistant', responseCopy(conversation.language).booked(date, slot), item.proposal_version)
     await event(client, conversation, 'message_saved', 'assistant', item.proposal_version, item.action_id)
   }
   const result = await client.query(
@@ -484,13 +485,14 @@ export function reattemptResult(store: Store, ref: Ref, action: string) {
       const message = result.rows[0]
       return message ? store.config.open('message', [ref.tenant, ref.id, item.result_message_seq, 'assistant'], message.content_ciphertext) : null
     }
+    const copy = responseCopy(row.language)
     if (item.state === 'failed' && item.outcome_code === 'rejected') return row.actionVersion === item.expected_version
-      ? 'The delivery system rejected this appointment. Please choose another date or slot.' : null
+      ? copy.rejected : null
     if (item.state === 'failed' && item.outcome_code === 'cancelled') return item.attempt_count === 0
-      ? 'This appointment request was cancelled before dispatch.' : 'I stopped this appointment request before sending it again.'
+      ? copy.cancelled : copy.noReplay
     if (!row.actionVersion) return null
-    if (item.state === 'blocked') return 'This delivery appointment needs review before it can be confirmed.'
-    return 'I’m still waiting to verify your delivery appointment.'
+    if (item.state === 'blocked') return copy.review
+    return copy.verifying
   })
 }
 

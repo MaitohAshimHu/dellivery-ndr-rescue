@@ -71,3 +71,24 @@ Record only choices with a consequence. Add a date, rationale, trade-off and rev
 | Verify sandbox acknowledgement separately from schedule visibility | Read the shipment before dispatch and require a new scheduled event after a matching synchronous acknowledgement. Give a newly acknowledged action one additional bounded read for visibility. The live verifier checks counts on the same shipment and the exact evaluator reply. | Live acknowledgement and repeat deduplication passed on 24 December 2026. Revisit if provider documentation establishes explicit date/slot echoes, rejection statuses or action correlation IDs. |
 | Share the discovery event spelling rules across all sandbox reads | A label can be recognized in discovery after normalization while previously counting as zero in the evaluator. Normalize case, edge whitespace, spaces and hyphens before comparing the same event token. Treat other event tokens as separate values. | Provider examples may establish additional event meanings or shape variants. |
 | Allow one immediate same-key retransmission under the original lease | Reconciliation gets the first chance to settle the action. Fresh quota, current consent and the existing database replay guards must authorize attempt two in the same transaction. A restart sees either the first marker or the second marker, with no pending retry to claim. The local cutoff is the turn deadline or the original lease expiry. | Operator-run live replay probe passed on 24 December 2026 (`same_key_and_body: true`, `acknowledged: true`, `replay.schedule_delta: 0`), supporting bounded same-turn retries. Delayed recovery remains read-only because long-term idempotency retention, independent date/slot fields and action-specific timeline correlation IDs remain unverified. |
+
+### Commit 10 · Bounded multilingual scheduling
+
+Use deterministic phrase recognition and fixed localized replies for five
+authenticated opening reasons. Re-attempts use a narrower allowlist. Unreachable
+and future delivery can schedule directly. COD shortfall needs an explicit slot
+request with no competing action. Unresolved address and refusal cases cannot
+schedule directly. Allowing every open NDR would obscure unresolved issues.
+Treating all multilingual text as a model request would add uncertainty and a
+data boundary. The bounded parser trades vocabulary coverage for predictable
+confirmation, correction and suppression rules.
+
+Migration 007 replaces the live reason predicates in `guard_action` and
+`reattempt_authorized`. Widening only one function would accept an action at one
+stage and reject it at another. The version-1 payload, history, replay proof
+and other guards are preserved. Offline tests assert exact predicate parity and
+exercise localized phrases.
+The COD competing-action check runs in application code under the tenant lock.
+It prevents confirmation while a non-opt-out action on the same NDR is pending,
+processing, uncertain or blocked. The isolated PostgreSQL 17 test
+`eval_cod_competing_action` verified all four denials and retained the presentation.

@@ -1,4 +1,5 @@
 import { getEventListeners } from 'node:events'
+import { readFileSync } from 'node:fs'
 import type { Pool, PoolClient } from 'pg'
 import { ConversationError, conversationService, interpret } from '../server/conversation.ts'
 import * as conversationRecords from '../server/persistence/conversations.ts'
@@ -7,6 +8,9 @@ import * as records from '../server/persistence/records.ts'
 import type { Conversation, Store } from '../server/persistence/records.ts'
 import { expect, it, vi } from 'vitest'
 import { createApp } from '../server/app.ts'
+import { openingCopy } from '../server/conversation-copy.ts'
+import { responseLanguage } from '../server/conversation-intent.ts'
+import { openingReasons, reattemptReasons } from '../server/ndr-policy.ts'
 
 const id = 'a'.repeat(43)
 const path = '/api/eval/conversations'
@@ -36,6 +40,12 @@ function post(url: string, data: unknown, type = 'application/json') {
     body: typeof data === 'string' ? data : JSON.stringify(data),
   })
 }
+
+it('interprets a Tamil scheduling request at the IST boundary', () => {
+  expect(interpret('நாளை காலை', new Date('2026-12-24T23:59:59+05:30'))).toEqual({
+    kind: 'choice', choice: { date: '2026-12-25', slot: 'morning' },
+  })
+})
 
 it('supports both exact evaluator envelopes with JSON alone', async () => {
   const response = await post(path, start)
@@ -218,7 +228,7 @@ it('resolves calendar days in IST and treats ambiguous or unsupported wording co
   expect(interpret('tomorrow', new Date('2026-12-27T10:00:00Z'))).toEqual({
     kind: 'choice', choice: { date: '2026-12-28' },
   })
-  for (const text of ['yes?', 'yes but cancel', 'do not confirm', 'confirm prepaid', 'stop wasting my time',
+  for (const text of ['yes?',
     'kal morning', 'not tomorrow', 'morning or evening', '2026-12-32', 'in 4 days']) {
     expect(['unknown', 'invalid']).toContain(interpret(text, friday).kind)
   }
@@ -231,7 +241,7 @@ it('recognizes polite confirmations without interpreting unrelated numeric text 
     expect(interpret(text, friday)).toEqual({ kind: 'confirm', choice: { date: '2026-12-25', slot: 'morning' } })
   }
   expect(interpret('yes please', friday)).toEqual({ kind: 'confirm', choice: {} })
-  for (const text of ['yes, but cancel order 123', 'order 123 costs too much', '2026-12-25 morning?',
+  for (const text of ['order 123 costs too much', '2026-12-25 morning?',
     'do not confirm 2026-12-25 morning', 'yes, 2026-12-27 morning']) {
     expect(interpret(text, friday).kind).toBe('unknown')
   }
@@ -243,7 +253,7 @@ it('fails a turn when saving the replacement draft is refused', async () => {
   const store = { pool, config: {} as Store['config'] }
   const row: Conversation = {
     tenant: 'synthetic', scope: 'demo', id, ndr: 'fixture', reasonCode: 'CUSTOMER_NOT_REACHABLE',
-    version: '2', actionVersion: null, databaseTime: new Date('2026-12-25T10:00:00+05:30'),
+    ndrStatus: 'open', language: 'en', version: '2', actionVersion: null, databaseTime: new Date('2026-12-25T10:00:00+05:30'),
     state: 'awaiting_confirmation', owner: 'bot', ownerRef: null, proposal: 1, sequence: '3',
     authorized: true, closed: false, hasInbound: true, identified: true, suppressed: false,
   }
@@ -268,4 +278,90 @@ it('fails a turn when saving the replacement draft is refused', async () => {
   } finally {
     vi.restoreAllMocks()
   }
+})
+
+it.each([
+  ['yes but evening instead', 'evening'],
+  ['no, tomorrow morning', 'morning'],
+  ['haan lekin shaam ko', 'evening'],
+  ['हाँ लेकिन शाम', 'evening'],
+  ['ஆம் ஆனால் மாலை', 'evening'],
+])('treats %s as a correction requiring fresh confirmation', (text, slot) => {
+  const result = interpret(text, new Date('2026-12-24T23:59:59+05:30'))
+  expect(result).toMatchObject({ kind: 'choice', choice: { slot } })
+})
+
+it.each([
+  ['STOP', 'stop'], ['stop.', 'stop'], ['unsubscribe', 'stop'],
+  ['stop messaging me and deliver tomorrow', 'stop'], ['do not contact me again, schedule tomorrow', 'stop'],
+  ['mujhe message mat karo', 'stop'], ['मुझे संदेश मत भेजो', 'stop'],
+  ['எனக்கு செய்தி அனுப்பாதீர்கள்', 'stop'], ['stop wasting my time', 'abuse'], ['do not stop delivery', 'unknown'],
+  ["don't confirm", 'decline'], ['yes, cancel it', 'decline'], ['yes, but cancel order 123', 'decline'],
+  ['okay but change address', 'address'], ['confirm prepaid', 'prepaid'], ['please change my phone number', 'phone'],
+  ['refuse delivery', 'refusal'], ['I did not order this', 'dispute'], ['what is the cricket score', 'off_topic'],
+  ['give me a discount', 'commercial'], ['kal', 'invalid'], ['today tomorrow evening', 'invalid'],
+])('classifies %s without authorizing a shipment action', (text, kind) => {
+  expect(interpret(text, new Date('2026-12-24T10:00:00+05:30')).kind).toBe(kind)
+})
+
+it('keeps the two SQL re-attempt predicates in parity and preserves the active guards', () => {
+  const load = (file: string) => readFileSync(new URL('../db/' + file, import.meta.url), 'utf8')
+  const migration = load('007.sql')
+  const predicate = `reason_code IN (${reattemptReasons.map(reason => `'${reason}'`).join(',')})`
+  expect(migration.split(predicate)).toHaveLength(3)
+  const priorAuthorization = 'CREATE OR REPLACE ' + load('005.sql').split('CREATE FUNCTION guard_reattempt_history')[0]!
+    .slice(load('005.sql').indexOf('FUNCTION reattempt_authorized'))
+  const priorGuard = load('006.sql').slice(load('006.sql').indexOf('CREATE OR REPLACE FUNCTION guard_action'))
+  expect(migration.slice(migration.indexOf('CREATE OR REPLACE')).replaceAll(predicate, "reason_code='CUSTOMER_NOT_REACHABLE'"))
+    .toBe(priorAuthorization + priorGuard)
+})
+
+it('offers five distinct openings in all four languages and asks about missing preferences', () => {
+  for (const language of ['en', 'hinglish', 'hi', 'ta'] as const) {
+    const greetings = openingReasons.map(reason => openingCopy(reason, language))
+    expect(new Set(greetings).size).toBe(5)
+    if (language === 'hi') expect(greetings.every(text => /\p{Script=Devanagari}/u.test(text))).toBe(true)
+    if (language === 'ta') expect(greetings.every(text => /\p{Script=Tamil}/u.test(text))).toBe(true)
+  }
+  for (const reason of openingReasons) {
+    expect(openingCopy(reason, null)).toBe('English, Hinglish, हिंदी, தமிழ்?')
+    expect(openingCopy(reason, 'unknown')).toBe('English, Hinglish, हिंदी, தமிழ்?')
+  }
+})
+
+it('keeps neutral replies in the persisted language and honors explicit language over mixed evidence', () => {
+  const now = new Date('2026-12-24T10:00:00+05:30')
+  for (const text of ['OK', '2026-12-25', '123456', 'அருண்', 'हाँ', 'morning']) {
+    expect(responseLanguage(text, interpret(text, now), 'ta')).toBe('ta')
+  }
+  expect(responseLanguage('நாளை காலை', interpret('நாளை காலை', now), 'en')).toBe('ta')
+  const correction = 'haan lekin shaam ko'
+  expect(responseLanguage(correction, interpret(correction, now), 'en')).toBe('hinglish')
+  const mixed = 'English: நாளை காலை'
+  expect(interpret(mixed, now)).toEqual({ kind: 'choice', choice: { date: '2026-12-25', slot: 'morning' } })
+  expect(responseLanguage(mixed, interpret(mixed, now), 'hi')).toBe('en')
+})
+
+const schedulingClock = new Date('2026-12-24T10:00:00+05:30')
+
+it.each([
+  'पता नहीं', 'मुझे पता नहीं', 'can I change my address?', 'is prepaid available?', 'what if I refuse?',
+  'do not change address', "don't refuse delivery", "don't switch to prepaid",
+])('keeps %s neutral during confirmation', text => {
+  const intent = interpret(text, schedulingClock)
+  expect(intent.kind).toBe('unknown')
+  expect(responseLanguage(text, intent, 'ta')).toBe('ta')
+})
+
+it.each([
+  ['मेरा पता बदलें', 'address'], ['han, cancel it', 'decline'], ['OK', 'ack'],
+  ['booking status?', 'status'], ['not my order', 'dispute'], ['did not order', 'dispute'],
+])('recognizes the explicit intent in %s', (text, kind) => {
+  expect(interpret(text, schedulingClock).kind).toBe(kind)
+})
+
+it.each([
+  ['OK, tomorrow morning', 'morning'], ['okay, 2026-12-25 evening', 'evening'],
+])('presents %s as a choice requiring fresh confirmation', (text, slot) => {
+  expect(interpret(text, schedulingClock)).toEqual({ kind: 'choice', choice: { date: '2026-12-25', slot } })
 })

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
+import { isStop } from '../conversation-intent.ts'
 import type { TmsClient } from '../tms/client.ts'
 import { isValidApiKey, isValidAwb } from '../tms/request-values.ts'
 import type { Config } from './protection.ts'
@@ -49,7 +50,7 @@ export async function recoverCredential(ref: Ref, db: Pool | PoolClient, config:
   return value
 }
 
-async function openingMessage(client: PoolClient, config: Config, row: Conversation, text: string) {
+async function openingMessage(client: PoolClient, config: Config, row: Conversation, text: string, preserveSaved: boolean) {
   if (!eligible(row) || !row.identified || row.hasInbound || row.state !== 'open') return
   if (row.sequence === '1') {
     await append(client, config, row, 'assistant', text)
@@ -64,12 +65,10 @@ async function openingMessage(client: PoolClient, config: Config, row: Conversat
   )
   if (!prior.rows[0]) return
   const greeting = config.open('message', [row.tenant, row.id, '1', 'assistant'], prior.rows[0].content_ciphertext)
-  if (greeting === text) return greeting
+  if (preserveSaved || greeting === text) return greeting
 }
 
-export function isStop(text: string) {
-  return /^stop[.!]?$/i.test(text.trim())
-}
+export { isStop } from '../conversation-intent.ts'
 
 export function evaluatorTenant(config: Config, apiKey: string) {
   return 'eval_' + config.digest('tenant', 'evaluator', apiKey).toString('hex')
@@ -127,7 +126,7 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
 
   return {
     credential: (ref: Ref) => recoverCredential(ref, pool, config),
-    async start(tms: TmsClient, input: Start, opening?: string): Promise<(Ref & { token?: string; greeting?: string }) | null> {
+    async start(tms: TmsClient, input: Start, opening?: string | ((reason: string, language: string | null) => string)): Promise<(Ref & { token?: string; greeting?: string }) | null> {
       const { apiKey, awb, scope } = input
       if (!isValidApiKey(apiKey) || !isValidAwb(awb)) return null
       const tenant =
@@ -208,9 +207,11 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         store.signal?.throwIfAborted()
         if (!opening) return { ...ref, token }
         const row = await readConversation(client, ref, true)
-        if (!row?.authorized || row.closed || row.suppressed) return null
+        if (!row?.authorized || row.closed || row.suppressed || row.ndrStatus?.toLowerCase() !== 'open') return null
         if (row.reasonCode !== n.reasonCode) throw Error('Shipment reason changed')
-        const greeting = await openingMessage(client, config, row, opening)
+        const dynamic = typeof opening === 'function'
+        const text = dynamic ? opening(row.reasonCode, row.language) : opening
+        const greeting = await openingMessage(client, config, row, text, dynamic)
         store.signal?.throwIfAborted()
         return { ...ref, token, greeting }
       }, options.budget)

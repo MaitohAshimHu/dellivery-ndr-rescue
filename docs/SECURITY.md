@@ -46,9 +46,24 @@ AI integration is added in Phase 03, it is planned to enforce these boundaries:
   directly authorize a shipment mutation.
 - Never promise refunds, discounts or unsupported benefits.
 
-These Phase 03 controls are planned design requirements, not yet implemented
-or verified. Automated evaluation across the 300 sample conversations also
-remains planned work (Phase 05).
+The deterministic conversation path keeps normalized classification local and
+stores customer messages encrypted. Opening templates receive only the persisted
+reason and language. Neither a language switch nor a bare first-turn affirmative
+can authorize a shipment write. Corrections require a fresh response to the
+current proposal and explicit restatement of its date and slot. Explicit contact
+withdrawal takes precedence over mixed shipment instructions and suppresses
+outreach during takeover or a pending action. The evaluator remains silent on
+opt-out. An already dispatched action may need reconciliation.
+
+Offline regressions cover mixed correction and opt-out phrasing, language
+evidence and both SQL reason predicates. The isolated PostgreSQL 17 suite passed
+synthetic sentinel, stale-proposal, wrong-tenant, closed-NDR and revoked-grant
+checks for Commit 10. All four competing COD action states blocked a second action.
+The synthetic isolation verifier returned 404 in both cross-tenant directions,
+200 for the second tenant and one booking after repeat. Hosted access-log
+verification remains pending. The phrase vocabulary can miss out-of-scope wording.
+Remote opt-out, model privacy controls and the 300-conversation evaluation
+remain future work.
 
 ## Persistence boundary · Day 2, Commit 6
 

@@ -10,6 +10,8 @@ import { promisify } from 'node:util'
 import { Pool } from 'pg'
 import { persistenceChecks } from './persistence.integration.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
+import { conversations } from '../server/persistence/conversations.ts'
+import { confirmProposal, saveProposal } from '../server/persistence/proposals.ts'
 import { migrate } from '../scripts/db-init.ts'
 import { scanOpenNdrs } from '../server/tms/ingestion.ts'
 import { postgresLimiter } from '../server/tms/postgres-rate-limiter.ts'
@@ -93,7 +95,7 @@ async function testDatabase() {
     await Promise.all([migrate(pool), migrate(pool)])
     await migrate(pool)
     const files = async () => (await pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql'])
     const config = persistenceConfig({
       IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
       DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
@@ -104,6 +106,51 @@ async function testDatabase() {
     })
     assert.equal(fresh.status, 'complete')
     assert.equal((await pool.query("SELECT 1 FROM ndr_poll_progress WHERE tenant_id='fresh'")).rowCount, 1)
+    // Seed a version-1 action on the installed 006 definitions before applying 007.
+    stage = 'upgrade_006'
+    await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
+    await pool.query('CREATE SCHEMA ' + schema)
+    await pool.query('CREATE TABLE schema_migrations(filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())')
+    for (const file of ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql']) {
+      await pool.query(await readFile(new URL('../db/' + file, import.meta.url), 'utf8'))
+      await pool.query('INSERT INTO schema_migrations(filename) VALUES ($1)', [file])
+    }
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql'])
+    const upgradeStore = { pool, config, businessClock: () => new Date('2026-12-24T10:00:00+05:30') }
+    const upgradeChat = conversations(pool, config)
+    const upgradeRef = await upgradeChat.start({ lookupNdr: async ({ awb }) => ({
+      kind: 'found', customerRef: config.digest('customer', 'synthetic-upgrade'),
+      ndr: { awb, ndrId: 'upgrade', reasonCode: 'CUSTOMER_NOT_REACHABLE', brand: 'fixture',
+        status: 'open', attemptedAt: '2026-12-24T00:00:00Z', preferredLanguage: 'en' },
+    }) }, { scope: 'evaluator', apiKey: 'SYNTHETIC-MIGRATION-006', awb: 'upgrade' })
+    assert(upgradeRef)
+    const upgradeRow = await upgradeChat.load(upgradeRef)
+    assert(upgradeRow)
+    const upgradeProposal = await saveProposal(upgradeStore, upgradeRef, {
+      version: upgradeRow.version, change: { kind: 'reattempt', date: '2026-12-25', slot: 'morning' },
+      prompt: 'Synthetic upgrade appointment',
+    })
+    assert(upgradeProposal?.presented)
+    const presentedRow = await upgradeChat.load(upgradeRef)
+    assert(presentedRow)
+    const upgradeAction = await confirmProposal(upgradeStore, upgradeRef, {
+      version: presentedRow.version, proposal: upgradeProposal.version, decision: 'confirm', shipmentReattempt: true,
+    })
+    assert(upgradeAction)
+    const versionedSnapshot = async () => (await pool.query(
+      'SELECT payload_version,payload_ciphertext,idempotency_key,state FROM actions WHERE action_id=$1', [upgradeAction],
+    )).rows[0]
+    const before007 = await versionedSnapshot()
+    assert.equal(before007?.payload_version, 1)
+    await Promise.all([migrate(pool), migrate(pool)])
+    const after007 = await versionedSnapshot()
+    assert(after007?.payload_ciphertext.equals(before007.payload_ciphertext))
+    assert(after007?.idempotency_key === before007.idempotency_key)
+    assert.equal(after007?.payload_version, 1)
+    assert.equal(after007?.state, 'pending')
+    await migrate(pool)
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql'])
+    stage = 'migrations'
     // Recreate only this disposable schema's tables in the original 001 state.
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
     await pool.query('CREATE SCHEMA ' + schema)
@@ -118,7 +165,7 @@ async function testDatabase() {
     // Exercise migration from an untracked 001 installation all the way through 004.
     await pool.query('DROP TABLE schema_migrations')
     await migrate(pool)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql'])
     assert.equal((await pool.query('SELECT reason_code FROM ndr_events')).rows[0].reason_code, 'original')
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
     await pool.query('CREATE SCHEMA ' + schema)
@@ -226,7 +273,7 @@ async function testDatabase() {
       ).rows[0].credential_fingerprint.equals(fingerprint),
     )
     await migrate(pool)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql'])
     assert.equal((await pool.query("SELECT next_page FROM ndr_poll_progress WHERE tenant_id='progress-only'")).rows[0].next_page, 7)
     assert.deepEqual(await beforeUpgrade(), original)
     assert.deepEqual((await pool.query('SELECT * FROM ndr_poll_progress')).rows, progress)
@@ -379,6 +426,7 @@ async function testDatabase() {
 }
 
 testDatabase().then(() => console.log('PostgreSQL ingestion and persistence checks passed.')).catch(() => {
-  console.error(JSON.stringify({ stage, error: category, variable: 'TEST_DATABASE_URL' }))
+  const variable = stage === 'configuration' || stage === 'connect' ? 'TEST_DATABASE_URL' : undefined
+  console.error(JSON.stringify({ stage, error: category, variable }))
   process.exitCode = 1
 })

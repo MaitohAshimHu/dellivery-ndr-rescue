@@ -1,20 +1,17 @@
 # System Architecture
 
-**Status:** Local preview, read-only TMS integration, PostgreSQL persistence, evaluator hooks, sandbox re-attempt write-back, immediate same-key replay and live two-tenant isolation implemented and verified
+**Status:** Local preview, evaluator hooks, deterministic multilingual routing and sandbox re-attempt integration implemented
 **Last updated:** 24 December 2026
 
-This document describes the architecture of Dellivery NDR Rescue, separating
-implemented components from planned milestones.
-
 The local preview serves the UI, health and delivery scheduling endpoints.
-Behind `EVAL_ENABLED=true`, both evaluator hooks execute the deterministic
-English `CUSTOMER_NOT_REACHABLE` flow, persist immutable re-attempt actions,
-dispatch sandbox re-attempt writes with bounded immediate same-key retry and
-verify timeline corroboration. Operator-run live sandbox checks passed
-acknowledgement, immediate identical-key replay and two-tenant isolation on
-24 December 2026. Customer web chat, Gemini runtime integration, broader NDR
-flows, the operations console, external reminder delivery and hosted cloud
-deployment remain planned.
+Behind `EVAL_ENABLED=true`, both evaluator hooks share one deterministic
+conversation service. Commit 10 adds five NDR openings in four languages and
+expands the confirmed re-attempt reason policy through migration 007. All 455 offline tests and loopback smoke passed. Isolated PostgreSQL 17 verified
+20 openings and localized receipts in four languages. Live verification of the
+expanded policy is pending. The Phase 02 operator-run sandbox checks verified
+unreachable re-attempt acknowledgement, immediate identical-key replay and
+two-tenant isolation. Customer web chat, other shipment mutations, Gemini
+runtime integration, the operations console and hosted deployment remain planned.
 
 ## 1. Design Objectives
 
@@ -34,8 +31,9 @@ flowchart TD
     A[Dellivery TMS] --> B[NDR Ingestion]
     B --> C[Conversation Orchestrator]
 
-    C <--> D[Customer Chat]
-    C <--> E[AI Intent Extraction]
+    D[Evaluator POST hooks] --> C
+    C --> E[Deterministic Intent and Language]
+    E --> F
 
     C --> F[Business Rules and Validation]
     F --> G[TMS Integration]
@@ -53,12 +51,12 @@ flowchart TD
 | Component | Responsibility | Status |
 |---|---|---|
 | NDR Ingestion | Retrieve and process failed delivery events | Implemented (sandbox-verified) |
-| Conversation Orchestrator | Manage conversation state and customer interactions | Implemented for English `CUSTOMER_NOT_REACHABLE` |
+| Conversation Orchestrator | Manage conversation state and customer interactions | Five NDR openings in English, Hinglish, Devanagari Hindi and Tamil |
 | Customer Chat | Provide a WhatsApp-style communication interface | Planned (preview UI only) |
-| AI Intent Extraction | Identify customer intent, language and relevant information | Planned (Phase 03, Gemini not active) |
+| Intent and language | Classify bounded customer text and render reviewed templates | Deterministic. Gemini runtime integration is planned. |
 | Business Rules | Validate proposed actions and customer confirmations | Implemented (IST window, proposals, confirmation) |
 | TMS Integration | Retrieve shipment information and execute authorized updates | Implemented (re-attempt write-back & immediate replay sandbox-verified) |
-| PostgreSQL | Persist application state, shipment events and operational records | Implemented (migrations `001`–`006`, isolated PG17 verified) |
+| PostgreSQL | Persist application state, shipment events and operational records | Migrations `001`–`007` verified on isolated PostgreSQL 17. |
 | Operations Console | Monitor conversations, manage interventions and display metrics | Planned (Phase 04) |
 
 ### Implemented read-only TMS boundary
@@ -182,29 +180,44 @@ accepts a trusted conversation reference and can be reused by a future
 authorized customer web chat. The current web UI provides a scheduling preview.
 
 1. The start operation performs an exact credential-scoped typed lookup outside
-   the database transaction. It accepts an open `CUSTOMER_NOT_REACHABLE` NDR.
-   The operator verified this reason on a newly created sandbox fixture. The existing tenant
-   binding and AES-GCM credential storage create or recover the active session.
+   the database transaction. It accepts open `CUSTOMER_NOT_REACHABLE`,
+   `FUTURE_DELIVERY_REQUESTED`, `ADDRESS_ISSUE`, `CUSTOMER_REFUSED` and
+   `COD_NOT_READY` records. Tenant binding and AES-GCM credential storage
+   create or recover the active session. The opening template receives the
+   authenticated persisted reason and language only.
 2. Concurrent initial starts share the tenant binding. The insert handles
    conflicts on either the tenant or scoped fingerprint constraint and verifies
    the winning binding under lock. The opening is persisted at most once.
    Repeated verified starts for the same NDR reuse the token and original expiry. They return the
    stored opening before inbound activity or an empty array after progress.
+   Identified recipients without a recognized preference see a language choice.
    Unidentified recipients receive an empty opening and may initiate a turn.
 3. A later message resolves the bearer token and verifies both grant deadlines,
    suppression and scope. The service captures the current version, locks the
-   tenant and conversation, then rechecks the version and authorization. Normal
+   tenant, NDR and conversation before dependent rows, then rechecks version
+   and authorization. Normal
    conflicting turns receive HTTP 409. Explicit STOP bypasses a stale version
-   check, records suppression and cancels outreach under the same lock.
-4. The accepted inbound message, any proposal transition and the current turn's
-   outbound message commit in one transaction. The English parser accepts
-   explicit ISO dates, unambiguous relative days, the three slots, incomplete
-   choices and limited correction and confirmation phrases. The IST window
+   check and runs before ordinary intent handling, including during takeover
+   and pending writes. It records suppression and cancels outreach under the same lock.
+4. The accepted inbound message, language preference, proposal transition and
+   current turn reply commit together. Classification uses normalized text and
+   encrypted message storage retains the original fields. Explicit language
+   requests win, followed by clear language evidence and the persisted
+   preference. A neutral acknowledgment preserves the preference. The parser
+   accepts ISO dates, unambiguous relative days and the three slots. The IST window
    rejects Sunday and dates outside today through day three. Corrections
    supersede the old version. After an earlier presentation, require an explicit
    matching date and slot. Unrelated or ambiguous text requests clarification.
+   Cancellation and incompatible intents invalidate active proposals.
    Human-owned sessions accept inbound messages and pause automated replies.
-5. A fresh confirmation consumes the proposal and commits one encrypted
+5. The application and SQL allow direct re-attempts for unreachable and future
+   delivery. COD shortfall can use an explicit scheduling request with no
+   competing action. Unresolved address and refusal cases do not authorize
+   shipment writes. Migration 007 widens the exact reason predicate in both
+   `guard_action` (initial version-1 action and transitions) and
+   `reattempt_authorized` (live dispatch and replay eligibility). The previous
+   payload version, immutable history, proof and other guards stay intact.
+   A fresh confirmation consumes the proposal and commits one encrypted
    immutable payload and action key. Concurrent confirmations converge on that
    action. The executor commits the dispatch marker before the POST and performs
    provider I/O outside the transaction. PostgreSQL coordinates quota and HTTP
@@ -216,8 +229,11 @@ authorized customer web chat. The current web UI provides a scheduling preview.
    requires a clean baseline and exactly one schedule event. Echoed fields
    must agree when present. Without a validated acknowledgement, only a
    timeline row that links the stored key, date and slot can confirm.
-   Confirmation saves the result and encrypted reply with conversation closure.
-   An authorized continuation can retrieve it without reopening the chat.
+   Confirmation saves the result and localized encrypted receipt with closure
+   after checking current authorization, ownership, suppression and action version.
+   A concurrent correction or takeover prevents an undispatched write or leaves
+   an already marked write for reconciliation without a stale reply.
+   An authorized continuation can retrieve the stored receipt without reopening the chat.
 7. After a retryable transport failure or HTTP 500/502/503/504, the turn
    first checks for action-specific shipment evidence. If inconclusive, it
    can use a second quota reservation to retry the same bytes and key once
@@ -340,6 +356,12 @@ lease recovery. It retains the nine-table design and upgrades an installed 003
 in place. It repairs opt-outs labeled uncertain without a dispatch marker,
 preserving payloads, keys and history. Previously pending confirmations with
 unexplained version drift require review.
+
+Migration 007 aligns the reason policy in both the version-1 action insertion
+guard and the dispatch and replay authorization function. Isolated fresh install,
+006 upgrade and repeat migration passed. The upgrade preserved the pending
+action’s encrypted payload, key and version.
+
 `tenants` and `conversations` isolate scope, credentials and ownership. Only
 a successful exact lookup of an open NDR can start a conversation. A partial
 unique index permits one active conversation per tenant and NDR. Repeated

@@ -39,7 +39,8 @@ export async function reattemptChecks(pool: Pool, second: Pool, config: Config, 
     if (url.pathname === '/v1/ndr') {
       assert.equal(init?.method, 'GET')
       return Response.json({ data: [{ awb, ndr_id: 'fixture-reattempt', brand: 'fixture', status: 'open',
-        reason_code: 'CUSTOMER_NOT_REACHABLE', attempted_at: '2026-12-24T09:00:00Z' }], next_page: null })
+        reason_code: 'FUTURE_DELIVERY_REQUESTED', attempted_at: '2026-12-24T09:00:00Z',
+        customer: { phone: '+919898989898', preferred_language: 'en' } }], next_page: null })
     }
     if (init?.method === 'POST') {
       assert.equal(url.pathname, '/v1/shipments/' + awb + '/reattempt')
@@ -92,8 +93,9 @@ export async function reattemptChecks(pool: Pool, second: Pool, config: Config, 
   assert.deepEqual(calls, ['write', 'timeline'])
   visible = true
   const rebuilt = appFor(second)
-  assert.match(await message(rebuilt, 'please confirm 2026-12-25 morning'), /booked.*2026-12-25.*morning/i)
-  assert.match(await message(rebuilt, 'yes'), /booked.*2026-12-25.*morning/i)
+  const verified = await message(rebuilt, 'please confirm 2026-12-25 morning')
+  assert.equal(await message(rebuilt, 'yes'), verified)
+  assert.equal(verified, 'Your delivery is booked for 2026-12-25 in the morning (IST).')
   assert.deepEqual(calls, ['write', 'timeline', 'timeline'])
   assert.equal(bookings.size, 1)
   const rows = (await pool.query(`SELECT a.state,a.attempt_count,a.result_message_seq
@@ -716,7 +718,7 @@ async function reattemptScenarios(pool: Pool, second: Pool, config: Config, stag
     assert.equal((await rowFor(vetoRef.id)).state, 'uncertain')
   }
 
-  for (const control of ['STOP', 'takeover']) {
+  for (const control of ['STOP', 'takeover', 'correction']) {
     stage('reattempt_marked_' + control)
     const inflight = fixture(pool, config, 'marked-' + control)
     const inflightToken = await inflight.start()
@@ -732,8 +734,12 @@ async function reattemptScenarios(pool: Pool, second: Pool, config: Config, stag
     const pending = inflight.message(inflightToken, 'yes')
     try {
       await Promise.race([marked, pending.then(() => assert.fail('Confirmation did not dispatch'))])
-      if (control === 'STOP') assert.equal(await inflight.message(inflightToken, 'STOP', inflight.appFor(second)), '')
-      else await locked({ ...inflight.store, pool: second }, inflightRef, (client, current) => takeOver(client, current, null))
+      if (control === 'takeover') {
+        await locked({ ...inflight.store, pool: second }, inflightRef, (client, current) => takeOver(client, current, null))
+      } else {
+        const text = control === 'STOP' ? 'STOP and deliver tomorrow' : 'haan lekin shaam ko'
+        assert.equal(await inflight.message(inflightToken, text, inflight.appFor(second)), '')
+      }
     } finally {
       returned()
     }
@@ -742,7 +748,11 @@ async function reattemptScenarios(pool: Pool, second: Pool, config: Config, stag
     assert.equal((await rowFor(inflightRef.id)).result_message_seq, null)
     const state = await conversation(inflightRef.id)
     if (control === 'STOP') assert.equal(state.close_reason, 'stop')
-    else assert.equal(state.owner, 'human')
+    else if (control === 'takeover') assert.equal(state.owner, 'human')
+    else {
+      assert.equal(state.state, 'needs_review')
+      assert.equal(state.action_version, null)
+    }
     assert.equal(inflight.writes.length, 1)
     assert.equal(inflight.reads.length, 1)
   }

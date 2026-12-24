@@ -13,6 +13,13 @@ The linked checklists hold task completion and evidence. README summarizes worki
 
 For each checked item record the smallest useful proof, such as a test name, sanitized observation or commit. Label local, simulated and hosted results separately. Core features must work at the live URL. Voice is deferred while core work remains.
 
+Commit 10 adds offline evidence for correction and IST scheduling (T3–4),
+safe commercial, refusal and opt-out interpretation (parts of T6–7), and
+four-language routing (T13). Isolated PostgreSQL 17 passed booking,
+suppression and tenant-scope checks (T2, T3, T7, T9, T11, T13), including
+20 openings, four receipt languages and zero writes on stale confirmation.
+Hosted T14 and the remaining action and model flows are open.
+
 ## Acceptance tests
 
 | ID | Exercise | Pass condition |
