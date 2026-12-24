@@ -6,11 +6,13 @@ import type { CoordinationFailure } from './postgres-rate-limiter.ts'
 import { databaseFailure, postgresLimiter } from './postgres-rate-limiter.ts'
 import { createInProcessLimiter } from './rate-limiter.ts'
 import type { AttemptLimiter, RequestPriority, RateLimitSource } from './rate-limiter.ts'
-import { postFixtureJson, postReattemptJson, readTmsJson } from './read-json.ts'
+import { postAddressJson, postFixtureJson, postReattemptJson, readTmsJson } from './read-json.ts'
 import type { ReadResult, ReadTarget, ReattemptWire } from './read-json.ts'
 import { isValidApiKey, isValidShipmentAwb } from './request-values.ts'
 
 export const maxAttemptTimeoutMs = 4000
+// Allow time to commit the marker and begin the address POST after admission.
+export const addressDispatchMarginMs = 100
 const maxTimerMs = 2_147_483_647
 const fingerprintSecret = randomBytes(32)
 
@@ -48,6 +50,8 @@ export interface ReattemptReliability extends ShipmentReliability {
     options: ReattemptWriteOptions): Promise<MutationResult>
 }
 export interface SandboxReliability extends ReattemptReliability {
+  readPin(request: typeof fetch, key: string, pin: string, options: OperationOptions): Promise<ReliableReadResult>
+  writeAddress: ReattemptReliability['writeReattempt']
   createFixture(request: typeof fetch, apiKey: string, wire: Omit<ReattemptWire, 'awb'>,
     options: OperationOptions): Promise<MutationResult>
 }
@@ -180,21 +184,21 @@ export function createTmsReliability(options: {
   async function mutate<Wire>(request: typeof fetch, apiKey: string, authorize: () => Promise<Wire | null>,
     send: (request: typeof fetch, key: string, wire: Wire, timeout: number,
       options: NonNullable<Parameters<typeof postReattemptJson>[4]>) => Promise<MutationResult>,
-    { deadlineMs, signal, readBody }: ReattemptWriteOptions): Promise<MutationResult> {
+    { deadlineMs, signal, readBody }: ReattemptWriteOptions, marginMs = 0): Promise<MutationResult> {
     if (!isValidApiKey(apiKey) || deadlineMs === undefined || !Number.isFinite(deadlineMs)) return { kind: 'invalid_input' }
     const deadline = now() + (deadlineMs - Date.now())
     const remaining = () => Math.floor(deadline - now())
-    if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
+    if (signal?.aborted || remaining() <= marginMs) return { kind: 'not_dispatched' }
     const id = fingerprint(apiKey)
     let admission
     try {
       const pending = admit(id, 'interactive', remaining(), signal)
       admission = pending instanceof Promise ? await pending : pending
     } catch (error) {
-      if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
+      if (signal?.aborted || remaining() <= marginMs) return { kind: 'not_dispatched' }
       return { kind: 'fingerprint' in limiter ? databaseFailure(error) : 'unavailable' }
     }
-    if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
+    if (signal?.aborted || remaining() <= marginMs) return { kind: 'not_dispatched' }
     if (admission.kind === 'deferred') return { kind: 'rate_limit', rateLimitSource: admission.source ?? 'unknown',
       retryAfterSeconds: admission.delayKnown === false ? undefined : Math.ceil(admission.delayMs / 1000) }
     const wire = await authorize()
@@ -231,6 +235,15 @@ export function createTmsReliability(options: {
       return mutate(request, apiKey, authorize, (fetch, key, wire, timeout, attempt) =>
         isValidShipmentAwb(wire.awb) ? postReattemptJson(fetch, key, wire, timeout, attempt)
           : Promise.resolve({ kind: 'invalid_input' as const }), options)
+    },
+    async readPin(request, key, pin, options) {
+      if (!isValidApiKey(key) || !/^[1-9]\d{5}$/.test(pin)) return { kind: 'invalid_input' }
+      return readTarget(request, key, { pin }, { ...options, maxAttempts: 1 })
+    },
+    writeAddress(request, key, authorize, options) {
+      return mutate(request, key, authorize, (fetch, credential, wire, timeout, attempt) =>
+        isValidShipmentAwb(wire.awb) ? postAddressJson(fetch, credential, wire, timeout, attempt)
+          : Promise.resolve({ kind: 'invalid_input' as const }), options, addressDispatchMarginMs)
     },
     createFixture(request, apiKey, wire, options) {
       return mutate(request, apiKey, async () => wire, postFixtureJson, options)
@@ -283,6 +296,12 @@ export const sharedTmsReliability: SandboxReliability = {
   },
   writeReattempt(...args) {
     return coordinatedRead(reliability => reliability.writeReattempt(...args))
+  },
+  readPin(...args) {
+    return coordinatedRead(reliability => reliability.readPin(...args))
+  },
+  writeAddress(...args) {
+    return coordinatedRead(reliability => reliability.writeAddress(...args))
   },
   createFixture(...args) {
     return coordinatedRead(reliability => reliability.createFixture(...args))

@@ -17,7 +17,7 @@ interface ReadAttemptOptions {
   acceptsStatus?: (status: number) => boolean
 }
 
-export type ReadTarget = { params: Record<string, string> } | { shipmentAwb: string }
+export type ReadTarget = { pin: string } | { params: Record<string, string> } | { shipmentAwb: string }
 export type ReattemptWire = { awb: string; idempotencyKey: string; body: string }
 const sandboxOrigin = 'https://d2fx6o52qv8n2b.cloudfront.net'
 
@@ -126,7 +126,7 @@ async function requestJson(
 
 export function readTmsJson(request: typeof fetch, apiKey: string, target: ReadTarget, timeoutMs: number,
   options: ReadAttemptOptions = {}) {
-  const path = 'shipmentAwb' in target ? '/v1/shipments/' + encodeURIComponent(target.shipmentAwb) : '/v1/ndr'
+  const path = 'pin' in target ? '/v1/pincodes/' + target.pin : 'shipmentAwb' in target ? '/v1/shipments/' + encodeURIComponent(target.shipmentAwb) : '/v1/ndr'
   const url = new URL(path, sandboxOrigin)
   if ('params' in target) url.search = new URLSearchParams(target.params).toString()
   return requestJson(request, url, { method: 'GET', headers: { Authorization: 'Bearer ' + apiKey } }, timeoutMs,
@@ -151,4 +151,10 @@ function postSandboxJson(request: typeof fetch, apiKey: string, path: string, wi
   return requestJson(request, new URL(path, sandboxOrigin), { method: 'POST', body: wire.body, headers: {
     Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json', 'Idempotency-Key': wire.idempotencyKey,
   } }, timeoutMs, options)
+}
+
+export function postAddressJson(request: typeof fetch, key: string, wire: ReattemptWire, timeout: number,
+  options: ReadAttemptOptions) {
+  return postSandboxJson(request, key, '/v1/shipments/' + encodeURIComponent(wire.awb) + '/address', wire,
+    timeout, { ...options, readBody: true, acceptsStatus: status => status >= 200 && status < 300 })
 }

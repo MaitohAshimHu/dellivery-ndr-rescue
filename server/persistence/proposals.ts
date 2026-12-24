@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { proposal } from '../../shared/contracts.ts'
 import { allowsReattempt } from '../ndr-policy.ts'
 import { deliveryWindow } from '../window.ts'
+import { freezeAddress } from '../tms/address.ts'
 import { freezeReattempt } from '../tms/reattempt.ts'
 import { isValidShipmentAwb } from '../tms/request-values.ts'
 import { append, eligible, event, invalidateProposal, locked } from './records.ts'
@@ -16,6 +17,8 @@ const address = z.strictObject({
   landmark: field,
   city: field,
   pin: z.string().regex(/^[1-9]\d{5}$/),
+  binding: z.string().optional(),
+  rejectedPin: z.string().optional(),
 })
 const reattempt = proposal.extend({ kind: z.literal('reattempt') })
 const operation = z.discriminatedUnion('kind', [
@@ -181,6 +184,7 @@ interface Confirmation {
   decision: 'confirm' | 'ambiguous' | 'decline'
   pinCheck?: PinCheck
   shipmentReattempt?: true
+  addressIdentity?: string
 }
 
 async function expireProposal(client: PoolClient, row: Conversation, saved: Saved) {
@@ -207,11 +211,18 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     if (!saved) return null
     if (input.shipmentReattempt && (ref.scope !== 'evaluator' || saved.kind !== 'reattempt' ||
       !allowsReattempt(row.reasonCode) || row.ndrStatus?.toLowerCase() !== 'open')) return null
+    if (input.addressIdentity !== undefined && (!input.addressIdentity || ref.scope !== 'evaluator' || saved.kind !== 'address_update' ||
+      !row.identified || row.reasonCode !== 'ADDRESS_ISSUE' || row.ndrStatus?.toLowerCase() !== 'open')) return null
     if (saved.status === 'consumed') {
+      if (input.addressIdentity !== undefined) {
+        const value = decode(store, row, saved)
+        if (value.kind !== 'address_update' || value.binding !== input.addressIdentity) return null
+      }
       const existing = await client.query<{ action_id: string }>(
         `SELECT action_id FROM actions
-        WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3 AND (NOT $4 OR payload_version=1)`,
-        [row.tenant, row.id, input.proposal, input.shipmentReattempt === true],
+        WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3 AND (NOT $4 OR payload_version=1)
+          AND address_wire=$5`,
+        [row.tenant, row.id, input.proposal, input.shipmentReattempt === true, input.addressIdentity !== undefined],
       )
       return existing.rows[0]?.action_id ?? null
     }
@@ -227,11 +238,14 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
         AND kind<>'opt_out' AND state IN ('pending','processing','uncertain','blocked') LIMIT 1`, [row.tenant, row.ndr],
     )).rowCount) return null
     const parsed = operation.safeParse(decode(store, row, saved))
+    if (input.addressIdentity && (!parsed.success || parsed.data.kind !== 'address_update' ||
+      parsed.data.binding !== input.addressIdentity)) return null
     if (parsed.success && !saved.expired && parsed.data.kind === 'address_update') {
       const result = input.pinCheck?.pin === parsed.data.pin ? input.pinCheck.result : 'unavailable'
       if (result !== 'serviceable') {
         if (result === 'unserviceable') {
-          await storeVersion(client, store, row, parsed.data, {
+          await storeVersion(client, store, row, input.addressIdentity
+            ? { ...parsed.data, rejectedPin: parsed.data.pin } : parsed.data, {
             expiresAt: saved.expires_at ?? undefined,
           })
           await event(client, row, 'pin_unserviceable', 'system', saved.version)
@@ -255,12 +269,19 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     const action = randomUUID()
     const awb = shipment.rows[0]!.awb
     const versioned = input.shipmentReattempt === true && parsed.data.kind === 'reattempt' && ref.scope === 'evaluator'
-    if (versioned && !isValidShipmentAwb(awb)) return null
+    const addressWire = !!input.addressIdentity && parsed.data.kind === 'address_update'
+    if ((versioned || addressWire) && !isValidShipmentAwb(awb)) return null
+    let frozen = JSON.stringify({ awb, ...parsed.data })
+    if (addressWire && parsed.data.kind === 'address_update') {
+      const { line, landmark, city, pin } = parsed.data
+      frozen = freezeAddress(awb, { line, landmark, city, pin }, input.addressIdentity!)
+    } else if (versioned && parsed.data.kind === 'reattempt') {
+      frozen = freezeReattempt(awb, parsed.data.date, parsed.data.slot)
+    }
     const payload = store.config.seal(
       'action',
       [row.tenant, action, saved.kind],
-      versioned && parsed.data.kind === 'reattempt'
-        ? freezeReattempt(awb, parsed.data.date, parsed.data.slot) : JSON.stringify({ awb, ...parsed.data }),
+      frozen,
     )
     const consumed = await client.query(
       `UPDATE proposals SET status='consumed',consumed_at=clock_timestamp()
@@ -271,8 +292,8 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     if (!consumed.rowCount) return expireProposal(client, row, saved)
     await client.query(
       `INSERT INTO actions
-      (action_id,tenant_id,ndr_id,conversation_id,proposal_version,kind,idempotency_key,payload_ciphertext,expected_version,payload_version)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint+1,$10)`,
+      (action_id,tenant_id,ndr_id,conversation_id,proposal_version,kind,idempotency_key,payload_ciphertext,expected_version,payload_version${addressWire ? ',address_wire' : ''})
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint+1,$10${addressWire ? ',true' : ''})`,
       [action, row.tenant, row.ndr, row.id, saved.version, saved.kind, randomUUID(), payload, row.version, versioned ? 1 : 0],
     )
     await client.query(

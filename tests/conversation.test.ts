@@ -2,6 +2,10 @@ import { getEventListeners } from 'node:events'
 import { readFileSync } from 'node:fs'
 import type { Pool, PoolClient } from 'pg'
 import { ConversationError, conversationService, interpret } from '../server/conversation.ts'
+import * as conversation from '../server/conversation.ts'
+import * as database from '../server/db.ts'
+import * as protection from '../server/persistence/protection.ts'
+import { sharedTmsReliability } from '../server/tms/reliability.ts'
 import * as conversationRecords from '../server/persistence/conversations.ts'
 import * as proposals from '../server/persistence/proposals.ts'
 import * as records from '../server/persistence/records.ts'
@@ -364,4 +368,31 @@ it.each([
   ['OK, tomorrow morning', 'morning'], ['okay, 2026-12-25 evening', 'evening'],
 ])('presents %s as a choice requiring fresh confirmation', (text, slot) => {
   expect(interpret(text, schedulingClock)).toEqual({ kind: 'choice', choice: { date: '2026-12-25', slot } })
+})
+
+it('wires only the verified PIN reader into the default evaluator', async () => {
+  vi.stubEnv('DATABASE_URL', 'synthetic-test-config')
+  vi.spyOn(database, 'createPool').mockReturnValue({ on() {} } as unknown as Pool)
+  vi.spyOn(protection, 'persistenceConfig').mockReturnValue({} as Store['config'])
+  const serviceFactory = vi.spyOn(conversation, 'conversationService').mockReturnValue({
+    ...service, turn: async () => ({ messages: [] }),
+  })
+  const pinRead = vi.spyOn(sharedTmsReliability, 'readPin').mockResolvedValue({
+    kind: 'ok', body: { pincode: '222222', serviceable: true, extra: 'SYNTHETIC_META' },
+  })
+  try {
+    const response = await createApp(undefined, { enabled: true }).request(path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(start),
+    })
+    expect(response.status).toBe(200)
+    const address = serviceFactory.mock.calls[0]?.[3]
+    expect(address?.write).toBeUndefined()
+    expect(await address?.check(start.tms_api_key, '222222', {
+      deadlineMs: Date.now() + 5000, signal: new AbortController().signal,
+    })).toBe('serviceable')
+    expect(pinRead).toHaveBeenCalledExactlyOnceWith(expect.any(Function), start.tms_api_key, '222222', expect.any(Object))
+  } finally {
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+  }
 })

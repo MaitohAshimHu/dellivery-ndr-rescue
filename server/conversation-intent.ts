@@ -65,10 +65,10 @@ function languageRequest(words: string) {
   return storedLanguage(match?.[1])
 }
 
-function languagePrefix(words: string) {
+export function languagePrefix(words: string) {
   const separator = words.indexOf(':')
   if (separator < 0 || separator > 30) return undefined
-  const language = languageRequest(words.slice(0, separator).trim())
+  const language = languageRequest(normalize(words.slice(0, separator)))
   return language ? { language, rest: words.slice(separator + 1).trim() } : undefined
 }
 

@@ -90,8 +90,8 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         WHERE scope='evaluator' AND token_digest=$1 AND disabled_at IS NULL AND revoked_at IS NULL
           AND (CASE WHEN $2 THEN close_reason='resolved' AND EXISTS (SELECT FROM actions a
             WHERE a.tenant_id=conversations.tenant_id AND a.conversation_id=conversations.conversation_id
-              AND a.proposal_version=conversations.current_proposal_version AND a.payload_version=1
-              AND a.state='succeeded' AND a.result_message_seq IS NOT NULL) ELSE closed_at IS NULL END)
+              AND a.proposal_version=conversations.current_proposal_version AND a.state='succeeded'
+              AND ((a.payload_version=1 AND a.result_message_seq IS NOT NULL) OR (a.address_wire AND a.address_receipt IS NOT NULL))) ELSE closed_at IS NULL END)
           AND session_expires_at>clock_timestamp() AND credential_expires_at>clock_timestamp()`,
         [config.digest('lookup', token), resolved],
       )

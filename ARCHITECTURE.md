@@ -1,6 +1,6 @@
 # System Architecture
 
-**Status:** Local preview, evaluator hooks, deterministic multilingual routing and sandbox re-attempt integration implemented
+**Status:** Local preview, multilingual evaluator hooks, sandbox re-attempts, evaluator PIN checks and synthetic address write-back implemented
 **Last updated:** 24 December 2026
 
 The local preview serves the UI, health and delivery scheduling endpoints.
@@ -10,7 +10,7 @@ expands the confirmed re-attempt reason policy through migration 007. All 455 of
 20 openings and localized receipts in four languages. Live verification of the
 expanded policy is pending. The Phase 02 operator-run sandbox checks verified
 unreachable re-attempt acknowledgement, immediate identical-key replay and
-two-tenant isolation. Customer web chat, other shipment mutations, Gemini
+two-tenant isolation. Commit 11 adds local address correction with fake transport. Customer web chat, prepaid, RTO, remote opt-out, Gemini
 runtime integration, the operations console and hosted deployment remain planned.
 
 ## 1. Design Objectives
@@ -37,6 +37,11 @@ flowchart TD
 
     C --> F[Business Rules and Validation]
     F --> G[TMS Integration]
+    F --> J[Local address draft and confirmation]
+    J <--> H
+    J --> K[Evaluator PIN reader]
+    K --> A
+    J --> L[Synthetic address writer]
     G --> A
 
     C <--> H[(PostgreSQL)]
@@ -56,8 +61,80 @@ flowchart TD
 | Intent and language | Classify bounded customer text and render reviewed templates | Deterministic. Gemini runtime integration is planned. |
 | Business Rules | Validate proposed actions and customer confirmations | Implemented (IST window, proposals, confirmation) |
 | TMS Integration | Retrieve shipment information and execute authorized updates | Implemented (re-attempt write-back & immediate replay sandbox-verified) |
-| PostgreSQL | Persist application state, shipment events and operational records | Migrations `001`–`007` verified on isolated PostgreSQL 17. |
+| PostgreSQL | Persist application state, shipment events and operational records | Migrations `001`–`008` verified on isolated PostgreSQL. |
 | Operations Console | Monitor conversations, manage interventions and display metrics | Planned (Phase 04) |
+
+### Local address correction
+
+The shared service restricts this branch to identified evaluator customers
+with an open `ADDRESS_ISSUE` NDR. Inbound text and a merged encrypted draft
+commit before GET `/v1/pincodes/{pincode}`. Confirmation captures the presented
+revision and commits the inbound event before rechecking. After either GET,
+the service locks tenant, shipment, conversation and proposal again. It compares
+the grant, shipment and customer binding, ownership, suppression, state, version,
+revision, PIN and expiry. Stale results produce no message. Outages permit
+rechecking. A negative answer requires a corrected draft. Only the authorized
+customer sees the complete presentation and revision phrase.
+
+The generic queue excludes tagged address actions. Exact claims match tenant, scope,
+conversation, action and kind. Confirmation freezes the AWB, protected identity
+and serialized mapping from line/landmark/city/pin to line1/landmark/city/pincode.
+Quota admission precedes grant and payload revalidation and a committed lease
+marker. POST `/v1/shipments/{awb}/address` runs outside locks. Admission and
+marker checks reserve 100 ms to begin dispatch and 250 ms for finalization.
+A pre-marker quota deferral records `action_quota_deferred` and leaves zero
+attempts. The next eligibility check uses a 1–60 second delay based on the
+provider hint. Shared quota still enforces any longer cooldown.
+A `not_dispatched` result skips the shipment GET. If authorization already
+committed, the marker fences replay even when abort or expiry prevents fetch.
+
+The injected adapter supports two strictly validated confirmation paths while
+sharing `describeAddressReceipt()`, `describeAddressShipment()`,
+`snapshotMatches()` and `addressStatusCategory()` between `server/tms/address.ts`
+and `scripts/phase3-probe.ts`. Keyed receipts (`updated: true`, exact
+`idempotency_key`, exact `awb`, strict 4-field `address` equality independent of
+key order, no conflicts and no negative/pending/unrecognized `status` or
+`outcome`) confirm synchronously or via legacy `address_update` read-only
+reconciliation. For the observed flat HTTP 200/201 response shape (`awb`,
+`address`, `status` without `updated` or `idempotency_key`), confirmation
+requires an explicitly positive `status` (or `updated: true`), no conflicts
+(including nested `data`, `result` and `address_update`), optional
+`idempotency_key` matching the immutable sent key, and an independent
+`GET /v1/shipments/{awb}` read-back matching `awb` and all four address fields
+with no conflicts. Harmless unknown top-level metadata is stripped without
+logging or forwarding; `address` remains strictly four fields. Unkeyed HTTP
+202, unknown/empty/invalid POST `status`, missing confirmation signals, and
+flat read-back alone after a lost or failed POST never confirm causation and
+remain `unconfirmed` (`needs_review`). Success stores the encrypted reply with
+its proposal and closes atomically. HTTP 400 and 422 return to collection and
+clear address authorization. HTTP 401 and 403 leave the outcome unconfirmed.
+If the evidence check throws, the service reloads the durable result after
+checking cancellation. An outstanding marked lease can expire into review. No
+address replay is authorized. The default evaluator injects only the PIN reader,
+backed by the shared TMS quota and the conversation's recovered credential.
+It presents a checked preview without a write confirmation prompt. A matching
+confirmation with no writer can recheck serviceability and return an
+availability notice. It creates no pending write action.
+
+The runtime PIN reader and operator probe share `decodePinResponse()`.
+Operator-run PIN discovery verified a matching string PIN and boolean
+`serviceable: true` with extra metadata. The decoder checks exact required
+fields and rejects explicit conflicts before ignoring harmless metadata.
+
+Two operator-run synthetic address probes received HTTP 200 for both POST and
+GET and observed the expected address on the correct shipment in the GET.
+Both left receipt correlation unresolved. The second also verified the POST's
+AWB and address, classified its status as unrecognized and found no keyed
+update in the GET. The synthetic writer accepts a sufficiently
+correlated keyed receipt or an explicit supported completion signal corroborated
+by an independent matching GET. Acknowledgment such as `accepted` is pending.
+
+An authenticated pre-write snapshot could show whether the target address was
+already present. A different baseline followed by a match supports an observed
+state transition. Concurrent updates can still obscure causation, so this would
+need a completion signal or mutation-specific provider evidence before enabling
+evaluator writes.
+
 
 ### Implemented read-only TMS boundary
 
@@ -199,7 +276,7 @@ authorized customer web chat. The current web UI provides a scheduling preview.
    conflicting turns receive HTTP 409. Explicit STOP bypasses a stale version
    check and runs before ordinary intent handling, including during takeover
    and pending writes. It records suppression and cancels outreach under the same lock.
-4. The accepted inbound message, language preference, proposal transition and
+4. For scheduling, the accepted inbound message, language preference, proposal transition and
    current turn reply commit together. Classification uses normalized text and
    encrypted message storage retains the original fields. Explicit language
    requests win, followed by clear language evidence and the persisted
@@ -212,8 +289,7 @@ authorized customer web chat. The current web UI provides a scheduling preview.
    Human-owned sessions accept inbound messages and pause automated replies.
 5. The application and SQL allow direct re-attempts for unreachable and future
    delivery. COD shortfall can use an explicit scheduling request with no
-   competing action. Unresolved address and refusal cases do not authorize
-   shipment writes. Migration 007 widens the exact reason predicate in both
+   competing action. Address and refusal cases cannot schedule a re-attempt. Migration 007 widens the exact reason predicate in both
    `guard_action` (initial version-1 action and transitions) and
    `reattempt_authorized` (live dispatch and replay eligibility). The previous
    payload version, immutable history, proof and other guards stay intact.
@@ -362,6 +438,14 @@ guard and the dispatch and replay authorization function. Isolated fresh install
 006 upgrade and repeat migration passed. The upgrade preserved the pending
 action’s encrypted payload, key and version.
 
+Migration 008 adds the immutable `address_wire` flag to distinguish frozen
+version-0 address requests from legacy queue rows. The `address_receipt`
+foreign key binds the encrypted assistant message to the tenant, conversation
+and proposal. `guard_address_wire` checks authorization, a single leased
+dispatch marker and receipt linkage. Concurrent confirmations of the same
+bound revision return one action. Resolved status requests retrieve its
+stored receipt while the session and message remain valid.
+
 `tenants` and `conversations` isolate scope, credentials and ownership. Only
 a successful exact lookup of an open NDR can start a conversation. A partial
 unique index permits one active conversation per tenant and NDR. Repeated
@@ -471,7 +555,7 @@ action authorization:
 
 When Phase 03 introduces Gemini:
 
-- Necessary phone numbers and addresses will be extracted locally.
+- Address fields are collected locally. Phone changes remain unsupported.
 - Raw sensitive customer details will stay out of model prompts.
 - Failures to establish safe sanitization will fall back to deterministic
   processing or human review.

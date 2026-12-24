@@ -1,0 +1,143 @@
+import type { PoolClient } from 'pg'
+import { addressCopy, fields, looksLikeAddressEdit, matchesConfirmation, parseAddress, type Draft } from './address.ts'
+import { addressIdentity, authorizeDispatch, claimAction, currentAddress, deferAddress,
+  recoverAddress, recordOutcome } from './persistence/actions.ts'
+import { conversations, recoverCredential } from './persistence/conversations.ts'
+import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
+import { eligible, locked, readConversation, type Conversation, type Ref, type Store } from './persistence/records.ts'
+import { decodeAddress, type AddressClient } from './tms/address.ts'
+import type { DatabaseBudget } from './db.ts'
+import { isValidShipmentAwb } from './tms/request-values.ts'
+import type { Intent } from './conversation-intent.ts'
+
+type Transaction = Store & { transactionClient: PoolClient }
+type Snapshot = {
+  version: string
+  revision: number
+  pin: string
+  confirming: boolean
+  key: string
+  customer: string
+  awb: string
+  ndr: string
+}
+
+function output(text?: string) {
+  return { messages: text ? [{ text }] : [] }
+}
+
+async function reply(store: Transaction, ref: Ref, text: string) {
+  const row = await readConversation(store.transactionClient, ref)
+  if (!row || !await conversations(store.pool, store.config, store).reply(ref, row.version, text))
+    throw Error('Address reply conflict')
+  return output(text)
+}
+
+async function identity(store: Transaction, row: Conversation) {
+  if (!eligible(row) || row.scope !== 'evaluator' || !row.identified || row.reasonCode !== 'ADDRESS_ISSUE' ||
+    row.ndrStatus?.toLowerCase() !== 'open' || !['open', 'collecting', 'awaiting_confirmation'].includes(row.state)) return
+  const target = await addressIdentity(store.transactionClient, row, store)
+  if (!target || !isValidShipmentAwb(target.awb)) return
+  const key = await recoverCredential(row, store.transactionClient, store.config)
+  if (key) return { ...target, key, ndr: row.ndr }
+}
+
+export async function collectAddress(store: Transaction, row: Conversation, text: string, input: Intent, canWrite: boolean) {
+  const target = await identity(store, row)
+  if (!target) return output()
+  const copy = addressCopy(row.language)
+  const prior = await loadProposal(store, row)
+  const active = prior?.value.kind === 'address_update' && prior.value.binding === target.customer ? prior : null
+  const draft: Draft = active?.value.kind === 'address_update' ? active.value : {}
+  const confirming = active?.status === 'presented' && matchesConfirmation(text, active.version)
+  const neutral = ['confirm', 'ack', 'choose_language', 'status'].includes(input.kind) ||
+    /^(?:confirm|pakka|पुष्टि|உறுதி) #\d+[.!।]?$/iu.test(text.trim())
+  if (!confirming && neutral) {
+    return reply(store, row, active?.status === 'presented' ? copy.prompt(draft, canWrite ? active.version : undefined) : copy.ask(draft))
+  }
+  let revision = active?.version
+  let candidate = draft
+  if (!confirming) {
+    const patch = parseAddress(text, draft)
+    if (!patch && !looksLikeAddressEdit(text)) return reply(store, row, copy.ask(draft))
+    const saved = await saveProposal(store, row, { version: row.version, replace: !active,
+      change: { kind: 'address_update', binding: target.customer, ...patch } })
+    if (!saved) throw Error('Address draft conflict')
+    revision = saved.version
+    candidate = { ...draft, ...patch }
+    if (active?.value.kind === 'address_update' && active.value.rejectedPin && candidate.pin === active.value.rejectedPin)
+      return reply(store, row, copy.unserviceable)
+    if (!patch) return reply(store, row, copy.ask(candidate))
+  }
+  const { line, landmark, city, pin } = candidate
+  const complete = fields.safeParse({ line, landmark, city, pin })
+  if (!complete.success || !revision) return reply(store, row, copy.ask(candidate))
+  const latest = await readConversation(store.transactionClient, row)
+  if (!latest) throw Error('Address draft missing')
+  return { lookup: { ...target, revision, version: latest.version, pin: complete.data.pin, confirming } }
+}
+
+export async function checkAddress(store: Store, ref: Ref, snapshot: Snapshot, transport: AddressClient | undefined,
+  budget: DatabaseBudget) {
+  const result = transport ? await transport.check(snapshot.key, snapshot.pin, budget) : 'unavailable'
+  return locked(store, ref, async (db, row) => {
+    const scoped = { ...store, transactionClient: db }
+    const target = await identity(scoped, row)
+    if (!target || target.key !== snapshot.key || target.customer !== snapshot.customer || target.awb !== snapshot.awb ||
+      row.ndr !== snapshot.ndr || row.version !== snapshot.version || row.proposal !== snapshot.revision ||
+      row.state !== (snapshot.confirming ? 'awaiting_confirmation' : 'collecting')) return output()
+    const current = await loadProposal(scoped, ref)
+    if (current?.value.kind !== 'address_update' || current.value.pin !== snapshot.pin ||
+      current.value.binding !== target.customer || current.status !== (snapshot.confirming ? 'presented' : 'draft')) return output()
+    const copy = addressCopy(row.language)
+    const pinCheck = { pin: snapshot.pin, result }
+    if (snapshot.confirming) {
+      if (result === 'serviceable' && !transport?.write) return reply(scoped, ref, copy.writeUnavailable)
+      const action = await confirmProposal(scoped, ref, { version: row.version, proposal: snapshot.revision,
+        decision: 'confirm', pinCheck, addressIdentity: target.customer })
+      if (action) return { addressAction: action }
+      if (result === 'serviceable') return output()
+    }
+    if (!snapshot.confirming && result === 'unserviceable') {
+      const saved = await saveProposal(scoped, ref, { version: row.version,
+        change: { kind: 'address_update', rejectedPin: snapshot.pin } })
+      if (!saved) throw Error('PIN rejection conflict')
+    }
+    if (result !== 'serviceable') return reply(scoped, ref, copy[result])
+    const prompt = copy.prompt(current.value, transport?.write ? current.version + 1 : undefined)
+    const saved = await saveProposal(scoped, ref, { version: row.version, change: current.value, prompt, pinCheck })
+    if (!saved?.presented) throw Error('Address presentation conflict')
+    return output(prompt)
+  })
+}
+
+export async function dispatchAddress(store: Store, ref: Ref, action: string, transport: AddressClient | undefined,
+  budget: DatabaseBudget) {
+  if (!transport?.write) return
+  const key = await locked(store, ref, async (db, row) => {
+    const item = await currentAddress(db, row)
+    if (item?.id !== action || !eligible(row) || row.state !== 'action_pending' || row.actionVersion !== item.expected) return
+    return recoverCredential(row, db, store.config)
+  })
+  if (key) {
+    await recoverAddress(store, ref, action)
+    const claim = await claimAction(store, ref, { id: ref.id, action, kind: 'address_update' })
+    if (claim) {
+      const outcome = await transport.write(key, async () => {
+        const marked = await authorizeDispatch(store, claim, key)
+        if (marked?.kind !== 'address_update') return null
+        const { awb, body } = decodeAddress(marked.body)
+        return { awb, body, idempotencyKey: marked.idempotencyKey }
+      }, budget, () => locked(store, ref, async (db, row) => {
+        const current = await currentAddress(db, row)
+        return current?.id === action && current.state === 'processing' && row.actionVersion === current.expected &&
+          eligible(row) && row.state === 'action_pending' && await recoverCredential(row, db, store.config) === key
+      }), async result => {
+        if (result.kind === 'rate_limit' || (result.kind === 'http_failure' && result.status === 429))
+          await deferAddress(store, claim, 'quota_deferred', result.retryAfterSeconds)
+        else await deferAddress(store, claim, result.kind === 'not_dispatched' ? 'deadline_deferred' : 'dispatch_deferred')
+      })
+      if (outcome !== 'deferred') await recordOutcome(store, claim, outcome)
+    }
+  }
+}

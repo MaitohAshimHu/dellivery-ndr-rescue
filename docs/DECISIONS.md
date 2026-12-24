@@ -92,3 +92,43 @@ The COD competing-action check runs in application code under the tenant lock.
 It prevents confirmation while a non-opt-out action on the same NDR is pending,
 processing, uncertain or blocked. The isolated PostgreSQL 17 test
 `eval_cod_competing_action` verified all four denials and retained the presentation.
+
+### Commit 11 · Exact address claims and receipts
+
+Use a tagged version-0 envelope and separate receipt reference in migration
+008. An unfiltered queue claim could lease another shipment. Version 1 carries
+scheduling-specific replay and receipt rules. The extra discriminator and
+trigger keep legacy actions separate and permit one address marker. A
+confirmed action freezes the target and body. A read-only check can settle
+a lost reply only with exact action evidence. This trades automatic retries
+for operator review when evidence is missing.
+
+Split draft and confirmation processing around the PIN GET. Extra transactions
+let STOP and corrections proceed during lookup. The isolated PostgreSQL tests
+`address_pin_correction`, `address_delayed_stop`, `address_edit_race` and
+`address_exact_claim` passed.
+
+Operator-run live read-only PIN discovery on 24 December 2026 confirmed that
+responses returned HTTP 200 with a matching string `pincode`, boolean
+`serviceable` and one additional field (`extra_field_count: 1`), including
+serviceable candidate `600010` (Chennai). Rejecting all unknown provider
+fields prevented PIN validation, so runtime and probe now share
+`decodePinResponse()` in `server/tms/address.ts`, using `z.object()` to strip
+harmless unknown metadata while still requiring exact string/boolean types and
+failing closed on missing, mismatched, wrapped or contradictory/error responses.
+
+Two operator-run synthetic address probes observed the expected AWB and
+address in independent shipment GETs after HTTP 200 POST responses. Both reported
+`shipment_matches: true`, `receipt_correlated: false` and `ok: false`.
+The second identified an unrecognized POST status and no keyed update in the
+shipment response. A matching after-state can predate the write. Until the
+provider documents a completion signal or supplies mutation-specific evidence,
+the evaluator injects only the verified PIN reader. Its checked preview
+offers no write and confirmation creates no action without a writer.
+
+Runtime and probe share receipt and snapshot validation. Synthetic write-back
+accepts a keyed confirmation or an explicit supported completion signal and
+independent matching read-back. HTTP 200 `accepted` remains pending. Unknown
+receipts and an observed matching state remain unconfirmed without replay.
+A future authenticated before-and-after comparison can help establish a
+state change. It cannot attribute that change when another writer can act.

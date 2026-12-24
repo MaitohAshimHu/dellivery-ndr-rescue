@@ -50,7 +50,7 @@ The deterministic conversation path keeps normalized classification local and
 stores customer messages encrypted. Opening templates receive only the persisted
 reason and language. Neither a language switch nor a bare first-turn affirmative
 can authorize a shipment write. Corrections require a fresh response to the
-current proposal and explicit restatement of its date and slot. Explicit contact
+current proposal. Scheduling corrections require explicit date and slot restatement. Explicit contact
 withdrawal takes precedence over mixed shipment instructions and suppresses
 outreach during takeover or a pending action. The evaluator remains silent on
 opt-out. An already dispatched action may need reconciliation.
@@ -156,3 +156,44 @@ endpoint semantics remain pending verification. On 24 December 2026,
 operator-run live sandbox checks verified re-attempt acknowledgement,
 immediate identical-key replay deduplication, repeat-confirmation deduplication
 and two-tenant isolation on fresh synthetic fixtures.
+
+## Commit 11 · Address boundary
+
+Only an identified evaluator conversation can present the four encrypted
+fields. A keyed binding covers tenant, NDR, conversation, shipment and protected
+customer identity. A revision phrase is compared with the persisted proposal.
+The server derives every target and grant. Edits invalidate confirmation before
+lookup. The second transaction discards stale results after STOP, takeover,
+identity change or a newer edit. Exact claims, quota admission, a fresh grant
+check and a committed single-attempt marker fence the write. An expired marked
+lease requires review. Version-1 replay proofs apply only to re-attempts.
+
+PostgreSQL 17 tests exercised delayed reads, wrong grants, tenant collisions,
+stale versions and leases, concurrent bound confirmation, deadline checks,
+a failed post-dispatch evidence read and sentinel-free timelines. Authorization
+failures leave address writes unconfirmed. A quota deferral records an
+allowlisted event before the next eligible claim. Offline tests cover malformed
+fields, mismatched PINs and aborts after authorization. Probe diagnostics
+project only allowlisted paths under `data`, `result` and `address`. An unknown
+wrapper cannot establish serviceability or a verified receipt. Keep PIN paths, request
+bodies and provider responses out of access logs and tracing. A sandbox probe
+can create a fixture and mutate it. Its fixed arguments and synthetic data
+limit scope. `decodePinResponse()` validates the provider PIN object with a stripping Zod
+schema (no `z.any()`, `passthrough()`, coercion or unchecked assertions),
+requiring an exact matching string `pincode`, an actual boolean `serviceable`,
+and no explicit error or contradictory status flags (`pending: true`,
+`ok`/`success`/`accepted`/`updated: false`, non-empty `error`/`errors`, or
+negative/pending `status`/`outcome`). Harmless unknown metadata is discarded so
+extra provider fields are never stored, forwarded or logged. Operator-run live
+PIN discovery verified this shape and the default evaluator uses it with the
+conversation's recovered credential and shared quota. The evaluator displays
+a checked preview. With no writer, confirmation cannot create an action.
+
+Two operator-run synthetic address probes observed the desired state in
+independent shipment GETs after HTTP 200 POST responses. Receipt correlation remained false
+and the second probe classified the POST status as unrecognized. A matching
+shipment can accompany an unconfirmed write. The synthetic writer treats
+`accepted` as pending, rejects conflicting evidence and keeps an uncertain
+attempt fenced against replay. Probe output reports allowlisted field names,
+booleans, counts and fixed categories. Hosted log redaction still needs
+verification.

@@ -20,6 +20,14 @@ suppression and tenant-scope checks (T2, T3, T7, T9, T11, T13), including
 20 openings, four receipt languages and zero writes on stale confirmation.
 Hosted T14 and the remaining action and model flows are open.
 
+Commit 11 covers local T5 with synthetic transport and PostgreSQL. The
+default evaluator checks PIN serviceability and presents the validated address.
+Operator-run PIN discovery confirmed an exact string PIN and boolean response
+with extra metadata. Two operator-run address probes observed matching
+shipment state and left the mutation receipt unconfirmed. Live address
+write-back and hosted T14 remain pending. T2, T7, T9 and T11 have additional
+local duplicate, STOP, scope and sentinel checks.
+
 ## Acceptance tests
 
 | ID | Exercise | Pass condition |

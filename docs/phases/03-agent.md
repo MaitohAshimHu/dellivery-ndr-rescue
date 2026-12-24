@@ -4,11 +4,32 @@
 
 - [x] Implement five typed opening reasons and four language templates. `offers five distinct openings in all four languages and asks about missing preferences` covers the copy and missing preference offline. All 20 authenticated opening cases passed on isolated PostgreSQL 17.
 - [x] Implement deterministic language selection and conservative intent classification. `keeps neutral replies in the persisted language and honors explicit language over mixed evidence` and `interprets a Tamil scheduling request at the IST boundary` passed offline. PostgreSQL restart and localized receipt checks passed in `eval_multilingual_schedule`.
-- [x] Align the application and both active SQL re-attempt reason guards. `keeps the two SQL re-attempt predicates in parity and preserves the active guards` passed offline. Migration 007 preserves version-1 actions. Unreachable and future delivery may schedule. COD shortfall may schedule on explicit request with no competing action. Address and refusal remain non-executing. Fresh install, 006 upgrade, repeat migration and `eval_sql_authorization` passed.
-- [ ] Keep raw addresses local. Collect line/house, landmark, city and PIN. Check serviceability with the sandbox. A failed lookup must not be treated as an invalid PIN. Retain valid fields on corrections.
+- [x] Align the application and both active SQL re-attempt reason guards. `keeps the two SQL re-attempt predicates in parity and preserves the active guards` passed offline. Migration 007 preserves version-1 actions. Unreachable and future delivery may schedule. COD shortfall may schedule on explicit request with no competing action. Address and refusal cannot schedule re-attempts. Fresh install, 006 upgrade, repeat migration and `eval_sql_authorization` passed.
+- [x] Collect and correct encrypted address drafts locally. Isolated PostgreSQL with synthetic transport passed `address_pin_correction`, `address_delayed_stop`, `address_edit_race`, `address_lost`, `address_quota` and `address_exact_claim`. They cover PIN replacement, revision confirmation, one write, restart, stale results and uncertain outcomes.
+- [x] Verify sandbox PIN response shape and connect the default evaluator reader. Operator-run discovery verified HTTP 200, a matching string PIN, boolean true and extra metadata. `address_pin_only_evaluator` verifies correction and preview without queuing a write.
+- [ ] Verify the live address mutation receipt and hosted flow. Two operator-run synthetic probes received HTTP 200 for the POST and GET and observed the expected shipment address in the GET. Both reported `shipment_matches: true`, `receipt_correlated: false` and `ok: false`. The second classified the POST status as unrecognized and found no keyed update on the shipment. Live write-back awaits provider completion evidence.
 - [ ] Confirm every delivery change, including prepaid and RTO. Clarify disputed orders once. The TMS sends the payment link. Avoid refund, discount or free-delivery promises. End abuse politely and redirect off-topic questions.
 - [ ] Use a masked, schema-validated model call for ambiguous intents if it improves measured results. Check the exact outbound prompt. If safe preprocessing or intent fails, clarify or hand over.
 - [x] Verify local suppression and dispatch races in PostgreSQL (`eval_stop`, `reattempt_marked_correction`, `reattempt_marked_STOP`). The offline `classifies %s without authorizing a shipment action` cases cover multilingual withdrawal, mixed instructions and frustration. The evaluator preserves its silent response policy. Remote opt-out remains outstanding.
+
+**Commit 11 local evidence** — 250 focused (148 address, 70 conversation, 32
+re-attempt) and 604 offline tests across 12 files passed, along with strict
+typecheck, build, loopback smoke and the offline address probe. Isolated
+PostgreSQL 17 on Node 24.24.0 passed fresh, upgrade and repeat migration
+through 008, preserving an existing scheduling action and rejecting a legacy
+address presentation. The stages `address_normalization`,
+`address_direct_confirmation`, `address_stale_version`,
+`address_closed_status`, `address_marker_deadline`, `address_quota`,
+`address_reject` and `address_beforeRead` passed with synthetic transport. They
+cover preserved presentations, concurrent confirmation, stale turns, stored
+receipts, marker cutoffs, bounded deferrals, cleared authorization and a failed
+evidence read. Synthetic scheduling isolation passed with one booking after
+repeat. Offline address regressions cover the observed flat shape, exact AWB
+and 4-field address matching, missing/extra fields, explicit failure, pending,
+unknown/empty/invalid status, contradictions, matching/mismatching read-back,
+read-back-alone rejection, unkeyed HTTP 202 rejection, duplicate confirmation,
+no extra POST after uncertainty and privacy sentinels. `address_observed` verifies review and fenced duplicate confirmation after matching shipment read-back. Live address `status`
+classification and hosted AWS acceptance remain pending.
 
 **Commit 10 local evidence** — 69 focused tests and 455 offline tests passed on
 Node 24.24.0, with strict typecheck, build and loopback smoke. The

@@ -4,6 +4,8 @@ import { conversationService, ConversationError } from './conversation.ts'
 import type { TurnBudget } from './conversation.ts'
 import { createPool } from './db.ts'
 import { ConfigurationError, persistenceConfig } from './persistence/protection.ts'
+import { createAddressPinClient } from './tms/address.ts'
+import { sharedTmsReliability } from './tms/reliability.ts'
 import { createTmsClient } from './tms/client.ts'
 import { createReattemptClient } from './tms/reattempt.ts'
 import { sandboxEvidence } from './tms/sandbox.ts'
@@ -34,7 +36,8 @@ function defaultService() {
   pool.on('error', () => console.error('Conversation database unavailable'))
   return conversationService({ pool, config },
     createTmsClient({ reportFailure: (result, status) => diagnostic('ndr_lookup', result, status) }),
-    createReattemptClient({ evidence: sandboxEvidence, report: diagnostic }))
+    createReattemptClient({ evidence: sandboxEvidence, report: diagnostic }),
+    createAddressPinClient(fetch, sharedTmsReliability))
 }
 
 function diagnostic(stage: string, result: string, httpStatus?: number, details?: object) {
