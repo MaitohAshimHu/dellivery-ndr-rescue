@@ -198,7 +198,12 @@ async function answer(store: TurnStore, row: Conversation, text: string,
       if (previous.slot) return reply(copy.date)
       return reply(guidance)
   }
-  if (!allowsReattempt(reason)) return reply(language ? guidance : chooseLanguage)
+  if (!allowsReattempt(reason)) {
+    if (current?.value.kind === 'address_update' &&
+      (input.kind === 'choice' || (input.kind === 'confirm' && (input.choice.date || input.choice.slot))))
+      await abandon()
+    return reply(language ? guidance : chooseLanguage)
+  }
   // Address drafts are handled by the address flow.
   if (current && current.value.kind !== 'reattempt' && !activeKind) return output()
   const expired = previous.date && !deliveryWindow(now).some(day => day.date === previous.date && day.eligible)
@@ -364,7 +369,8 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         if (!await chat.reply(ref, updated.version, text)) throw new ConversationError('conflict')
         return output(text)
       }
-      if (updated.reasonCode === 'ADDRESS_ISSUE' &&
+      const confirmsAppointment = input.kind === 'confirm' && (input.choice.date || input.choice.slot)
+      if (updated.reasonCode === 'ADDRESS_ISSUE' && !confirmsAppointment &&
         ['address', 'unknown', 'confirm', 'ack', 'status', 'choose_language', 'invalid'].includes(input.kind))
         return collectAddress(scoped, updated, text, input, !!address?.write)
       return answer(scoped, updated, text, input, language, store.businessClock?.() ?? updated.databaseTime,

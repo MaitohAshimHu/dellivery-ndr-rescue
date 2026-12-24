@@ -187,6 +187,7 @@ export function describeAddressShipment(body: unknown, sent: ReattemptWire) {
     describeAddressReceipt(nestedUpdate, sent).receipt_kind === 'keyed_confirmed'
   return {
     awb_matches: awbMatches,
+    address_schema_matches: parsedAddress.success,
     address_matches: addressMatches,
     address_field_count: addressObj ? Object.keys(addressObj).length : null,
     extra_field_count: extraCount(record, shipmentFields),
@@ -196,6 +197,79 @@ export function describeAddressShipment(body: unknown, sent: ReattemptWire) {
     idempotency_key_matches: idempotencyKeyMatches,
     has_conflict: hasConflict,
     keyed_update_matches: keyedUpdateMatches,
+  }
+}
+
+const baselineAddressFieldNames = ['line1', 'landmark', 'city', 'pincode'] as const
+type BaselineAddressField = (typeof baselineAddressFieldNames)[number]
+type ValueType = 'missing' | 'null' | 'array' | 'string' | 'number' | 'bigint' | 'boolean' | 'symbol' | 'undefined' | 'object' | 'function'
+type BaselineCompleteness = 'missing' | 'invalid' | 'too_incomplete' | 'partial_3_of_4' | 'complete_4_of_4'
+
+function valueTypeOf(present: boolean, value: unknown): ValueType {
+  if (!present) return 'missing'
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return 'array'
+  return typeof value
+}
+
+function isValidBaselineFieldValue(name: BaselineAddressField, value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (name === 'pincode') return pin.safeParse(value).success
+  return value.trim().length > 0 && value.length <= 512 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value)
+}
+
+// Separate diagnostic validator for existing provider baseline addresses only.
+// Outgoing writes and post-mutation verification strictly require 4-field bodySchema.
+export function describeBaselineAddress(body: unknown, sent: ReattemptWire) {
+  const record = isObject(body) ? body : null
+  const expected = parseExpectedBody(sent.body)
+  const addressPresent = record !== null && Object.hasOwn(record, 'address')
+  const rawAddress = record ? own(record, 'address') : undefined
+  const addressType = valueTypeOf(addressPresent, rawAddress)
+  const addressObj = isObject(rawAddress) ? rawAddress : null
+  const fieldStates = Object.fromEntries(baselineAddressFieldNames.map(name => {
+    const present = addressObj !== null && Object.hasOwn(addressObj, name)
+    const value = addressObj && present ? own(addressObj, name) : undefined
+    return [name, {
+      present,
+      type: valueTypeOf(present, value),
+      valid: present && isValidBaselineFieldValue(name, value),
+    }]
+  })) as Record<BaselineAddressField, { present: boolean; type: ValueType; valid: boolean }>
+  const presentFieldCount = baselineAddressFieldNames.filter(name => fieldStates[name].present).length
+  const missingFieldCount = baselineAddressFieldNames.length - presentFieldCount
+  const invalidFieldCount = baselineAddressFieldNames.filter(name => fieldStates[name].present && !fieldStates[name].valid).length
+  const extraFieldCount = addressObj
+    ? Object.keys(addressObj).filter(key => !baselineAddressFieldNames.some(name => name === key)).length
+    : 0
+  const knownFieldsValid = invalidFieldCount === 0
+  const completeness: BaselineCompleteness = !addressPresent
+    ? 'missing'
+    : !addressObj || !knownFieldsValid || extraFieldCount > 0
+      ? 'invalid'
+      : presentFieldCount === 4
+        ? 'complete_4_of_4'
+        : presentFieldCount === 3
+          ? 'partial_3_of_4'
+          : 'too_incomplete'
+  const differsFromExpected = addressObj && expected && knownFieldsValid && extraFieldCount === 0 &&
+    (completeness === 'partial_3_of_4' || completeness === 'complete_4_of_4')
+    ? missingFieldCount > 0 || baselineAddressFieldNames.some(name => own(addressObj, name) !== expected[name])
+    : null
+  const eligible = record !== null && addressObj !== null && knownFieldsValid && extraFieldCount === 0 &&
+    (completeness === 'partial_3_of_4' || completeness === 'complete_4_of_4') && differsFromExpected === true
+  return {
+    address_present: addressPresent,
+    address_type: addressType,
+    fields: fieldStates,
+    present_field_count: presentFieldCount,
+    missing_field_count: missingFieldCount,
+    invalid_field_count: invalidFieldCount,
+    extra_field_count: extraFieldCount,
+    completeness,
+    known_fields_valid: knownFieldsValid,
+    differs_from_expected: differsFromExpected,
+    eligible,
   }
 }
 

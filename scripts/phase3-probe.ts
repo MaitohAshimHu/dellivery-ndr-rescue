@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import { createTmsClient } from '../server/tms/client.ts'
-import { decodeAddress, decodePinResponse, describeAddressReceipt, describeAddressShipment, freezeAddress, snapshotMatches } from '../server/tms/address.ts'
+import { decodeAddress, decodePinResponse, describeAddressReceipt, describeAddressShipment, describeBaselineAddress, freezeAddress, snapshotMatches } from '../server/tms/address.ts'
 import { createTmsReliability, sharedTmsReliability, type ReliableReadResult, type SandboxReliability } from '../server/tms/reliability.ts'
 import { sandboxFixtureBody, sandboxFixtureResponse } from '../server/tms/sandbox.ts'
 import { classifyDelivery, deliveryRateLimited, deliveryWire, describeDeliveryResponse, describeDeliveryTransport, type DeliveryAction,
   type DeliveryEvidence } from '../server/tms/delivery-actions.ts'
 import { isValidApiKey, isValidShipmentAwb } from '../server/tms/request-values.ts'
+import { compareContractDiscovery, compareProbeTimelines, projectProbeEvidence } from './phase3-evidence.ts'
 
 const sample = { line: '12 Synthetic Lane', landmark: 'Test Gate', city: 'Chennai', pin: '600010' }
 export const pinCandidates = [
@@ -20,17 +21,30 @@ export const pinCandidates = [
 ] as const
 const reason = 'ADDRESS_ISSUE'
 const fixture = sandboxFixtureResponse.extend({ reason_code: z.literal(reason).optional() })
-const known = ['pincode', 'serviceable', 'awb', 'address', 'line1', 'city', 'landmark', 'status', 'updated', 'idempotency_key']
+const known = ['pincode', 'serviceable', 'awb', 'address', 'address_update', 'line1', 'city', 'landmark', 'status', 'outcome',
+  'updated', 'idempotency_key']
 function shape(body: unknown, prefix = '', depth = 0): string[] {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return []
   const fields = known.filter(name => Object.hasOwn(body, name)).map(name => prefix + name)
   if (depth < 3) {
-    for (const name of ['data', 'result', 'address']) {
+    for (const name of ['data', 'result', 'address', 'address_update']) {
       if (Object.hasOwn(body, name))
         fields.push(...shape(Reflect.get(body, name), prefix + name + '.', depth + 1))
     }
   }
   return fields
+}
+
+// Bounded retries for genuinely transient GET failures only.
+// Auth failures, redirects, malformed responses, identity mismatches and 429 cooldowns stop immediately.
+const diagnosticReadOptions = { maxAttempts: 3, deferRateLimit: true, stopOn429: true } as const
+
+function baselineEligible(observed: ReturnType<typeof describeDeliveryResponse>,
+  evidence: ReturnType<typeof projectProbeEvidence>) {
+  return observed.awb_matches === true && !observed.explicit_rejection && !observed.pending &&
+    !evidence.unsafe_baseline && evidence.expected_state_candidate !== true &&
+    evidence.timeline_source !== 'ambiguous' && evidence.timeline_source !== 'invalid' &&
+    (!evidence.timeline || (!evidence.timeline.truncated && !evidence.timeline.requested && !evidence.timeline.applied))
 }
 
 function fieldType(record: object | null, name: string) {
@@ -105,30 +119,61 @@ async function run(request: typeof fetch, transport: SandboxReliability, key: st
   const fresh = fixture.safeParse(created.kind === 'ok' && created.status === 201 ? created.body : null)
   if (!fresh.success) return { ok: false, ...observation, missing: 'fresh_fixture', fixture_http: created.status }
   const { awb } = fresh.data
-  const lookup = await createTmsClient({ fetch: request, reliability: transport, maxAttempts: 1 })
+  const lookup = await createTmsClient({ fetch: request, reliability: transport, maxAttempts: 3, deferRateLimit: true })
     .lookupNdr({ apiKey: key, awb, ...budget })
   if (lookup.kind !== 'found' || lookup.ndr.ndrId !== fresh.data.ndr_id || lookup.ndr.reasonCode !== reason ||
-    lookup.ndr.status.toLowerCase() !== 'open') return { ok: false, ...observation, missing: 'matching_open_ndr' }
+    lookup.ndr.status.toLowerCase() !== 'open') return { ok: false, ...observation, lookup_category: lookup.kind, missing: 'matching_open_ndr' }
   const wire = decodeAddress(freezeAddress(awb, sample, 'probe'))
   const idempotencyKey = randomUUID()
   const sent = { awb, body: wire.body, idempotencyKey }
+  const before = await transport.readShipment(request, key, awb, { ...budget, ...diagnosticReadOptions })
+  const initial = before.kind === 'ok' ? before.body : null
+  const baseline = describeAddressShipment(initial, sent)
+  const baseline_address = describeBaselineAddress(initial, sent)
+  const before_evidence = projectProbeEvidence(initial, 'address', idempotencyKey)
+  const baselineObservation = { before_result: describeDeliveryTransport(before), baseline, baseline_address, before_evidence }
+  if (before.kind !== 'ok' || baseline.awb_matches !== true || !baseline_address.eligible ||
+    baseline.has_conflict || !baselineEligible(describeDeliveryResponse(initial, awb), before_evidence))
+    return { ok: false, ...observation, ...baselineObservation, missing: 'matching_eligible_baseline' }
   const result = await transport.writeAddress(request, key, async () => sent, budget)
   const response = result.kind === 'ok' ? result.body : null
   const address_diagnostics = describeAddressReceipt(response, sent, result.status)
-  const evidence = { ...observation, address_http: result.status, address_fields: shape(response), address_diagnostics }
-  const read = await transport.readShipment(request, key, awb, { ...budget, maxAttempts: 1 })
+  const mutation_result = describeDeliveryTransport(result)
+  const evidence = { ...observation, ...baselineObservation, mutation_result,
+    address_http: result.status, address_fields: shape(response), address_diagnostics }
+  const skipped = readBackSkip(result)
+  const read = skipped ? { kind: 'cancelled' as const } :
+    await transport.readShipment(request, key, awb, { ...budget, ...diagnosticReadOptions })
   const snapshot = read.kind === 'ok' ? read.body : null
   const shipment_diagnostics = describeAddressShipment(snapshot, sent)
   const correlated = result.kind === 'ok' && address_diagnostics.receipt_kind === 'keyed_confirmed'
   const matched = read.kind === 'ok' && snapshotMatches(snapshot, sent)
   const ok = correlated ? matched : result.kind === 'ok' && address_diagnostics.receipt_kind === 'observed_positive' && matched
-  return { ok, ...evidence, shipment_http: read.status, shipment_fields: shape(snapshot), shipment_diagnostics,
-    receipt_correlated: correlated, shipment_matches: matched }
+  const after_evidence = projectProbeEvidence(snapshot, 'address', idempotencyKey)
+  const receiptIdentity = describeDeliveryResponse(response, awb)
+  const afterIdentity = describeDeliveryResponse(snapshot, awb)
+  const safeReceipt = address_diagnostics.awb_matches !== false && receiptIdentity.awb_matches !== false ? response : null
+  const afterAwbMatches = shipment_diagnostics.awb_matches === true && afterIdentity.awb_matches === true
+  return { ok, ...evidence, shipment_http: 'status' in read ? read.status : undefined,
+    after_result: skipped ? { category: skipped, http: null } : describeDeliveryTransport(read),
+    shipment_fields: shape(snapshot), shipment_diagnostics, after_evidence,
+    contract_discovery: afterAwbMatches
+      ? compareContractDiscovery(initial, safeReceipt, snapshot, idempotencyKey) : null,
+    timeline_evidence_delta: afterAwbMatches ? compareProbeTimelines(before_evidence, after_evidence) : null,
+    receipt_correlated: correlated, shipment_matches: matched,
+    observed_address_transition: shipment_diagnostics.awb_matches === true && shipment_diagnostics.address_schema_matches ?
+      shipment_diagnostics.address_matches : null,
+    ...(ok ? {} : { missing: 'verified_exact_effect' }) }
+}
+
+function readBackSkip(result: Parameters<typeof deliveryRateLimited>[0]) {
+  if (deliveryRateLimited(result)) return 'skipped_rate_limit'
+  if (result.kind === 'not_dispatched') return 'skipped_not_dispatched'
 }
 
 function offline(): typeof fetch {
   const ndr = { awb: 'fixture', ndr_id: 'local', reason_code: reason, attempted_at: '2026-12-24T00:00:00Z' }
-  let address: unknown
+  let address: unknown = { line1: 'Old Synthetic Lane', landmark: 'Old Test Gate', city: sample.city, pincode: sample.pin }
   return async (url, init) => {
     switch (new URL(String(url)).pathname) {
       case '/v1/pincodes/600010': return Response.json({ pincode: sample.pin, serviceable: true })
@@ -151,12 +196,6 @@ function isDeliveryCase(value: string | undefined): value is DeliveryCase {
   return value !== undefined && Object.hasOwn(deliveryCases, value)
 }
 
-function statusValue(value: unknown) {
-  if (!value || typeof value !== 'object' || !Object.hasOwn(value, 'status')) return undefined
-  const status: unknown = Reflect.get(value, 'status')
-  return typeof status === 'string' && status.trim() !== '' ? status.trim().toLowerCase() : undefined
-}
-
 async function runDeliveryProbe(sampleCase: DeliveryCase, request: typeof fetch, transport: SandboxReliability, key: string,
   evidence?: DeliveryEvidence) {
   const budget = { deadlineMs: Date.now() + 20000, signal: AbortSignal.timeout(20000) }
@@ -169,36 +208,41 @@ async function runDeliveryProbe(sampleCase: DeliveryCase, request: typeof fetch,
   const fixture_result = describeDeliveryTransport(created)
   if (!fresh.success || !isValidShipmentAwb(fresh.data.awb)) return { ok: false, fixture_result, missing: 'fresh_fixture' }
   const { awb } = fresh.data
-  const lookup = await createTmsClient({ fetch: request, reliability: transport, maxAttempts: 1 })
+  const lookup = await createTmsClient({ fetch: request, reliability: transport, maxAttempts: 3, deferRateLimit: true })
     .lookupNdr({ apiKey: key, awb, ...budget })
   const tenant_fixture_matches = lookup.kind === 'found' && lookup.ndr.ndrId === fresh.data.ndr_id &&
     lookup.ndr.reasonCode === reason && lookup.ndr.status.toLowerCase() === 'open'
   const observation = { fixture_result, lookup_category: lookup.kind, tenant_fixture_matches }
   if (!tenant_fixture_matches) return { ok: false, ...observation, missing: 'matching_open_ndr' }
-  const before = await transport.readShipment(request, key, awb, { ...budget, maxAttempts: 1 })
-  const baseline = describeDeliveryResponse(before.kind === 'ok' ? before.body : null, awb)
-  if (before.kind !== 'ok' || baseline.awb_matches !== true || baseline.explicit_rejection || baseline.pending ||
-    (sampleCase === 'prepaid' && baseline.prepaid_matches === true))
-    return { ok: false, ...observation, before_result: describeDeliveryTransport(before), before: baseline,
-      missing: 'matching_eligible_baseline' }
   const kind = deliveryKinds[sampleCase]
   const wire = deliveryWire(kind, awb, randomUUID())
+  const before = await transport.readShipment(request, key, awb, { ...budget, ...diagnosticReadOptions })
+  const baseline = describeDeliveryResponse(before.kind === 'ok' ? before.body : null, awb)
+  const before_evidence = projectProbeEvidence(before.kind === 'ok' ? before.body : null, kind, wire.idempotencyKey)
+  if (before.kind !== 'ok' || !baselineEligible(baseline, before_evidence) ||
+    (kind === 'prepaid' && baseline.payment_mode_category !== 'cod'))
+    return { ok: false, ...observation, before_result: describeDeliveryTransport(before), before: baseline, before_evidence,
+      missing: 'matching_eligible_baseline' }
   const result = await transport.writeDelivery(request, key, kind, async () => wire, budget)
-  const cooldown = deliveryRateLimited(result)
-  const after = cooldown ? { kind: 'cancelled' as const } :
-    await transport.readShipment(request, key, awb, { ...budget, maxAttempts: 1, deferRateLimit: true, stopOn429: true })
+  const skipped = readBackSkip(result)
+  const after = skipped ? { kind: 'cancelled' as const } :
+    await transport.readShipment(request, key, awb, { ...budget, ...diagnosticReadOptions })
   const classification = classifyDelivery(kind, wire, result, before, after, evidence)
-  const beforeStatus = statusValue(before.body)
-  const afterStatus = after.kind === 'ok' ? statusValue(after.body) : undefined
-  const status_changed = classification.after.awb_matches === true && beforeStatus && afterStatus ?
-    beforeStatus !== afterStatus : null
+  const after_evidence = projectProbeEvidence(after.kind === 'ok' ? after.body : null, kind, wire.idempotencyKey)
+  const matched = classification.after.awb_matches === true
+  const safeReceipt = result.kind === 'ok' && classification.receipt.awb_matches !== false ? result.body : null
+  const afterMode = classification.after.payment_mode_category
+  const payment_mode_transition = !matched || kind !== 'prepaid' ? null :
+    afterMode === 'prepaid' ? 'cod_to_prepaid' : afterMode === 'cod' ? 'remained_cod' : 'unresolved'
   return { ok: classification.classification === 'confirmed' && classification.after.awb_matches === true,
     ...observation, before_result: describeDeliveryTransport(before), mutation_result: describeDeliveryTransport(result),
-    after_result: cooldown ? { category: 'skipped_rate_limit', http: null } : describeDeliveryTransport(after),
-    status_changed, ...classification,
+    after_result: skipped ? { category: skipped, http: null } : describeDeliveryTransport(after),
+    ...classification, before_evidence, after_evidence, payment_mode_transition,
+    contract_discovery: matched
+      ? compareContractDiscovery(before.body, safeReceipt, after.kind === 'ok' ? after.body : null, wire.idempotencyKey) : null,
+    timeline_evidence_delta: matched ? compareProbeTimelines(before_evidence, after_evidence) : null,
     timeline_count_changed: classification.after.awb_matches === true && classification.before.timeline_count !== null &&
       classification.after.timeline_count !== null ? classification.before.timeline_count !== classification.after.timeline_count : null,
-    observable_state_change: classification.observable_state_change ?? status_changed,
     ...(classification.classification === 'unconfirmed' ? { missing: 'verified_exact_effect' } : {}) }
 }
 

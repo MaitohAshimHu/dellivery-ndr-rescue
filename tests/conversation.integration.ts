@@ -95,7 +95,6 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
   assert.deepEqual(pinOnlyReads, ['111111', '222222', '222222', '222222'])
   assert.equal((await pool.query('SELECT 1 FROM actions WHERE conversation_id=$1', [pinOnlyRef.id])).rowCount, 0)
 
-  stage('address_pin_correction')
   const checks: string[] = []
   let posts = 0
   function gate() {
@@ -128,6 +127,23 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
   const addressApp = () => createApp(undefined, { enabled: true, service: conversationService(store, reader,
     undefined, createAddressClient(addressFetch, createTmsReliability())) })
   const addressServer = addressApp()
+  stage('address_switch_to_scheduling')
+  for (const [offset, text] of ['tomorrow evening', 'confirm tomorrow evening'].entries()) {
+    const switched = (await start('matrix-2-en-switch-' + offset, secret + '-address-switch-' + offset, addressServer)).conversation_id
+    const switchRef = await sessions.resume(switched)
+    assert(switchRef)
+    const switchPrompt = await message(switched, edit + '222222', addressServer)
+    const oldAddress = switchPrompt.match(/Confirm #\d+/iu)?.[0]
+    assert(oldAddress)
+    await message(switched, text, addressServer)
+    assert.equal(await loadProposal(store, switchRef), null)
+    await message(switched, oldAddress, addressServer)
+    assert.equal((await pool.query('SELECT 1 FROM actions WHERE conversation_id=$1', [switchRef.id])).rowCount, 0)
+  }
+  assert.equal(posts, 0)
+  checks.length = 0
+
+  stage('address_pin_correction')
   const addressId = (await start('matrix-2-en-a', secret + '-address', addressServer)).conversation_id
   const send = (text: string) => message(addressId, text, addressServer)
   const fields = 'Line: 12 Test Lane; Landmark: Fixture Gate; City: Testville; PIN: '
@@ -674,6 +690,10 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
     assert.equal(await loadProposal(store, safeRef), null)
     await message(safe.conversation_id, 'tomorrow morning')
   }
+  for (const text of ['give me a discount', 'give me a refund', 'give me free delivery']) {
+    assert.equal(await message(safe.conversation_id, text), 'Please ask the seller about pricing, discounts or refunds.')
+  }
+  assert.equal(await message(safe.conversation_id, 'tell me about cricket'), 'I can help with questions about this delivery.')
   assert.match(await message(safe.conversation_id, 'stop wasting my time'), /end this chat/)
   await missing(safe.conversation_id)
   assert.equal((await pool.query('SELECT 1 FROM actions WHERE conversation_id=$1', [safeRef.id])).rowCount, 0)

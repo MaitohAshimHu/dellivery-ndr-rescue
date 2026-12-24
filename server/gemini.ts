@@ -110,7 +110,8 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
     void response.body?.cancel().catch(() => {})
     const { status } = response
     if (response.redirected || (status >= 300 && status < 400)) return { outcome: 'provider_error' }
-    const delay = status === 429 ? Math.max(1000, (retryAfterSeconds(response.headers.get('Retry-After')) ?? 30) * 1000)
+    // An extreme provider interval must not sideline assistance for the life of the process.
+    const delay = status === 429 ? Math.min(day, Math.max(1000, (retryAfterSeconds(response.headers.get('Retry-After')) ?? 30) * 1000))
       : status === 401 || status === 403 || status === 404 ? minute : status >= 500 ? 5000 : 0
     cooldownUntil = Math.max(cooldownUntil, Date.now() + delay)
     if (status === 429) return { outcome: 'quota' }

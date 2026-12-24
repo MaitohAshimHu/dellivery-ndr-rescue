@@ -40,9 +40,9 @@ Build a delivery recovery system that can:
 | Sandbox contract | The operator observed HTTP 201 fixture creation, one open unreachable NDR, HTTP 200 re-attempt and a new `reattempt_scheduled` timeline event. The exact appointment and action key were absent from the reported matching paths. |
 | Evaluator API | Both exact POST hooks share a deterministic conversation service behind `EVAL_ENABLED=true` (off by default). It supports five openings in English, Hinglish, Devanagari Hindi and Tamil script. When enabled, the hooks use the sandbox re-attempt adapter, require a corroborated booking before reporting success, and allow one bounded immediate same-key retry. |
 | Live sandbox acceptance | On 24 December 2026, operator-run verification passed live re-attempt acknowledgement, immediate identical-key replay deduplication, repeated confirmation deduplication and two-tenant isolation on fresh synthetic sandbox fixtures. Long-term idempotency retention and action-specific restart reconciliation remain unverified. |
-| Address correction | Local evaluator tests with PostgreSQL and fake transport cover four fields, PIN replacement, confirmation, one targeted write and a durable receipt. The default evaluator collects and corrects drafts, checks PIN serviceability and shows a checked preview. Shipment address writes remain gated on provider evidence. |
-| Prepaid, returns and STOP | The evaluator presents confirmed prepaid and return requests, asks one persisted dispute question, and submits the documented mutations. STOP suppresses outreach immediately and queues one remote opt-out per shipment. Operator sandbox probes left prepaid and opt-out completion unconfirmed and stopped before an RTO write. |
-| Gemini scheduling clarification | Implemented behind `GEMINI_ENABLED=true`. The evaluator uses fixed scheduling categories for eligible ambiguous turns, supports AQ.-style dot-containing API keys, and passed 6/6 offline and 2/2 live synthetic evaluation cases (max 1359 ms, 237 total tokens). Independent AGY review: GO. Real-world customer conversation accuracy remains unverified. |
+| Address correction | Local evaluator tests with PostgreSQL and fake transport cover four fields, PIN replacement, confirmation, one targeted write and a durable receipt. The default evaluator collects and corrects drafts, checks PIN serviceability and shows a checked preview. A fresh Commit 14 operator-run synthetic probe (Node 24.24.0) observed a 3-of-4 baseline (lacking `landmark`), HTTP 200 mutation, matching four-field receipt and GET, `ndr` lifecycle status, one new `address_updated` event, `observed_address_transition: true` and no matching request identifier (`ok: false`). Runtime shipment address writes remain gated pending completion-adapter wiring and evaluator verification. |
+| Prepaid, returns and STOP | The evaluator presents confirmed prepaid and return requests, asks one persisted dispute question, and submits the documented mutations. STOP suppresses outreach immediately and queues one remote opt-out per shipment. Earlier Commit 12 probes left prepaid and opt-out unconfirmed and stopped before RTO write; fresh Commit 14 operator-run synthetic probes (Node 24.24.0) observed `cod` → `prepaid_pending` with one `payment_link_sent` event and payment-link fields (completion unverified), RTO status/event change to unrecognized values (semantics unverified), and `opted_out` `false` → `true` with one unrecognized event; all returned `ok: false`. These are contract findings, not end-to-end evaluator acceptance. Phase 03 remains open until runtime adapters are wired and verified. |
+| Gemini scheduling clarification | Implemented behind `GEMINI_ENABLED=true`. The evaluator uses fixed scheduling categories for eligible ambiguous turns and caps HTTP 429 cooldown at one day. Commit 13 passed 6/6 offline and 2/2 live synthetic cases (max 1359 ms, 237 total tokens), including AQ.-style API key compatibility. Real-world customer conversation accuracy remains unverified. |
 | Remaining scope | Customer web chat, live evaluator address writes, operations console, external reminders and evaluation against the 300 sample conversations remain open. |
 | Hosted preview | Cloud hosting (AWS) deployment, persistent production PostgreSQL configuration, HTTPS evaluator verification, proxy access-log redaction and fresh-browser verification remain pending. No public hosted URL or demo credentials are published yet. |
 
@@ -69,6 +69,28 @@ review: GO. Prior local checks on Node 24.24.0 also passed loopback smoke,
 the PostgreSQL 17.12 suite and synthetic evaluator isolation (404/404 and
 one booking after repeat). Real-world customer conversation accuracy,
 outstanding TMS evidence and hosted acceptance remain unverified.
+
+**Phase 03 acceptance review** — On Node 24.24.0, the initial acceptance pass
+ran 750 automated tests across 14 files, strict typecheck, production build,
+loopback smoke, isolated PostgreSQL 17.12 and synthetic evaluator isolation,
+verifying that switching to scheduling retires an active address proposal,
+plus all four offline TMS probes and 6/6 offline Gemini cases. A subsequent
+Commit 14 discovery-attribution hardening pass ran 800 automated tests across
+15 files under Node 26.12.0 (strict typecheck, production build, all four
+offline probes and `git diff --check f3086c4`). Independent AGY (Helium XHigh)
+discovery review then returned **GO FOR SYNTHETIC SANDBOX DISCOVERY**, with
+independent verification of **800 tests across 15 files** and all four offline
+probes under **Node 24.24.0**. Final Node 24.24.0 gates also passed:
+`npm run smoke` (loopback port `39987`), `npm run test:db` (isolated
+PostgreSQL 17.12, migrations `001`–`009`) and synthetic
+`eval:verify -- --synthetic --allow-write --check-isolation` (`404`/`404`,
+`isolation_start: 200`, `booking_delta: 1`, `bookings_after_repeat: 1`).
+Separately, the operator ran all four authorized synthetic sandbox probes
+under Node 24.24.0 (all returned `ok: false`); those findings are recorded
+below and in the [Phase 03 checklist](docs/phases/03-agent.md) as contract
+discovery observations, not end-to-end evaluator acceptance. Phase 03 remains
+open pending runtime address-writer and delivery-evidence adapters, RTO
+response semantics, real-world interpretation accuracy and hosted acceptance.
 
 ## Proposed Architecture
 
@@ -125,7 +147,8 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [ ] Verify the address mutation contract, then verify live evaluator write-back
 - [ ] Operations console and human takeover
 - [x] Opt-in Gemini scheduling clarification with local input allowlisting and simulated verification
-- [ ] Operator-run live Gemini contract verification and measured interpretation quality
+- [x] Operator-run synthetic live Gemini contract verification
+- [ ] Measure interpretation quality on representative customer conversations
 - [ ] Automated evaluation harness on supplied conversations and performance measurement
 
 ## Local Development
@@ -334,7 +357,8 @@ draft's PIN. It presents a checked address with an availability notice in
 place of a confirmation prompt. An attempted confirmation cannot create an
 action or send an address POST. With a write-capable synthetic adapter,
 each edit supersedes the confirmation phrase and confirmation checks the PIN
-again. Verified updates have a durable receipt. Uncertain writes go to
+again. A recognized switch to scheduling also retires the address proposal.
+Verified updates have a durable receipt. Uncertain writes go to
 review without replay.
 
 Run `npm run test:db` for both evaluator hooks with synthetic transport.
@@ -349,17 +373,30 @@ npm run --silent phase3:probe -- --sandbox --case address --allow-write
 
 The probe shares the evaluator's PIN decoder. It requires an exact string
 PIN match and a boolean serviceability result while ignoring harmless
-provider metadata. A separate `--sandbox --case pin-check` mode uses GET only.
+provider metadata. Before the mutation, it requires a matching shipment with a
+comparable four-field address different from the test target. The report
+distinguishes an exact address transition from a correlated receipt, and
+separately reports a keyed update on read-back. A separate
+`--sandbox --case pin-check` mode uses GET only.
 Operator-run PIN discovery verified HTTP 200 and a matching serviceable PIN
 with extra metadata.
 
-Two operator-run synthetic address probes returned HTTP 200 for the POST and
+Two earlier operator-run synthetic address probes (Commit 11) returned HTTP 200 for the POST and
 independent shipment GET. Both reported `shipment_matches: true`,
 `receipt_correlated: false` and `ok: false`. The second also verified the
 POST's AWB and four address fields, classified its status as unrecognized
-and found no keyed update evidence in the GET. The provider
-completion status or equivalent confirmation signal remains unresolved.
-Live evaluator address writes and hosted checks remain pending.
+and found no keyed update evidence in the GET. In the Commit 14 operator-run
+synthetic address probe (Node 24.24.0), PIN serviceability was verified, the
+existing baseline contained `line1`, `city` and `pincode` (lacking `landmark`)
+and differed from the requested address, the mutation returned HTTP 200 with
+matching shipment identity, receipt and independent GET matched all four
+requested address fields, shipment lifecycle status remained `ndr`, exactly
+one new `address_updated` timeline event appeared,
+`observed_address_transition` was `true`, and no matching request identifier
+was observed. The probe returned `ok: false` because the runtime completion
+adapter remains incomplete/unverified. These are operator-observed sandbox
+contract findings, not end-to-end evaluator acceptance. Live evaluator
+address writes and hosted checks remain pending.
 
 
 ### Confirmed prepaid, returns and STOP
@@ -395,7 +432,12 @@ npm run --silent phase3:probe -- --sandbox --case opt-out --allow-write
 
 Use `--offline --case <prepaid|rto|opt-out>` for an in-process fixture.
 Live discovery reports fixed status categories, field types, counts and
-identity or state comparisons. A result with
+identity or state comparisons. The prepaid probe requires a COD baseline.
+Probes stop at a recognized terminal or already-applied baseline. A bounded
+timeline summary counts candidate action events and separately counts those
+with the exact attempt key. The labels are diagnostic candidates. Their
+provider meanings and their sufficiency for completion still need verification.
+A result with
 `classification: "unconfirmed"` and `missing: "verified_exact_effect"`
 means the request or state inspection did not establish the exact effect.
 A required baseline timeout or shipment mismatch defers an unmarked prepaid or
@@ -403,14 +445,30 @@ return request. An opt-out can proceed after local suppression even if optional
 evidence is unavailable. Marked HTTP 401, 403 and 404 are inconclusive. The
 probes skip immediate read-back on HTTP 429 and report the cooldown category.
 
-The operator's prepaid and opt-out probes received HTTP 200 on both the POST
+Earlier Commit 12 operator probes for prepaid and opt-out received HTTP 200 on both the POST
 and the independent shipment GET. Identity matched and timeline count grew
-from one to two in each case. The status did not change, and the prepaid field
-did not match prepaid before or after. These observations leave both outcomes
-unconfirmed. The RTO probe stopped before POST because the baseline GET
-returned HTTP 500. No receipt contract for any of the three was established.
-The default evaluator keeps unfamiliar completion evidence in review. The existing evaluator PIN and address preview
-remain available. Live address mutation confirmation is still pending.
+from one to two in each case, without the intended state transition, and the
+RTO probe stopped before POST on baseline HTTP 500. In the subsequent
+Commit 14 operator-run synthetic sandbox probes (Node 24.24.0):
+
+- **Prepaid:** matching synthetic fixture and COD baseline; mutation and
+  read-back HTTP 200; `payment_mode` changed from `cod` to `prepaid_pending`;
+  exactly one new `payment_link_sent` event; payment-link field present in
+  receipt and read-back; payment initiation observed, payment completion
+  unverified.
+- **RTO:** matching synthetic fixture; baseline, mutation and read-back
+  HTTP 200; shipment status changed from `ndr` to an unrecognized status; one
+  new unrecognized event appeared; exact return semantics remain unverified.
+- **Opt-out:** matching synthetic fixture; baseline `opted_out` was boolean
+  `false`; receipt and independent read-back `opted_out` were boolean `true`;
+  mutation and read-back HTTP 200; remote suppression state observed; one new
+  unrecognized timeline event.
+
+All four Commit 14 probes (including address) returned `ok: false` because
+current runtime completion adapters remain incomplete or unverified. These
+are operator-observed sandbox contract findings, not end-to-end evaluator
+acceptance. The default evaluator keeps unfamiliar completion evidence in
+review; the existing evaluator PIN and address preview remain available.
 
 ### Bounded re-attempt recovery
 
@@ -790,3 +848,4 @@ live synthetic operator probe.
 | 24 Dec 2026 | ChatGPT / Codex / Antigravity | Phase 02 adapter, migrations `005`–`006`, recovery and review. Commit 10 included ChatGPT planning, Codex multilingual routing and migration `007`, and Antigravity read-only review. Commit 11 included ChatGPT planning, Codex address handling and final integration review, and Antigravity PIN diagnostics, response compatibility, tests and docs. | Offline, build, smoke, isolated PostgreSQL 17 and synthetic isolation checks. Final Commit 11 review passed 250 focused and 604 offline tests plus the offline probe. |
 | 24–25 Dec 2026 | Codex | Commit 12 implementation and synthetic verification for action-bound prepaid and returns, dispute clarification, remote opt-out recovery, migration 009, probe tooling and acceptance corrections. | Focused and offline tests, build, smoke, PostgreSQL 17, synthetic isolation and offline probes passed. The operator ran the live probes. |
 | 25 Dec 2026 | Codex / Antigravity | Commit 13 implementation of allowlisted scheduling hints, bounded Gemini REST integration, deterministic clarification validation, AQ.-style API key compatibility fix, synthetic tests, live-probe docs and independent AGY review. | 744 automated tests (80 focused Gemini), 6/6 offline and 2/2 live synthetic Gemini cases passed (max 1359 ms, 237 tokens). Independent AGY review: GO. Real-world customer conversation accuracy, outstanding TMS evidence and hosted acceptance remain unverified. |
+| 25 Dec 2026 | Codex / Antigravity | Commit 14 Phase 03 acceptance review, stale address confirmation and Gemini cooldown fixes, sanitized TMS probe diagnostics, discovery-attribution hardening, independent review (GO FOR SYNTHETIC SANDBOX DISCOVERY), documentation of operator-run synthetic probe findings (manual operator execution excluded from AI activity) and final verification gates. | Earlier local acceptance (Node 24.24.0): 750 tests (14 files), typecheck, build, smoke, PostgreSQL 17.12, synthetic isolation and offline probes. Attribution hardening pass (Node 26.12.0): 800 tests (15 files), typecheck, build, four offline probes and `git diff --check f3086c4`. Independent verification (Node 24.24.0): 800 tests (15 files), four offline probes, `npm run smoke`, `npm run test:db` (migrations `001`–`009`), synthetic `eval:verify -- --synthetic --allow-write --check-isolation` and `git diff --check`. Phase 03 remains open. |

@@ -191,3 +191,36 @@ existing turn budget. Replicas and restarts have independent limits. Live
 synthetic verification passed 2/2 cases (AQ.-style API key compatibility, max
 1359 ms, 237 total tokens); revisit coverage and provider coordination when
 measured real-world traffic and accuracy justify changes.
+
+### Commit 14 · Discovery stays outside settlement
+
+Require a fresh matching shipment baseline for operator mutation discovery.
+Validate existing provider baseline addresses separately from strict four-field
+outgoing writes so legitimate 3-of-4 baselines can be probed symmetrically
+without weakening post-mutation exact matching. Compare COD to prepaid and keep
+bounded finite-token `contract_discovery` diagnostics (`diagnostic_only: true`)
+separate from runtime confirmation. An action label in an unknown provider
+contract, even when accompanied by a matching key, requires verified semantics
+before we use it for evaluator success. Keep the live address writer and
+default `DeliveryEvidence` implementation gated until fresh sandbox evidence
+establishes the exact completion contracts, and continue fencing uncertain
+mutations from replay.
+
+Retire an address proposal when the customer switches to a recognized
+appointment request. The address reason still has no scheduling authority.
+Bound an extreme Gemini `Retry-After` at the existing one-day admission
+horizon so optional inference can recover in a long-lived process.
+
+Operator-run synthetic sandbox probes under Node 24.24.0 (following
+independent AGY discovery review: GO FOR SYNTHETIC SANDBOX DISCOVERY) observed:
+address HTTP 200 with a 3-of-4 baseline (lacking `landmark`), matching
+four-field receipt and GET, `ndr` status, one new `address_updated` event,
+`observed_address_transition: true` and no matching request identifier;
+prepaid `cod` → `prepaid_pending` with one `payment_link_sent` event and
+payment-link fields (initiation observed, completion unverified); RTO HTTP 200
+baseline/mutation/read-back with status `ndr` → unrecognized and one
+unrecognized event (semantics unverified); opt-out `opted_out` `false` → `true`
+with one unrecognized event. All four probes returned `ok: false`. Keep the
+runtime address writer and delivery-evidence adapters gated and Phase 03 open
+until completion semantics (especially RTO) are finalized and evaluator
+write-back adapters are explicitly wired and verified.

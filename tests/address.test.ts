@@ -1,6 +1,6 @@
 import { parseAddress, addressCopy, matchesConfirmation } from '../server/address.ts'
 import { addressStatusCategory, createAddressClient, decodeAddress, decodePinResponse,
-  describeAddressReceipt, describeAddressShipment, freezeAddress, snapshotMatches } from '../server/tms/address.ts'
+  describeAddressReceipt, describeAddressShipment, describeBaselineAddress, freezeAddress, snapshotMatches } from '../server/tms/address.ts'
 import { probe, pinCandidates } from '../scripts/phase3-probe.ts'
 import { expect, it, vi } from 'vitest'
 import { createTmsReliability } from '../server/tms/reliability.ts'
@@ -101,18 +101,12 @@ it('withholds probe writes without a correlated PIN and never prints provider va
 })
 
 it('does not accept fictional probe success', async () => {
-  const fixture = { awb: 'synthetic', ndr_id: 'fixture', reason_code: 'ADDRESS_ISSUE', attempted_at: '2026-12-24T00:00:00Z' }
-  let posts = 0
-  const result = await probe(live, async url => {
-    const path = new URL(String(url)).pathname
-    if (path.includes('pincodes')) return Response.json({ serviceable: true, pincode: '600010' })
-    if (path.includes('sandbox')) return Response.json(fixture, { status: 201 })
-    if (path === '/v1/ndr') return Response.json({ data: [{ ...fixture, status: 'open', brand: 'test' }], next_page: null })
-    if (path.endsWith('/address')) posts++
-    return Response.json({ status: 'success', awb: fixture.awb })
-  }, createTmsReliability(), 'fixture')
-  expect(posts).toBe(1)
-  expect(result.ok).toBe(false)
+  const onPost = vi.fn()
+  const body = ({ awb }: { awb: string }) => ({ status: 'success', awb })
+  const result = await probe(live, observedProbeFetch({ onPost, addressBody: body, shipmentBody: body }),
+    createTmsReliability(), 'fixture')
+  expect(onPost).toHaveBeenCalledOnce()
+  expect(result).toMatchObject({ ok: false, observed_address_transition: null, receipt_correlated: false })
 })
 
 it.each([false, true])('requires exact read-only evidence after a lost write %#', async correlated => {
@@ -237,15 +231,11 @@ it('projects wrapped PIN fields without approving the unknown envelope', async (
 })
 
 it('projects nested allowlisted fields from an HTTP 201 probe without accepting a fictional receipt', async () => {
-  const fixture = { awb: 'synthetic', ndr_id: 'fixture', reason_code: 'ADDRESS_ISSUE', attempted_at: '2026-12-24T00:00:00Z' }
-  const result = await probe(live, async url => {
-    const path = new URL(String(url)).pathname
-    if (path.includes('pincodes')) return Response.json({ serviceable: true, pincode: '600010' })
-    if (path.includes('sandbox')) return Response.json(fixture, { status: 201 })
-    if (path === '/v1/ndr') return Response.json({ data: [{ ...fixture, status: 'open', brand: 'test' }], next_page: null })
-    if (path.endsWith('/address')) return Response.json({ result: { address: { city: 'PRIVATE', secret_field: true } } }, { status: 201 })
-    return Response.json({})
-  }, createTmsReliability(), 'fixture')
+  const result = await probe(live, observedProbeFetch({
+    addressStatus: 201,
+    addressBody: () => ({ result: { address: { city: 'PRIVATE', secret_field: true } } }),
+    shipmentBody: () => ({}),
+  }), createTmsReliability(), 'fixture')
   expect(result).toMatchObject({ ok: false, address_http: 201, address_fields: expect.arrayContaining(['result.address.city']) })
   expect(JSON.stringify(result)).not.toMatch(/PRIVATE|secret_field/)
 })
@@ -275,7 +265,7 @@ it.each([
 it('accepts harmless extra PIN metadata in the probe and strips it from the single address write', async () => {
   const fixture = { awb: 'synthetic', ndr_id: 'fixture', reason_code: 'ADDRESS_ISSUE', attempted_at: '2026-12-24T00:00:00Z' }
   const sentBodies: Record<string, unknown>[] = []
-  let address: unknown
+  let address: unknown = baselineAddress
   const result = await probe(live, async (url, init) => {
     const path = new URL(String(url)).pathname
     if (path === '/v1/pincodes/600010') {
@@ -494,6 +484,7 @@ function observedProbeFetch(options: {
   onGetShipment?: () => void
   fixtureAwb?: string
   extraPinMeta?: Record<string, unknown>
+  baselineBody?: unknown
 }): typeof fetch {
   const awb = options.fixtureAwb ?? 'synthetic'
   const fixture = { awb, ndr_id: 'fixture', reason_code: 'ADDRESS_ISSUE', attempted_at: '2026-12-24T00:00:00Z' }
@@ -515,12 +506,40 @@ function observedProbeFetch(options: {
     }
     if (path === `/v1/shipments/${encodeURIComponent(awb)}`) {
       options.onGetShipment?.()
+      if (!savedKey) return Response.json(options.baselineBody ?? { awb, address: baselineAddress })
       return Response.json(options.shipmentBody({ awb, address: savedAddress, idempotencyKey: savedKey }),
         { status: options.shipmentStatus ?? 200 })
     }
     throw Error('Unexpected probe request: ' + path)
   }
 }
+
+const baselineAddress = { line1: 'BASELINE_SENTINEL', landmark: 'Test Gate', city: 'Chennai', pincode: '600010' }
+
+it.each([
+  { awb: 'unrelated', address: baselineAddress },
+  { awb: 'synthetic', address: { pincode: '600010' } },
+  { awb: 'synthetic', address: { ...baselineAddress, line1: '12 Synthetic Lane' } },
+])('requires a comparable, different address on the matching shipment before mutation', async baselineBody => {
+  const onPost = vi.fn()
+  const result = await probe(live, observedProbeFetch({
+    baselineBody, onPost, addressBody: () => ({}), shipmentBody: () => ({}),
+  }), createTmsReliability(), 'KEY_SENTINEL')
+  expect(result).toMatchObject({ ok: false, missing: 'matching_eligible_baseline' })
+  expect(onPost).not.toHaveBeenCalled()
+  expect(JSON.stringify(result)).not.toMatch(/SENTINEL|600010|Synthetic Lane/u)
+})
+
+it('skips the address read-back after a mutation hits upstream quota', async () => {
+  const onPost = vi.fn()
+  const onGetShipment = vi.fn()
+  const result = await probe(live, observedProbeFetch({
+    onPost, onGetShipment, addressStatus: 429, addressBody: () => ({}), shipmentBody: () => ({}),
+  }), createTmsReliability(), 'fixture')
+  expect(result).toMatchObject({ ok: false, after_result: { category: 'skipped_rate_limit' } })
+  expect(onPost).toHaveBeenCalledOnce()
+  expect(onGetShipment).toHaveBeenCalledOnce()
+})
 
 function addressPayload(override: Record<string, unknown> = {}) {
   return { line1: complete.line, landmark: complete.landmark, city: complete.city, pincode: complete.pin, ...override }
@@ -551,7 +570,7 @@ it('reports observed positive shape in probe with honest receipt_correlated fals
     fixtureAwb: 'AWB_SENTINEL',
     onPost: () => { posts++ },
     onGetShipment: () => { gets++ },
-    addressBody: ({ awb, address }) => ({ awb, address, status: 'address_updated', UNKNOWN_SENTINEL: 'VAL_SENTINEL' }),
+    addressBody: ({ awb, address }) => ({ awb, address, status: 'Address Updated', UNKNOWN_SENTINEL: 'VAL_SENTINEL' }),
     shipmentBody: ({ awb, address }) => ({ awb, address, status: 'OPEN_STATUS_SENTINEL', GET_UNKNOWN_SENTINEL: 'VAL2_SENTINEL' }),
   }), createTmsReliability(), 'KEY_SENTINEL')
 
@@ -562,6 +581,8 @@ it('reports observed positive shape in probe with honest receipt_correlated fals
     shipment_http: 200,
     receipt_correlated: false,
     shipment_matches: true,
+    observed_address_transition: true,
+    baseline: { awb_matches: true, address_schema_matches: true, address_matches: false },
     address_diagnostics: {
       awb_matches: true,
       address_matches: true,
@@ -586,10 +607,18 @@ it('reports observed positive shape in probe with honest receipt_correlated fals
       has_conflict: false,
       keyed_update_matches: false,
     },
+    contract_discovery: {
+      diagnostic_only: true,
+      shipment_status_vs_outcome: {
+        receipt_statuses: { status: 'address_updated' },
+        after_statuses: { status: 'unrecognized' },
+      },
+      address_signals: { update_applied_observed: true },
+    },
   })
   expect(posts).toBe(1)
-  expect(gets).toBe(1)
-  expect(JSON.stringify(result)).not.toMatch(/SENTINEL|600010|Chennai|Synthetic Lane|Test Gate|address_updated|OPEN_STATUS/)
+  expect(gets).toBe(2)
+  expect(JSON.stringify(result)).not.toMatch(/SENTINEL|600010|Chennai|Synthetic Lane|Test Gate|Address Updated|OPEN_STATUS/)
 })
 
 it('fails closed in probe and runtime for unknown, empty, or invalid status even when read-back matches', async () => {
@@ -854,7 +883,7 @@ it('classifies status categories and diagnostics without leaking raw values', ()
     wire,
   )
   expect(shipment).toEqual({
-    awb_matches: true, address_matches: true, address_field_count: 4, extra_field_count: 1,
+    awb_matches: true, address_schema_matches: true, address_matches: true, address_field_count: 4, extra_field_count: 1,
     status_category: 'unrecognized', outcome_category: 'missing', has_updated_true: null,
     idempotency_key_matches: null, has_conflict: false, keyed_update_matches: false,
   })
@@ -877,4 +906,94 @@ it('keeps HTTP 200 accepted status unconfirmed even when the shipment already ma
   expect(await client.write('synthetic', authorize, budget(), async () => true)).toBe('unconfirmed')
   expect(await client.write('synthetic', authorize, budget(), async () => true)).toBe('deferred')
   expect(posts).toBe(1)
+})
+
+it.each([
+  'landmark', 'line1', 'city', 'pincode',
+] as const)('accepts a legitimate three-field baseline address missing %s without assuming which field is missing', async omitted => {
+  const wire = addressWire()
+  const partial: Record<string, unknown> = {
+    line1: '12 Synthetic Lane', landmark: 'Test Gate', city: 'Chennai', pincode: '600010',
+  }
+  delete partial[omitted]
+  const baselineInfo = describeBaselineAddress({ awb: wire.awb, address: partial }, wire)
+  expect(baselineInfo).toMatchObject({
+    address_present: true,
+    address_type: 'object',
+    present_field_count: 3,
+    missing_field_count: 1,
+    invalid_field_count: 0,
+    extra_field_count: 0,
+    completeness: 'partial_3_of_4',
+    known_fields_valid: true,
+    differs_from_expected: true,
+    eligible: true,
+  })
+  expect(baselineInfo.fields[omitted]).toEqual({ present: false, type: 'missing', valid: false })
+
+  const postedBodies: Record<string, unknown>[] = []
+  let gets = 0
+  const result = await probe(live, async (url, init) => {
+    const path = new URL(String(url)).pathname
+    if (path === '/v1/pincodes/600010') return Response.json({ pincode: '600010', serviceable: true })
+    if (path === '/v1/sandbox/ndr') {
+      return Response.json({ awb: 'synthetic', ndr_id: 'fixture', reason_code: 'ADDRESS_ISSUE', attempted_at: '2026-12-24T00:00:00Z' }, { status: 201 })
+    }
+    if (path === '/v1/ndr') {
+      return Response.json({ data: [{ awb: 'synthetic', ndr_id: 'fixture', reason_code: 'ADDRESS_ISSUE', attempted_at: '2026-12-24T00:00:00Z', brand: 'test', status: 'open' }], next_page: null })
+    }
+    if (path === '/v1/shipments/synthetic/address') {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      postedBodies.push(body)
+      return Response.json({ awb: 'synthetic', address: body, updated: true,
+        idempotency_key: new Headers(init?.headers).get('idempotency-key') })
+    }
+    gets++
+    return Response.json(gets === 1
+      ? { awb: 'synthetic', address: partial, status: 'open' }
+      : { awb: 'synthetic', address: postedBodies[0], status: 'open' })
+  }, createTmsReliability(), 'KEY_SENTINEL')
+
+  expect(postedBodies).toHaveLength(1)
+  expect(Object.keys(postedBodies[0]!).sort()).toEqual(['city', 'landmark', 'line1', 'pincode'])
+  expect(result).toMatchObject({
+    ok: true,
+    receipt_correlated: true,
+    shipment_matches: true,
+    baseline: { address_schema_matches: false },
+    baseline_address: { completeness: 'partial_3_of_4', eligible: true },
+    contract_discovery: { diagnostic_only: true },
+  })
+  expect(JSON.stringify(result)).not.toMatch(/KEY_SENTINEL|600010|Chennai|Synthetic Lane/u)
+})
+
+it.each([
+  ['missing address', {}, 'missing'],
+  ['null address', { address: null }, 'invalid'],
+  ['array address', { address: [] }, 'invalid'],
+  ['empty address object', { address: {} }, 'too_incomplete'],
+  ['two-field address', { address: { line1: 'Old', city: 'Chennai' } }, 'too_incomplete'],
+  ['empty line1 string', { address: { line1: '   ', city: 'Chennai', pincode: '600010' } }, 'invalid'],
+  ['non-string city', { address: { line1: 'Old', city: 42, pincode: '600010' } }, 'invalid'],
+  ['numeric pincode', { address: { line1: 'Old', city: 'Chennai', pincode: 600010 } }, 'invalid'],
+  ['invalid pincode string', { address: { line1: 'Old', city: 'Chennai', pincode: '000010' } }, 'invalid'],
+  ['control character in field', { address: { line1: 'Old\u0000St', city: 'Chennai', pincode: '600010' } }, 'invalid'],
+  ['extra unknown field', { address: { line1: 'Old', city: 'Chennai', pincode: '600010', SECRET_KEY_SENTINEL: 'VAL' } }, 'invalid'],
+  ['identical four-field address', { address: addressPayload() }, 'complete_4_of_4'],
+] as const)('rejects malformed or non-eligible baseline address: %s', (_, patch, completeness) => {
+  const wire = addressWire()
+  const info = describeBaselineAddress({ awb: wire.awb, ...patch }, wire)
+  expect(info.eligible).toBe(false)
+  expect(info.completeness).toBe(completeness)
+  expect(JSON.stringify(info)).not.toMatch(/SENTINEL|600010|Chennai|Testville|Old/u)
+})
+
+it('still rejects a three-field address in outgoing write and post-mutation verification', async () => {
+  const wire = addressWire()
+  const partial: Record<string, unknown> = addressPayload()
+  delete partial.landmark
+  expect(() => freezeAddress('fixture', { line: '12 St', city: 'Chennai', pin: '600010' }, 'id')).toThrow()
+  expect(snapshotMatches({ awb: wire.awb, address: partial }, wire)).toBe(false)
+  expect(describeAddressReceipt({ awb: wire.awb, address: partial, status: 'updated' }, wire, 200).receipt_kind)
+    .toBe('unconfirmed')
 })

@@ -16,8 +16,12 @@ dispute clarification, and evaluator opt-out synchronization. The exact live
 receipts for these three actions and address writes await provider evidence.
 Commit 13 adds optional Gemini scheduling clarification with offline (6/6)
 and live synthetic (2/2) verification (real-world accuracy remains
-unverified). Customer web chat, operations console and hosted deployment
-remain planned.
+unverified). Commit 14 closes a stale address confirmation path, adds hardened
+operator discovery for mutation evidence, records operator-observed
+synthetic sandbox probe findings (contract discovery only, not end-to-end
+evaluator acceptance) and leaves Phase 03 open pending runtime address-writer
+and delivery-evidence adapters and RTO semantics. Customer web chat,
+operations console and hosted deployment remain planned.
 
 ## 1. Design Objectives
 
@@ -127,13 +131,20 @@ Operator-run PIN discovery verified a matching string PIN and boolean
 `serviceable: true` with extra metadata. The decoder checks exact required
 fields and rejects explicit conflicts before ignoring harmless metadata.
 
-Two operator-run synthetic address probes received HTTP 200 for both POST and
-GET and observed the expected address on the correct shipment in the GET.
-Both left receipt correlation unresolved. The second also verified the POST's
-AWB and address, classified its status as unrecognized and found no keyed
-update in the GET. The synthetic writer accepts a sufficiently
-correlated keyed receipt or an explicit supported completion signal corroborated
-by an independent matching GET. Acknowledgment such as `accepted` is pending.
+Two earlier operator-run synthetic address probes (Commit 11) received HTTP 200 for both POST and
+GET and observed the expected address on the correct shipment in the GET,
+leaving receipt correlation unresolved. In the Commit 14 operator-run
+synthetic address probe (Node 24.24.0), PIN serviceability was verified, the
+baseline held `line1`, `city` and `pincode` (lacking `landmark`) and differed
+from the target, the mutation returned HTTP 200 with matching shipment
+identity, receipt and independent GET matched all four requested fields,
+lifecycle status remained `ndr`, exactly one new `address_updated` event
+appeared, `observed_address_transition` was `true` and no matching request
+identifier was observed (`ok: false`). These are contract discovery findings,
+not end-to-end evaluator acceptance. The synthetic writer accepts a
+sufficiently correlated keyed receipt or an explicit supported completion
+signal corroborated by an independent matching GET. Acknowledgment such as
+`accepted` is pending.
 
 An authenticated pre-write snapshot could show whether the target address was
 already present. A different baseline followed by a match supports an observed
@@ -151,7 +162,9 @@ guidance. Reconsideration before confirmation clears the proposal and keeps the
 chat collecting. Reconsideration during a confirmed action uses the existing
 review path. The return reason is `customer_refused_delivery`.
 
-Prepaid and return prompts require a localized, action-specific confirmation
+Switching from an address presentation to a recognized appointment request
+retires the address proposal under the turn lock. The address NDR policy
+still denies re-attempts. Prepaid and return prompts require a localized, action-specific confirmation
 with the current revision and a 15-minute expiry. Consuming the proposal and
 inserting its encrypted action are atomic. A timely consumption opens a
 separate 15-minute dispatch window. The marker rechecks the exact action lease,
@@ -176,9 +189,37 @@ An invalid required baseline defers before dispatch. An optional opt-out
 baseline can contribute evidence while local suppression and the POST stay
 available. Marked HTTP 401, 403 and 404 leave the outcome uncertain. A 429
 suppresses immediate read-back. Successful completion requires a known receipt
-or corroborated state change. The operator probes observed timeline growth
-without the exact prepaid or opt-out effect and could not obtain an RTO
-baseline. These outcomes remain unconfirmed.
+or corroborated state change. Earlier Commit 12 operator probes observed timeline growth without the exact
+prepaid or opt-out effect and could not obtain an RTO baseline. In the
+Commit 14 operator-run synthetic sandbox probes (Node 24.24.0), prepaid moved
+`payment_mode` from `cod` to `prepaid_pending` with one new
+`payment_link_sent` event and payment-link fields in receipt and read-back
+(payment initiation observed, completion unverified); RTO returned HTTP 200 on
+baseline/mutation/read-back with status changing from `ndr` to an unrecognized
+status and one new unrecognized event (exact semantics unverified); opt-out
+moved `opted_out` from boolean `false` to `true` in receipt and read-back
+with one new unrecognized timeline event. All four Commit 14 probes returned
+`ok: false` because current runtime completion adapters remain incomplete or
+unverified; these findings are not end-to-end evaluator acceptance.
+
+The operator probes compare fresh matching shipments before and after one
+mutation. Address discovery validates an existing 3-of-4 or 4-of-4 baseline
+separately via `describeBaselineAddress()` without assuming which field is
+missing, while keeping outgoing writes and post-mutation checks strictly
+four-field. Prepaid requires COD at baseline. The reports emit a separate
+`diagnostic_only: true` `contract_discovery` projection covering finite
+normalized status/outcome/payment-mode vocabularies, newly observed timeline
+events (via in-memory SHA-256 and two-pass canonical event-signature multiset
+diffs that preserve `null` counts when the baseline timeline is unavailable),
+known boolean opt-out/suppression fields, baseline-diffed return/payment/
+address categories, typed non-empty payment-link checks, receipt-only vs
+corroborated conversion flags, and separated exact request-key, same-field
+opaque receipt-ID and cross-field opaque receipt-ID match flags (excluding
+baseline envelope and timeline IDs). Diagnostic reads allow up to three bounded attempts on transient GET
+failures while auth failures, redirects, malformed responses, identity
+mismatches and 429 cooldowns stop immediately. Fixture and mutation POSTs stay
+single-attempt. The discovery projection has no role in evaluator authorization
+or settlement.
 
 ### Implemented read-only TMS boundary
 
@@ -613,7 +654,8 @@ The adapter makes one attempt for an eligible turn and caps it at 2.5 seconds,
 with 1.5 seconds reserved for the rest of the turn and a 400 ms minimum
 available call budget. It shares two in-flight slots, ten admissions per
 rolling minute and 120 per rolling day across evaluator tenants in a process.
-HTTP 429 uses `Retry-After` with a 30-second default and a one-second minimum.
+HTTP 429 uses `Retry-After` with a 30-second default, a one-second minimum
+and a one-day maximum.
 Authentication and unavailable-model errors cool down for one minute and
 5xx responses for five seconds. Admissions, cooldown and telemetry reset on
 restart and are independent across replicas. Counters report fixed
@@ -673,8 +715,10 @@ The following areas remain open for upcoming phases and deployment:
 
 - Long-term TMS idempotency-key retention and action-specific timeline
   correlation IDs for delayed restart reconciliation.
-- Provider opt-out completion evidence and phone-number change availability (not
-  currently represented as a supported TMS operation).
+- Runtime address-writer and delivery-evidence adapter wiring (prepaid
+  completion vs initiation, opt-out event semantics), RTO response semantics
+  (unrecognized status and event observed) and phone-number change availability
+  (not currently represented as a supported TMS operation).
 - Real-world customer conversation accuracy and sustained inference costs for
   Gemini (2/2 live synthetic cases verified; max 1359 ms, 237 total tokens).
 - Background job scheduling, external reminder delivery and operations console

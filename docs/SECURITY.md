@@ -241,3 +241,50 @@ quota applies across interactive and background calls. Background recovery
 moves expired marked prepaid, RTO and opt-outs to review. Marked authorization
 and routing errors preserve uncertainty. Probe diagnostics expose fixed redirect
 and quota categories and skip read-back during a provider cooldown.
+
+### Commit 14 · Probe evidence and stale confirmation
+
+Mutation probes require explicit operator approval and a fresh sandbox fixture
+with a matching NDR and shipment baseline. `describeBaselineAddress()` allows a
+legitimate 3-of-4 or 4-of-4 baseline with valid known field types and no extra
+fields to qualify for one synthetic diagnostic address write, without assuming
+which field is missing; outgoing address writes and post-mutation verification
+retain strict four-field matching. The probe classifies at most 256 timeline
+entries and emits only finite normalized categories, counts, known
+discriminator presence/types for new unknown events, and exact-match flags
+under `diagnostic_only: true`. Baseline statuses, typed non-empty payment-link
+evidence (`payment_link` non-empty string or `true`; URL fields non-empty
+string only), `payment_link_sent === true` and receipt-only `payment_mode`
+claims are separated from after/new-event-corroborated transitions. Missing,
+ambiguous, invalid or truncated baseline timelines preserve `null` diff counts
+and empty `baseline_recognized_events`. Recognized event-category flags use
+two-pass canonical event-signature multiset diffing so metadata-only edits on
+existing entries do not assert new actions. Exact `request_key` matches,
+same-field opaque receipt IDs and cross-field opaque receipt IDs are reported
+separately after excluding identifiers already present in baseline envelopes
+and baseline timeline entries. `projectProbeEvidence()` inspects all
+recognized timeline containers and event discriminator fields and blocks
+`rto_initiated`, ambiguous, invalid or truncated baselines before POST across
+all four probe kinds. The address probe checks nested
+`data`/`result`/`shipment` AWB mismatches before passing receipt or read-back
+snapshots into discovery comparison. Raw field values, unknown field names, free text,
+URLs, dates, timestamps, keys, addresses, PINs, AWBs and event text stay inside
+the process. Diagnostic GET reads reuse shared reliability with up to three
+bounded attempts for transient errors and immediate termination on auth
+failures, redirects, malformed responses, identity mismatches and 429
+cooldowns. Candidate observations have no role in runtime settlement. The probe
+does not replay fixture creation or mutation POSTs. Subsequent Commit 14
+operator-run synthetic probes (Node 24.24.0, sanitized findings only) observed
+expected transitions for address (3-of-4 baseline, four-field match,
+`address_updated` event, no matching request identifier), prepaid initiation
+(`cod` → `prepaid_pending`, `payment_link_sent`, link fields, completion
+unverified) and opt-out (`opted_out` `false` → `true`, one unrecognized
+event), plus an unrecognized RTO status/event transition; all four returned
+`ok: false` and remain discovery findings rather than runtime authorization.
+
+A recognized appointment request supersedes an active address proposal under
+the same tenant and conversation lock. Its old confirmation cannot create a
+write, and the address reason still forbids a re-attempt. Gemini HTTP 429
+cooldown is bounded to one day to keep an extreme header from disabling optional
+inference for the process lifetime. The deterministic reply remains available
+throughout the cooldown.

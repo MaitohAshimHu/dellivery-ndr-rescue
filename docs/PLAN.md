@@ -46,6 +46,22 @@ changes while inference is pending, STOP, deterministic confirmation and
 tenant isolation. Real-world customer conversation accuracy, outstanding TMS
 mutation evidence and hosted checks remain open.
 
+Commit 14 verifies T3–T7, T10–T11 and T13 locally with offline tests and
+synthetic PostgreSQL integration. The address-to-appointment regression
+verifies that the old address confirmation creates no action. T7 exercises
+local suppression, duplicate STOP, takeover and synthetic remote dispatch.
+The ops UI and reminder-scanner portion of T7 still requires Phase 04.
+Following independent AGY discovery review (GO FOR SYNTHETIC SANDBOX
+DISCOVERY), operator-run synthetic sandbox probes under Node 24.24.0 observed
+address transition (`address_updated`, no matching request ID), prepaid link
+initiation (`cod` → `prepaid_pending`, `payment_link_sent`, completion
+unverified), opt-out boolean transition (`false` → `true`, unrecognized event)
+and unrecognized RTO status/event change; all four returned `ok: false`.
+These are operator-observed contract findings, not end-to-end evaluator
+acceptance. Phase 03 remains open pending runtime address-writer and
+delivery-evidence adapters, RTO response semantics and hosted T14 acceptance.
+See the [Phase 03 evidence map](phases/03-agent.md#commit-14-acceptance).
+
 ## Acceptance tests
 
 | ID | Exercise | Pass condition |

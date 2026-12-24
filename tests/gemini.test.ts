@@ -203,6 +203,22 @@ describe('Gemini clarification boundary', () => {
     } finally { vi.useRealTimers() }
   })
 
+  it('recovers after a day when a provider cooldown would effectively disable inference', async () => {
+    vi.useFakeTimers()
+    try {
+      const request = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '9007199254740991' } }))
+        .mockImplementation(async () => response({ topic: 'slot' }))
+      const model = createGeminiInterpreter(config, request)!
+      expect(await model.suggest(eligibleHint(), budget())).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(86_399_999)
+      expect(await model.suggest(eligibleHint(), budget())).toBeUndefined()
+      expect(request).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(await model.suggest(eligibleHint(), budget())).toBe('slot')
+    } finally { vi.useRealTimers() }
+  })
+
   it('bounds concurrency and returns at the deadline even if the transport stalls', async () => {
     vi.useFakeTimers()
     try {

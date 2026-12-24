@@ -149,6 +149,8 @@ describe('phase3 delivery probes', () => {
       const paths: string[] = []
       const ndr = { awb, ndr_id: 'OPAQUE-NDR-SENTINEL', reason_code: reason, attempted_at: '2026-12-24T00:00:00Z' }
       let posted = false
+      let mutationKey: string | null = null
+      const event = { prepaid: 'payment_mode_changed', rto: 'rto_initiated', 'opt-out': 'opted_out' }[sample]
       const undisclosed = 'https://example.invalid/PAYMENT-SENTINEL'
       const request: typeof fetch = async (url, init) => {
         const { origin, pathname, searchParams } = new URL(String(url))
@@ -167,27 +169,32 @@ describe('phase3 delivery probes', () => {
         if (pathname.endsWith('/' + endpoint)) {
           expect(init?.method).toBe('POST')
           expect(init?.body).toBe(body)
-          expect(new Headers(init?.headers).get('idempotency-key')).toMatch(/^[a-f0-9-]{36}$/u)
+          mutationKey = new Headers(init?.headers).get('idempotency-key')
+          expect(mutationKey).toMatch(/^[a-f0-9-]{36}$/u)
           expect(posted).toBe(false)
           posted = true
           return Response.json({ awb, status: 'UNDOCUMENTED-SENTINEL', unknownFieldSentinel: undisclosed,
             data: { outcome: 'queued', unknownNestedField: undisclosed } })
         }
         expect(init?.method).toBe('GET')
-        return Response.json({ awb, payment_mode: posted && sample === 'prepaid' ? 'prepaid' : 'cod', extra: undisclosed })
+        return Response.json({ awb, payment_mode: posted && sample === 'prepaid' ? 'prepaid' : 'cod', extra: undisclosed,
+          timeline: [{ event: 'TIMELINE_SENTINEL' }, ...(posted ? [{ event, idempotency_key: mutationKey }] : [])] })
       }
       const result = await probe(['--sandbox', '--case', sample, '--allow-write'], request, createTmsReliability(), secret)
       expect(result).toMatchObject({ ok: false, offline: false, tenant_fixture_matches: true,
         classification: 'unconfirmed', missing: 'verified_exact_effect', receipt: {
           awb_matches: true, status: 'unrecognized', fields: { awb: 'string' }, additional_field_count: 2,
           pending: true, nested_fields: { data: { fields: { outcome: 'string' }, outcome: 'pending' } },
-        } })
+        }, payment_mode_transition: sample === 'prepaid' ? 'cod_to_prepaid' : null,
+        after_evidence: { timeline: { applied: 1, matching_key_applied: 1, unknown: 1 } },
+        timeline_evidence_delta: { applied_delta: 1, matching_key_applied_delta: 1 } })
       expect(paths).toEqual(['/v1/sandbox/ndr', '/v1/ndr', '/v1/shipments/' + awb,
         '/v1/shipments/' + awb + '/' + endpoint, '/v1/shipments/' + awb])
       expect(JSON.stringify(result)).not.toMatch(/SENTINEL|unknownField|unknownNestedField/u)
+      expect(JSON.stringify(result)).not.toContain(mutationKey)
     })
 
-  it.each(['different_ndr', 'different_baseline', 'baseline_500', 'lost_response', 'mutation_429'])('fences or observes %s without a replay', async mode => {
+  it.each(['different_ndr', 'different_baseline', 'baseline_500', 'baseline_already_returning', 'lost_response', 'mutation_429'])('fences or observes %s without a replay', async mode => {
     const calls: string[] = []
     const ndr = { awb, ndr_id: 'local-fixture', reason_code: 'CUSTOMER_REFUSED', attempted_at: '2026-12-24T00:00:00Z' }
     const request: typeof fetch = async (url, init) => {
@@ -201,12 +208,16 @@ describe('phase3 delivery probes', () => {
         throw Error('Synthetic lost response')
       }
       if (mode === 'baseline_500') return new Response('', { status: 500 })
-      return Response.json({ awb: mode === 'different_baseline' ? 'other-awb' : awb })
+      return Response.json({ awb: mode === 'different_baseline' ? 'other-awb' : awb,
+        status: mode === 'baseline_already_returning' ? 'rto_initiated' : 'open' })
     }
-    const result = await probe(['--sandbox', '--case', 'rto', '--allow-write'], request, createTmsReliability(), secret)
+    const result = await probe(['--sandbox', '--case', 'rto', '--allow-write'], request,
+      createTmsReliability({ sleep: async () => true }), secret)
     expect(result.ok).toBe(false)
     expect(calls.filter(path => path.endsWith('/rto'))).toHaveLength(mode === 'lost_response' || mode === 'mutation_429' ? 1 : 0)
-    expect(calls.filter(path => path.endsWith('/' + awb))).toHaveLength(mode === 'lost_response' ? 2 : mode === 'different_ndr' ? 0 : 1)
+    expect(calls.filter(path => path.endsWith('/' + awb))).toHaveLength(
+      mode === 'lost_response' ? 2 : mode === 'different_ndr' ? 0 : mode === 'baseline_500' ? 3 : 1,
+    )
     if (mode === 'mutation_429') expect(result).toMatchObject({ classification: 'unconfirmed',
       mutation_result: { rate_limit_source: 'upstream', retry_after_seconds: 20, redirected: false },
       after_result: { category: 'skipped_rate_limit' } })
@@ -223,5 +234,72 @@ describe('phase3 delivery probes', () => {
     const result = await probe(args, async () => { calls++; throw Error('Unexpected request') }, createTmsReliability(), secret)
     expect(result).toEqual({ ok: false, failure: 'options' })
     expect(calls).toBe(0)
+  })
+
+  it('recovers from transient GET failures on NDR lookup, baseline and read-back without replaying POSTs', async () => {
+    const ndr = { awb, ndr_id: 'fixture', reason_code: 'CUSTOMER_NOT_REACHABLE', attempted_at: '2026-12-24T00:00:00Z' }
+    let ndrCalls = 0
+    let getCalls = 0
+    let fixturePosts = 0
+    let mutationPosts = 0
+    const request: typeof fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname
+      if (path === '/v1/sandbox/ndr') {
+        fixturePosts++
+        return Response.json(ndr, { status: 201 })
+      }
+      if (path === '/v1/ndr') {
+        ndrCalls++
+        if (ndrCalls === 1) return new Response('', { status: 503 })
+        return Response.json({ data: [{ ...ndr, brand: 'synthetic', status: 'open' }], next_page: null })
+      }
+      if (init?.method === 'POST') {
+        mutationPosts++
+        return Response.json({ awb, status: 'opted_out' })
+      }
+      getCalls++
+      if (getCalls === 1 || getCalls === 3) return new Response('', { status: 500 })
+      return Response.json({ awb, status: 'open', opted_out: mutationPosts === 1,
+        timeline: mutationPosts === 1 ? [{ event: 'opted_out' }] : [] })
+    }
+    const result = await probe(['--sandbox', '--case', 'opt-out', '--allow-write'], request,
+      createTmsReliability({ sleep: async () => true }), secret)
+    expect(ndrCalls).toBe(2)
+    expect(getCalls).toBe(4)
+    expect(fixturePosts).toBe(1)
+    expect(mutationPosts).toBe(1)
+    expect(result).toMatchObject({
+      ok: false,
+      tenant_fixture_matches: true,
+      classification: 'unconfirmed',
+      after_result: { category: 'ok', http: 200 },
+      contract_discovery: { diagnostic_only: true, opt_out_signals: { suppression_observed: true } },
+    })
+  })
+
+  it.each([401, 403, 302, 429] as const)('stops immediately without retrying GET HTTP %i during probe lookup', async status => {
+    let ndrCalls = 0
+    let mutationPosts = 0
+    const ndr = { awb, ndr_id: 'fixture', reason_code: 'CUSTOMER_NOT_REACHABLE', attempted_at: '2026-12-24T00:00:00Z' }
+    const request: typeof fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname
+      if (path === '/v1/sandbox/ndr') return Response.json(ndr, { status: 201 })
+      if (path === '/v1/ndr') {
+        ndrCalls++
+        if (status === 302) return Response.redirect('https://example.invalid/redirect', 302)
+        return new Response('', { status, headers: status === 429 ? { 'Retry-After': '30' } : undefined })
+      }
+      if (init?.method === 'POST') mutationPosts++
+      return Response.json({ awb })
+    }
+    const result = await probe(['--sandbox', '--case', 'opt-out', '--allow-write'], request,
+      createTmsReliability({ sleep: async () => true }), secret)
+    expect(ndrCalls).toBe(1)
+    expect(mutationPosts).toBe(0)
+    expect(result).toMatchObject({
+      ok: false,
+      missing: 'matching_open_ndr',
+      lookup_category: status === 401 || status === 403 ? 'authentication' : status === 429 ? 'rate_limit' : 'unavailable',
+    })
   })
 })
