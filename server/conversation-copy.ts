@@ -33,10 +33,10 @@ const openings: Record<OpeningReason, Record<Language, string>> = {
     ta: 'இந்த டெலிவரியை ஏற்க விரும்புகிறீர்களா அல்லது மறுக்க விரும்புகிறீர்களா?',
   },
   COD_NOT_READY: {
-    en: 'Would you prefer to ask about prepaid payment or choose a new delivery date and slot?',
-    hinglish: 'Prepaid ke baare mein poochhna chahenge ya delivery ki nayi date aur slot chunenge?',
-    hi: 'क्या आप प्रीपेड भुगतान के बारे में पूछना चाहते हैं या डिलीवरी की नई तारीख और समय चुनेंगे?',
-    ta: 'முன்பணம் செலுத்துவது பற்றித் தெரிந்துகொள்ள வேண்டுமா அல்லது புதிய டெலிவரி தேதியையும் நேரத்தையும் தேர்ந்தெடுக்க வேண்டுமா?',
+    en: 'Would you like to switch to prepaid or choose a new delivery date and slot?',
+    hinglish: 'Prepaid mein badalna chahenge ya delivery ki nayi date aur slot chunenge?',
+    hi: 'क्या आप भुगतान प्रीपेड में बदलना चाहते हैं या डिलीवरी की नई तारीख और समय चुनेंगे?',
+    ta: 'கட்டண முறையை முன்பணம் செலுத்தும் முறைக்கு மாற்ற வேண்டுமா, அல்லது புதிய டெலிவரி தேதியையும் நேரத்தையும் தேர்ந்தெடுக்க வேண்டுமா?',
   },
 }
 

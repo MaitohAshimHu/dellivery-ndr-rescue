@@ -132,3 +132,40 @@ independent matching read-back. HTTP 200 `accepted` remains pending. Unknown
 receipts and an observed matching state remain unconfirmed without replay.
 A future authenticated before-and-after comparison can help establish a
 state change. It cannot attribute that change when another writer can act.
+
+
+### Commit 12 · Confirmed prepaid and return requests, remote opt-out
+
+Prepaid and return commands name a proposal revision and action. A single
+localized dispute question survives restarts and language changes. Acceptance
+before confirmation returns the conversation to collection with seller guidance. Reconsideration during a confirmed action uses review. Migration
+009 adds a dedicated wire flag and receipt reference for confirmed prepaid and
+return actions. Legacy, re-attempt and address rows retain their authorization and
+marker rules. The evaluator can submit the documented requests once after the
+marker. Synthetic tests can supply explicit completion evidence. Live success
+requires a provider contract for the exact effect, so a generic 2xx or unfamiliar
+receipt stays in review.
+
+STOP retains the existing local suppression transaction and shipment-level
+deduplication. A separate post-commit attempt and an opt-out-only scan share
+the existing action leases and PostgreSQL quota. A grant from another
+conversation may authorize that tenant's opt-out. The immutable shipment target
+does not change. Only outstanding work without a dispatch marker can be sent
+after restart. Marked, inconclusive writes require reconciliation.
+
+
+#### Commit 12 acceptance corrections
+
+Proposal expiry controls consumption. A separate 15-minute dispatch window
+starts at consumption. A marked request can settle under its original lease
+after proposal expiry. Required baseline failures defer before marking.
+Marked authentication and routing failures remain uncertain. The opt-out
+worker skips corrupt grants, gives each target its own deadline, and runs a
+separate recovery pass for expired marked actions.
+
+Only the operator ran the live probes. The prepaid and opt-out fixtures
+showed matching identity and one additional timeline row with no observed
+target state transition. The RTO probe stopped on a baseline HTTP 500 before
+dispatch. Keep the three receipt contracts unverified. Report the fixed
+payment-mode category, redirect flag and quota data in diagnostics, and skip
+read-back during upstream cooldown.

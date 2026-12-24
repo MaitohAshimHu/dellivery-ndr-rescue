@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { proposal } from '../../shared/contracts.ts'
 import { allowsReattempt } from '../ndr-policy.ts'
 import { deliveryWindow } from '../window.ts'
+import { deliveryActionAllowed, freezeDeliveryAction, type ConfirmedDeliveryAction } from '../tms/delivery-actions.ts'
 import { freezeAddress } from '../tms/address.ts'
 import { freezeReattempt } from '../tms/reattempt.ts'
 import { isValidShipmentAwb } from '../tms/request-values.ts'
@@ -185,6 +186,7 @@ interface Confirmation {
   pinCheck?: PinCheck
   shipmentReattempt?: true
   addressIdentity?: string
+  deliveryAction?: ConfirmedDeliveryAction
 }
 
 async function expireProposal(client: PoolClient, row: Conversation, saved: Saved) {
@@ -213,6 +215,8 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       !allowsReattempt(row.reasonCode) || row.ndrStatus?.toLowerCase() !== 'open')) return null
     if (input.addressIdentity !== undefined && (!input.addressIdentity || ref.scope !== 'evaluator' || saved.kind !== 'address_update' ||
       !row.identified || row.reasonCode !== 'ADDRESS_ISSUE' || row.ndrStatus?.toLowerCase() !== 'open')) return null
+    if (input.deliveryAction && (ref.scope !== 'evaluator' || saved.kind !== input.deliveryAction ||
+      !deliveryActionAllowed(input.deliveryAction, row.reasonCode) || row.ndrStatus?.toLowerCase() !== 'open')) return null
     if (saved.status === 'consumed') {
       if (input.addressIdentity !== undefined) {
         const value = decode(store, row, saved)
@@ -221,8 +225,8 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       const existing = await client.query<{ action_id: string }>(
         `SELECT action_id FROM actions
         WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3 AND (NOT $4 OR payload_version=1)
-          AND address_wire=$5`,
-        [row.tenant, row.id, input.proposal, input.shipmentReattempt === true, input.addressIdentity !== undefined],
+          AND address_wire=$5 AND delivery_wire=$6`,
+        [row.tenant, row.id, input.proposal, input.shipmentReattempt === true, input.addressIdentity !== undefined, input.deliveryAction !== undefined],
       )
       return existing.rows[0]?.action_id ?? null
     }
@@ -233,7 +237,7 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       saved.status !== 'presented'
     )
       return null
-    if (input.shipmentReattempt && row.reasonCode === 'COD_NOT_READY' && (await client.query(
+    if ((input.deliveryAction || (input.shipmentReattempt && row.reasonCode === 'COD_NOT_READY')) && (await client.query(
       `SELECT 1 FROM actions WHERE tenant_id=$1 AND ndr_id=$2
         AND kind<>'opt_out' AND state IN ('pending','processing','uncertain','blocked') LIMIT 1`, [row.tenant, row.ndr],
     )).rowCount) return null
@@ -270,13 +274,15 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     const awb = shipment.rows[0]!.awb
     const versioned = input.shipmentReattempt === true && parsed.data.kind === 'reattempt' && ref.scope === 'evaluator'
     const addressWire = !!input.addressIdentity && parsed.data.kind === 'address_update'
-    if ((versioned || addressWire) && !isValidShipmentAwb(awb)) return null
+    if ((versioned || addressWire || input.deliveryAction) && !isValidShipmentAwb(awb)) return null
     let frozen = JSON.stringify({ awb, ...parsed.data })
     if (addressWire && parsed.data.kind === 'address_update') {
       const { line, landmark, city, pin } = parsed.data
       frozen = freezeAddress(awb, { line, landmark, city, pin }, input.addressIdentity!)
     } else if (versioned && parsed.data.kind === 'reattempt') {
       frozen = freezeReattempt(awb, parsed.data.date, parsed.data.slot)
+    } else if (input.deliveryAction) {
+      frozen = freezeDeliveryAction(input.deliveryAction, awb)
     }
     const payload = store.config.seal(
       'action',
@@ -284,16 +290,17 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       frozen,
     )
     const consumed = await client.query(
-      `UPDATE proposals SET status='consumed',consumed_at=clock_timestamp()
+      `WITH decision AS MATERIALIZED (SELECT clock_timestamp() AS at)
+      UPDATE proposals SET status='consumed',consumed_at=decision.at FROM decision
       WHERE tenant_id=$1 AND conversation_id=$2 AND version=$3 AND status='presented'
-        AND (expires_at IS NULL OR expires_at>clock_timestamp())`,
+        AND (expires_at IS NULL OR expires_at>decision.at)`,
       [row.tenant, row.id, saved.version],
     )
     if (!consumed.rowCount) return expireProposal(client, row, saved)
     await client.query(
       `INSERT INTO actions
-      (action_id,tenant_id,ndr_id,conversation_id,proposal_version,kind,idempotency_key,payload_ciphertext,expected_version,payload_version${addressWire ? ',address_wire' : ''})
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint+1,$10${addressWire ? ',true' : ''})`,
+      (action_id,tenant_id,ndr_id,conversation_id,proposal_version,kind,idempotency_key,payload_ciphertext,expected_version,payload_version${addressWire ? ',address_wire' : ''}${input.deliveryAction ? ',delivery_wire' : ''})
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint+1,$10${addressWire || input.deliveryAction ? ',true' : ''})`,
       [action, row.tenant, row.ndr, row.id, saved.version, saved.kind, randomUUID(), payload, row.version, versioned ? 1 : 0],
     )
     await client.query(

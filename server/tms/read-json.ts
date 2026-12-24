@@ -1,3 +1,4 @@
+import type { DeliveryAction } from './delivery-actions.ts'
 import { retryAfterSeconds } from './request-values.ts'
 
 // Local decoded body budget: 50 records at 32 KiB each plus 448 KiB of headroom.
@@ -157,4 +158,12 @@ export function postAddressJson(request: typeof fetch, key: string, wire: Reatte
   options: ReadAttemptOptions) {
   return postSandboxJson(request, key, '/v1/shipments/' + encodeURIComponent(wire.awb) + '/address', wire,
     timeout, { ...options, readBody: true, acceptsStatus: status => status >= 200 && status < 300 })
+}
+
+const deliveryPaths: Record<DeliveryAction, string> = { prepaid: 'payment-mode', rto: 'rto', opt_out: 'opt-out' }
+
+export function postDeliveryJson(request: typeof fetch, key: string, kind: DeliveryAction, wire: ReattemptWire,
+  timeout: number, options: ReadAttemptOptions) {
+  return postSandboxJson(request, key, '/v1/shipments/' + encodeURIComponent(wire.awb) + '/' + deliveryPaths[kind],
+    wire, timeout, { ...options, readBody: true, acceptsStatus: status => status >= 200 && status < 300 })
 }

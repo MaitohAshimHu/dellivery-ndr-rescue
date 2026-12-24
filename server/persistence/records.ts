@@ -194,15 +194,15 @@ export async function invalidateProposal(client: PoolClient, row: Conversation) 
   if (result.rowCount) await event(client, row, 'proposal_superseded', 'system', row.proposal)
 }
 
-export async function cancelUndispatchedReattempt(client: PoolClient, row: Conversation) {
+export async function cancelUndispatchedDeliveryChanges(client: PoolClient, row: Conversation) {
   // v0 pending rows must enter processing before cancellation under guard_action.
   await client.query(`UPDATE actions SET state='processing',lease_token=gen_random_uuid(),
     lease_expires_at=clock_timestamp()+interval '1 second' WHERE tenant_id=$1 AND conversation_id=$2
-    AND address_wire AND state='pending' AND dispatch_started_at IS NULL`, [row.tenant, row.id])
+    AND (address_wire OR delivery_wire) AND state='pending' AND dispatch_started_at IS NULL`, [row.tenant, row.id])
   const cancelled = await client.query<{ action_id: string; proposal_version: number }>(
     `UPDATE actions SET state='failed',outcome_code='cancelled',lease_token=NULL,lease_expires_at=NULL,
       updated_at=clock_timestamp(),completed_at=clock_timestamp() WHERE tenant_id=$1 AND conversation_id=$2
-        AND (payload_version=1 OR address_wire) AND state IN ('pending','processing') AND dispatch_started_at IS NULL
+        AND (payload_version=1 OR address_wire OR delivery_wire) AND state IN ('pending','processing') AND dispatch_started_at IS NULL
       RETURNING action_id,proposal_version`, [row.tenant, row.id],
   )
   for (const action of cancelled.rows) await event(client, row, 'action_cancelled', 'system', action.proposal_version, action.action_id)
@@ -223,7 +223,7 @@ export async function close(
     updated_at=clock_timestamp(),version=version+1 WHERE tenant_id=$1 AND conversation_id=$2`,
     [row.tenant, row.id, reason === 'resolved' || reason === 'rto' ? 'resolved' : 'closed', reason],
   )
-  if (reason === 'stop' || reason === 'closed') await cancelUndispatchedReattempt(client, row)
+  if (reason === 'stop' || reason === 'closed') await cancelUndispatchedDeliveryChanges(client, row)
   await client.query(
     `UPDATE messages m SET purge_after=c.closed_at+$3 * interval '24 hours'
     FROM conversations c WHERE m.tenant_id=$1 AND m.conversation_id=$2

@@ -1,7 +1,7 @@
 # System Architecture
 
-**Status:** Local preview, multilingual evaluator hooks, sandbox re-attempts, evaluator PIN checks and synthetic address write-back implemented
-**Last updated:** 24 December 2026
+**Status:** Local preview, multilingual evaluator hooks, sandbox re-attempts, evaluator PIN checks, synthetic address write-back and guarded delivery mutations implemented
+**Last updated:** 25 December 2026
 
 The local preview serves the UI, health and delivery scheduling endpoints.
 Behind `EVAL_ENABLED=true`, both evaluator hooks share one deterministic
@@ -10,8 +10,11 @@ expands the confirmed re-attempt reason policy through migration 007. All 455 of
 20 openings and localized receipts in four languages. Live verification of the
 expanded policy is pending. The Phase 02 operator-run sandbox checks verified
 unreachable re-attempt acknowledgement, immediate identical-key replay and
-two-tenant isolation. Commit 11 adds local address correction with fake transport. Customer web chat, prepaid, RTO, remote opt-out, Gemini
-runtime integration, the operations console and hosted deployment remain planned.
+two-tenant isolation. Commit 11 adds local address correction with synthetic
+transport. Commit 12 adds confirmed prepaid conversion and returns, one-time
+dispute clarification, and evaluator opt-out synchronization. The exact live
+receipts for these three actions and address writes await provider evidence.
+Customer web chat, Gemini, operations console and hosted deployment remain planned.
 
 ## 1. Design Objectives
 
@@ -61,7 +64,7 @@ flowchart TD
 | Intent and language | Classify bounded customer text and render reviewed templates | Deterministic. Gemini runtime integration is planned. |
 | Business Rules | Validate proposed actions and customer confirmations | Implemented (IST window, proposals, confirmation) |
 | TMS Integration | Retrieve shipment information and execute authorized updates | Implemented (re-attempt write-back & immediate replay sandbox-verified) |
-| PostgreSQL | Persist application state, shipment events and operational records | Migrations `001`–`008` verified on isolated PostgreSQL. |
+| PostgreSQL | Persist application state, shipment events and operational records | Migrations `001`–`009` verified on isolated PostgreSQL. |
 | Operations Console | Monitor conversations, manage interventions and display metrics | Planned (Phase 04) |
 
 ### Local address correction
@@ -135,6 +138,44 @@ state transition. Concurrent updates can still obscure causation, so this would
 need a completion signal or mutation-specific provider evidence before enabling
 evaluator writes.
 
+
+### Confirmed prepaid conversion, returns and opt-out
+
+The shared conversation service offers COD rescheduling or prepaid conversion.
+A refusal can present a return to sender. A dispute sets a durable clarification
+flag in the same transaction as the question. Persistent doubt gets seller
+guidance. Reconsideration before confirmation clears the proposal and keeps the
+chat collecting. Reconsideration during a confirmed action uses the existing
+review path. The return reason is `customer_refused_delivery`.
+
+Prepaid and return prompts require a localized, action-specific confirmation
+with the current revision and a 15-minute expiry. Consuming the proposal and
+inserting its encrypted action are atomic. A timely consumption opens a
+separate 15-minute dispatch window. The marker rechecks the exact action lease,
+current proposal, authorized NDR reason, matching shipment and valid grant after
+quota. Settlement uses the active lease, authorization and proposal binding,
+including when the original proposal expires during the request. A verified
+return closes as `rto`. A matching repeated command can return its stored
+customer receipt. Pending and processing actions return a status prompt.
+Uncertain and blocked actions return review guidance.
+
+STOP commits local suppression and one immutable shipment-level opt-out before
+a provider request. Authorized STOP is available after legitimate closure.
+Normal closed-chat access is limited to stored receipts. Only opt-out can use an
+alternate valid grant from the same tenant. A bounded selection skips corrupt
+grants and leaves the NDR and AWB bound to the action. Startup installs one
+timer per evaluator process. Dispatch scans only eligible opt-outs, budgets each
+target independently, and uses background quota. A separate database-only
+maintenance pass settles expired marked prepaid, RTO and opt-out leases to
+`uncertain` without a transport request.
+
+An invalid required baseline defers before dispatch. An optional opt-out
+baseline can contribute evidence while local suppression and the POST stay
+available. Marked HTTP 401, 403 and 404 leave the outcome uncertain. A 429
+suppresses immediate read-back. Successful completion requires a known receipt
+or corroborated state change. The operator probes observed timeline growth
+without the exact prepaid or opt-out effect and could not obtain an RTO
+baseline. These outcomes remain unconfirmed.
 
 ### Implemented read-only TMS boundary
 
@@ -605,7 +646,7 @@ The following areas remain open for upcoming phases and deployment:
 
 - Long-term TMS idempotency-key retention and action-specific timeline
   correlation IDs for delayed restart reconciliation.
-- Provider opt-out endpoint semantics and phone-number change availability (not
+- Provider opt-out completion evidence and phone-number change availability (not
   currently represented as a supported TMS operation).
 - Gemini model selection, prompt sanitization verification and inference costs
   (Phase 03).

@@ -3,6 +3,10 @@ import type { PoolClient } from 'pg'
 import { addressCopy } from '../address.ts'
 import { addressDispatchMarginMs } from '../tms/reliability.ts'
 import { addressFinalizationMs, decodeAddress } from '../tms/address.ts'
+import { deliveryCompletion, deliveryCopy } from '../delivery-copy.ts'
+import { decodeDeliveryAction, deliveryDispatchMarginMs, deliveryFinalizationMs, type ConfirmedDeliveryAction,
+  type DeliveryAction } from '../tms/delivery-actions.ts'
+import { isValidApiKey, isValidShipmentAwb } from '../tms/request-values.ts'
 import { responseCopy } from '../conversation-copy.ts'
 import { checkBudget, remainingMs } from '../db.ts'
 import { recoverCredential } from './conversations.ts'
@@ -15,6 +19,7 @@ interface Claim extends Tenant {
   action: string
   lease: string
   credentialConversationId: string | null
+  deliveryKind?: DeliveryAction
 }
 
 interface Action {
@@ -32,6 +37,9 @@ interface Action {
   payload_ciphertext: Buffer
   attempt_count: number
   address_wire: boolean
+  delivery_wire: boolean
+  shipment_ref: Buffer | null
+  suppression_id: string | null
   payload_version: number
 }
 
@@ -43,14 +51,17 @@ type Outcome =
   | 'lease_expired'
   | { retry: 'verified_safe'; delayMs: number }
 
-export async function claimAction(store: Store, tenant: Tenant, target?: { id: string; action: string; kind?: 'address_update' }): Promise<Claim | null> {
+type ClaimTarget = { id: string; action: string; kind?: 'address_update' | ConfirmedDeliveryAction }
+  | { action: string; kind: 'opt_out'; id?: never }
+
+export async function claimAction(store: Store, tenant: Tenant, target?: ClaimTarget): Promise<Claim | null> {
   const lease = randomUUID()
   // A queue-only statement never waits for the lifecycle locks while holding a queue lock.
   const result = await inTransaction(store.pool, client => client.query<{ action_id: string; grant_id: string | null; state: string }>(
     `WITH available AS (
       SELECT conversation_id FROM conversations WHERE tenant_id=$1 AND scope='evaluator'
         AND revoked_at IS NULL AND credential_expires_at>clock_timestamp()
-        AND credential_ciphertext IS NOT NULL
+        AND credential_ciphertext IS NOT NULL AND ($6<>'opt_out' OR NOT opt_out_grant_invalid)
       ORDER BY credential_expires_at DESC,conversation_id LIMIT 1
     ), candidate AS (
       SELECT action_id, state='processing' AS expired,
@@ -59,9 +70,11 @@ export async function claimAction(store: Store, tenant: Tenant, target?: { id: s
              ELSE conversation_id END AS grant_id
       FROM actions JOIN tenants USING (tenant_id)
       WHERE tenant_id=$1 AND scope=$2 AND disabled_at IS NULL AND
-        (($4::uuid IS NULL AND payload_version=0 AND NOT address_wire) OR
-         ($6 AND action_id=$4 AND conversation_id=$5 AND kind='address_update' AND address_wire AND scope='evaluator') OR
-         (NOT $6 AND action_id=$4 AND conversation_id=$5 AND kind='reattempt' AND payload_version=1 AND scope='evaluator')) AND
+        (($4::uuid IS NULL AND payload_version=0 AND NOT address_wire AND NOT delivery_wire) OR
+         (action_id=$4 AND scope='evaluator' AND kind=$6 AND (
+           (kind='opt_out' AND attempt_count=0) OR (conversation_id=$5 AND (
+            (kind='address_update' AND address_wire) OR (kind='reattempt' AND payload_version=1) OR
+            (kind IN ('prepaid','rto') AND delivery_wire AND attempt_count=0)))))) AND
         ((state='pending' AND next_retry_at<=clock_timestamp()) OR
          (state='blocked' AND block_reason='authorization_required' AND kind='opt_out' AND EXISTS(SELECT FROM available)) OR
          (state='processing' AND lease_expires_at<=clock_timestamp() AND dispatch_started_at IS NULL))
@@ -72,7 +85,7 @@ export async function claimAction(store: Store, tenant: Tenant, target?: { id: s
       block_reason=CASE WHEN exhausted THEN 'lease_limit' END,
       updated_at=clock_timestamp(),state=CASE WHEN exhausted THEN 'blocked' ELSE 'processing' END FROM candidate
       WHERE a.action_id=candidate.action_id RETURNING a.action_id,candidate.grant_id,a.state`,
-    [tenant.tenant, tenant.scope, lease, target?.action ?? null, target?.id ?? null, target?.kind === 'address_update'],
+    [tenant.tenant, tenant.scope, lease, target?.action ?? null, target?.id ?? null, target?.kind ?? 'reattempt'],
   ), store.budget)
   const row = result.rows[0]
   if (row?.state !== 'processing') return null
@@ -82,6 +95,7 @@ export async function claimAction(store: Store, tenant: Tenant, target?: { id: s
     action: row.action_id,
     credentialConversationId: row.grant_id,
     lease,
+    ...(target?.kind && target.kind !== 'address_update' ? { deliveryKind: target.kind } : {}),
   }
   if (tenant.scope === 'evaluator' && !row.grant_id) {
     // Park before asking the worker to obtain quota for a missing grant.
@@ -144,6 +158,9 @@ async function transition(
   if (item.address_wire && conversation && mayReply) {
     mayReply = await addressMatches(client, store, conversation, item)
   }
+  if (item.delivery_wire && conversation && mayReply && state === 'succeeded') {
+    mayReply = !!await deliveryTarget(client, store, tenant, item, conversation, 'receipt')
+  }
   let resultSequence: string | null = null
   if (versioned && state === 'succeeded' && conversation && mayReply && item.proposal_version !== null) {
     const { date, slot } = decodeReattempt(store.config.open('action', [tenant.tenant, item.action_id, item.kind], item.payload_ciphertext))
@@ -157,12 +174,19 @@ async function transition(
     await append(client, store.config, conversation, 'assistant', addressCopy(conversation.language).confirmed, item.proposal_version)
     await event(client, conversation, 'message_saved', 'assistant', item.proposal_version, item.action_id)
   }
+  let deliverySequence: string | null = null
+  if (item.delivery_wire && state === 'succeeded' && conversation && mayReply && item.proposal_version !== null &&
+    (item.kind === 'prepaid' || item.kind === 'rto')) {
+    deliverySequence = conversation.sequence
+    await append(client, store.config, conversation, 'assistant', deliveryCompletion(conversation.language, item.kind), item.proposal_version)
+    await event(client, conversation, 'message_saved', 'assistant', item.proposal_version, item.action_id)
+  }
   const result = await client.query(
     `UPDATE actions SET state=$3,outcome_code=$4,updated_at=clock_timestamp(),
     next_retry_at=clock_timestamp()+$5 * interval '1 millisecond',
     dispatch_started_at=CASE WHEN $3='pending' THEN NULL ELSE dispatch_started_at END,
     completed_at=CASE WHEN $3 IN ('failed','succeeded') THEN clock_timestamp() END,
-    lease_token=NULL,lease_expires_at=NULL,result_message_seq=$9,address_receipt=$10
+    lease_token=NULL,lease_expires_at=NULL,result_message_seq=$9,address_receipt=$10,delivery_receipt=$11
     WHERE tenant_id=$1 AND action_id=$2 AND (
       (state='processing' AND lease_token=$6 AND lease_expires_at>clock_timestamp()) OR
       ($7 AND state='processing' AND lease_expires_at<=clock_timestamp() AND dispatch_started_at IS NOT NULL) OR
@@ -176,11 +200,11 @@ async function transition(
       typeof source === 'object' ? source.lease : null,
       source === 'expired',
       source === 'reconciliation',
-      resultSequence, addressSequence,
+      resultSequence, addressSequence, deliverySequence,
     ],
   )
   if (!result.rowCount) {
-    if (resultSequence || addressSequence) throw Error('Action outcome changed')
+    if (resultSequence || addressSequence || deliverySequence) throw Error('Action outcome changed')
     return false
   }
   const row = { tenant: tenant.tenant, ndr: item.ndr_id, id: item.conversation_id }
@@ -192,7 +216,7 @@ async function transition(
   }
   if (!conversation || conversation.closed || item.kind === 'opt_out') return true
   if (conversation.state === 'needs_review' && !conversation.actionVersion) return true
-  if (item.address_wire && !mayReply) {
+  if ((item.address_wire || item.delivery_wire) && !mayReply) {
     if (conversation.owner === 'bot' && conversation.state === 'action_pending')
       await client.query(`UPDATE conversations SET state='needs_review',action_version=NULL,version=version+1
         WHERE tenant_id=$1 AND conversation_id=$2`, [tenant.tenant, conversation.id])
@@ -206,7 +230,7 @@ async function transition(
       `UPDATE conversations SET state=$3,updated_at=clock_timestamp(),version=version+1,
         action_version=CASE WHEN $4 THEN NULL ELSE action_version END
       WHERE tenant_id=$1 AND conversation_id=$2`,
-      [tenant.tenant, conversation.id, state === 'uncertain' ? 'needs_review' : 'collecting', item.address_wire && state === 'failed'],
+      [tenant.tenant, conversation.id, state === 'uncertain' ? 'needs_review' : 'collecting', (item.address_wire || item.delivery_wire) && state === 'failed'],
     )
   }
   return true
@@ -249,7 +273,7 @@ export function blockReattempt(store: Store, claim: Claim, reason: 'authorizatio
 // The returned request may be dispatched only once, after COMMIT.
 export function authorizeDispatch(store: Store, claim: Claim, addressKey?: string) {
   return withAction(store, claim, claim.action, async (client, item, row) => {
-    if (item.state !== 'processing' || item.dispatch_started_at) return null
+    if (item.state !== 'processing' || item.dispatch_started_at || claim.deliveryKind || item.delivery_wire) return null
     if (item.kind === 'opt_out' && claim.scope === 'evaluator') {
       // The tenant is the durable grant lookup boundary. The shipment FK never
       // points at a different shipment just to borrow its grant.
@@ -355,7 +379,8 @@ export function recordOutcome(
 ) {
   return withAction(store, claim, claim.action, async (client, item, row) => {
     if (!item.dispatch_started_at || item.state !== 'processing') return false
-    if (item.address_wire && typeof outcome === 'object') return false
+    if ((item.address_wire || item.delivery_wire || claim.deliveryKind) && typeof outcome === 'object') return false
+    if (item.delivery_wire && item.kind !== claim.deliveryKind) return false
     if (item.payload_version === 1 && (outcome === 'confirmed' || typeof outcome === 'object')) return false
     return transition(client, store, claim, item, row, claim, outcome)
   })
@@ -368,11 +393,16 @@ export async function recoverActions(store: Store, tenant: Tenant) {
       AND dispatch_started_at IS NOT NULL ORDER BY lease_expires_at LIMIT 50`,
     [tenant.tenant, tenant.scope],
   )
-  for (const item of result.rows) {
-    await withAction(store, tenant, item.action_id, (client, action, row) =>
-      transition(client, store, tenant, action, row, 'expired', 'lease_expired'),
-    )
-  }
+  for (const item of result.rows) await expireMarkedAction(store, tenant, item.action_id)
+}
+
+function expireMarkedAction(store: Store, tenant: Tenant, action: string, kind?: DeliveryAction) {
+  return withAction(store, tenant, action, (client, item, row) => {
+    if (item.state !== 'processing' || !item.dispatch_started_at || !item.lease_expires_at ||
+      (kind !== undefined && (item.kind !== kind || (kind !== 'opt_out' && !item.delivery_wire))))
+      return Promise.resolve(false)
+    return transition(client, store, tenant, item, row, 'expired', 'lease_expired')
+  })
 }
 
 export function recoverReattempt(store: Store, ref: Ref, action: string) {
@@ -555,7 +585,7 @@ export function listReattemptRecovery(store: Store) {
 // Only authoritative remote evidence may resolve an uncertain dispatch.
 export function reconcile(store: Store, tenant: Tenant, action: string, evidence: 'confirmed' | 'rejected', attempt?: number) {
   return withAction(store, tenant, action, async (client, item, row) => {
-    if (item.address_wire) return false
+    if (item.address_wire || item.delivery_wire) return false
     if (item.payload_version === 1 && item.attempt_count !== attempt) return false
     return transition(client, store, tenant, item, row, 'reconciliation', evidence)
   })
@@ -619,12 +649,13 @@ export function recoverAddress(store: Store, ref: Ref, action: string) {
   })
 }
 
-export function deferAddress(store: Store, claim: Claim, reason: PreDispatchDeferral = 'dispatch_deferred',
+export function deferUnmarkedWireAction(store: Store, claim: Claim, reason: PreDispatchDeferral = 'dispatch_deferred',
   retryAfterSeconds?: number) {
   if (!Object.hasOwn(preDispatchEvents, reason)) throw Error('Invalid deferral reason')
   const delay = deferralDelayMs(reason, retryAfterSeconds)
   return withAction(store, claim, claim.action, async (client, item) => {
-    if (!item.address_wire || item.dispatch_started_at) return
+    if (!(item.address_wire || (claim.deliveryKind && item.kind === claim.deliveryKind &&
+      (item.delivery_wire || item.kind === 'opt_out'))) || item.dispatch_started_at) return
     // v0 guard_action requires retry_safe. The timeline records the actual pre-dispatch cause.
     const result = await client.query(`UPDATE actions SET state='pending',outcome_code='retry_safe',lease_token=NULL,
       lease_expires_at=NULL,next_retry_at=statement_timestamp()+$4 * interval '1 millisecond',updated_at=statement_timestamp()
@@ -633,4 +664,168 @@ export function deferAddress(store: Store, claim: Claim, reason: PreDispatchDefe
     if (result.rowCount) await event(client, { tenant: claim.tenant, ndr: item.ndr_id, id: item.conversation_id },
       preDispatchEvents[reason], 'system', item.proposal_version, item.action_id)
   })
+}
+
+
+export const deferAddress = deferUnmarkedWireAction
+
+export function blockUnmarkedDelivery(store: Store, claim: Claim) {
+  return withAction(store, claim, claim.action, (client, item) => {
+    if (!item.delivery_wire || item.kind !== claim.deliveryKind || item.state !== 'processing' || item.dispatch_started_at)
+      return Promise.resolve(false)
+    return blockRow(client, claim, item, 'review')
+  })
+}
+
+async function deliveryTarget(client: PoolClient, store: Store, tenant: Tenant, item: Action,
+  row: Conversation | null, stage: 'action_pending' | 'receipt' = 'action_pending') {
+  if (tenant.scope !== 'evaluator' || (item.kind !== 'prepaid' && item.kind !== 'rto' && item.kind !== 'opt_out')) return null
+  const shipment = (await client.query<{ awb: string }>(
+    `SELECT n.awb FROM ndr_events n WHERE n.tenant_id=$1 AND n.ndr_id=$2 AND
+      ($3<>'opt_out' OR EXISTS (SELECT FROM suppressions s WHERE s.tenant_id=n.tenant_id
+        AND s.suppression_id=$4 AND s.policy_scope='delivery-chat' AND
+        (s.target_ndr_id=n.ndr_id OR (s.target_type='customer' AND s.target_ref=n.customer_ref)))) FOR UPDATE OF n`,
+    [tenant.tenant, item.ndr_id, item.kind, item.suppression_id],
+  )).rows[0]
+  if (!shipment || !isValidShipmentAwb(shipment.awb)) return null
+  if (item.kind === 'opt_out') {
+    if (!item.shipment_ref?.equals(store.config.digest('shipment', tenant.tenant, shipment.awb))) return null
+  } else {
+    if (!item.delivery_wire || !row || row.ndr !== item.ndr_id || !eligible(row) || row.state !== 'action_pending' ||
+      row.actionVersion !== item.expected_version || row.proposal !== item.proposal_version) return null
+    const allowed = await client.query<{ allowed: boolean }>(
+      `SELECT delivery_action_authorized($1,$2,$3,$4,$5,$6,$7) AS allowed`,
+      [row.tenant, row.ndr, row.id, item.proposal_version, item.expected_version, item.kind, stage])
+    if (!allowed.rows[0]?.allowed) return null
+  }
+  try {
+    const payload = store.config.open('action', [tenant.tenant, item.action_id, item.kind], item.payload_ciphertext)
+    const wire = decodeDeliveryAction(item.kind, payload)
+    return wire.awb === shipment.awb ? { ...wire, idempotencyKey: item.idempotency_key } : null
+  } catch {
+    return null
+  }
+}
+
+function unusableCredential(error: unknown) {
+  return error instanceof Error && ['Protected record unavailable', 'Credential unavailable'].includes(error.message)
+}
+
+async function optOutCredential(client: PoolClient, store: Store, claim: Claim) {
+  const batchSize = 8
+  const result = await client.query<{ id: string }>(
+    `SELECT conversation_id AS id FROM conversations
+      WHERE tenant_id=$1 AND scope='evaluator' AND revoked_at IS NULL AND NOT opt_out_grant_invalid
+        AND credential_expires_at>clock_timestamp() AND credential_ciphertext IS NOT NULL
+      ORDER BY credential_expires_at DESC,conversation_id LIMIT $2`, [claim.tenant, batchSize + 1])
+  for (const { id } of result.rows.slice(0, batchSize)) {
+    try {
+      const key = await recoverCredential({ tenant: claim.tenant, scope: 'evaluator', id }, client, store.config)
+      if (isValidApiKey(key)) return { key, more: false }
+      if (key === null) continue
+    } catch (error) {
+      if (!unusableCredential(error)) throw error
+    }
+    // Keep the unusable grant out of later batches without changing session or shipment identity.
+    await client.query(`UPDATE conversations SET opt_out_grant_invalid=true
+      WHERE tenant_id=$1 AND conversation_id=$2`, [claim.tenant, id])
+  }
+  return { key: null, more: result.rows.length > batchSize }
+}
+
+export function prepareDeliveryDispatch(store: Store, claim: Claim, mark?: { key: string; awb: string }) {
+  return withAction(store, claim, claim.action, async (client, item, row) => {
+    if (!store.budget || !claim.deliveryKind || claim.deliveryKind !== item.kind || item.state !== 'processing' ||
+      item.dispatch_started_at || item.attempt_count || !item.lease_expires_at || !claim.credentialConversationId ||
+      (item.kind !== 'opt_out' && claim.credentialConversationId !== row?.id)) return null
+    const lease = await client.query(`SELECT FROM actions WHERE tenant_id=$1 AND action_id=$2 AND lease_token=$3
+      AND lease_expires_at>clock_timestamp()`, [claim.tenant, claim.action, claim.lease])
+    if (!lease.rowCount) return null
+    let key: string | null
+    if (item.kind === 'opt_out') {
+      const credential = await optOutCredential(client, store, claim)
+      if (!credential.key && credential.more) return null
+      key = credential.key
+    } else {
+      try {
+        key = await recoverCredential({ ...claim, id: claim.credentialConversationId }, client, store.config)
+      } catch (error) {
+        if (!unusableCredential(error)) throw error
+        return block(client, claim, item, 'review')
+      }
+    }
+    if (!isValidApiKey(key) || (mark && mark.key !== key)) return block(client, claim, item, 'authorization_required')
+    const wire = await deliveryTarget(client, store, claim, item, row)
+    if (!wire || (mark && wire.awb !== mark.awb)) return block(client, claim, item, 'review')
+    if (mark) {
+      const clock = (await client.query<{ now: Date }>('SELECT clock_timestamp() AS now')).rows[0]!.now
+      const remaining = Math.min(remainingMs(store.budget), store.budget.deadlineMs - Date.now()) -
+        deliveryFinalizationMs - deliveryDispatchMarginMs
+      if (remaining < 1 || !await markDispatch(client, claim, item, new Date(clock.getTime() + remaining), null)) return null
+    }
+    return { key, wire }
+  })
+}
+
+type DeliveryRow = { id: string; kind: ConfirmedDeliveryAction; state: string; outcome: string | null; receipt: string | null }
+
+export async function currentDeliveryAction(client: PoolClient, row: Conversation) {
+  return (await client.query<DeliveryRow>(`SELECT action_id AS id,kind,state,outcome_code AS outcome,delivery_receipt AS receipt
+    FROM actions WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3 AND delivery_wire`,
+  [row.tenant, row.id, row.proposal])).rows[0]
+}
+
+export function deliveryActionResult(store: Store, ref: Ref, action: string) {
+  return locked(store, ref, async (client, row) => {
+    const item = await currentDeliveryAction(client, row)
+    if (!row.authorized || row.suppressed || row.owner !== 'bot' || item?.id !== action) return null
+    if (row.closed) {
+      if (!item.receipt || item.state !== 'succeeded' || row.closeReason !== (item.kind === 'rto' ? 'rto' : 'resolved')) return null
+      const result = await client.query<{ content_ciphertext: Buffer }>(
+        `SELECT content_ciphertext FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND sequence_no=$3
+         AND proposal_version=$4 AND actor='assistant' AND content_ciphertext IS NOT NULL AND purge_after>clock_timestamp()`,
+        [ref.tenant, ref.id, item.receipt, row.proposal])
+      return result.rows[0] ? store.config.open('message', [ref.tenant, ref.id, item.receipt, 'assistant'],
+        result.rows[0].content_ciphertext) : null
+    }
+    const copy = deliveryCopy(row.language)
+    if (item.outcome === 'rejected') return copy.rejected
+    if (item.outcome === 'cancelled') return null
+    return row.state === 'action_pending' && (item.state === 'pending' || item.state === 'processing')
+      ? copy.processing : copy.review
+  })
+}
+
+export function recoverDeliveryAction(store: Store, tenant: Tenant, kind: DeliveryAction, action: string) {
+  return expireMarkedAction(store, tenant, action, kind)
+}
+
+type ExpiredDeliveryTarget = Tenant & { action: string; kind: DeliveryAction }
+export function expiredDeliveryTargets(store: Store): Promise<ExpiredDeliveryTarget[]> {
+  return inTransaction(store.pool, async client => (await client.query<ExpiredDeliveryTarget>(
+    `SELECT a.tenant_id AS tenant,t.scope,a.action_id AS action,a.kind FROM actions a JOIN tenants t USING (tenant_id)
+      WHERE t.scope='evaluator' AND t.disabled_at IS NULL AND a.state='processing'
+        AND a.dispatch_started_at IS NOT NULL AND a.lease_expires_at<=clock_timestamp()
+        AND (a.delivery_wire OR a.kind='opt_out')
+      ORDER BY a.lease_expires_at,a.action_id LIMIT 4`)).rows, store.budget)
+}
+
+export type OptOutTarget = Tenant & { action: string }
+
+export function optOutTargets(store: Store, ref?: Ref & { ndr: string }): Promise<OptOutTarget[]> {
+  return inTransaction(store.pool, async client => (await client.query<OptOutTarget>(
+    `SELECT a.tenant_id AS tenant,t.scope,a.action_id AS action FROM actions a JOIN tenants t USING (tenant_id)
+     WHERE kind='opt_out' AND t.scope='evaluator' AND t.disabled_at IS NULL
+       AND ($1::text IS NULL OR (a.tenant_id=$1 AND t.scope=$3 AND EXISTS (
+         SELECT FROM ndr_events requested JOIN ndr_events queued USING (tenant_id,awb)
+          WHERE requested.tenant_id=$1 AND requested.ndr_id=$2 AND queued.ndr_id=a.ndr_id)))
+       AND ((state='pending' AND attempt_count=0 AND next_retry_at<=clock_timestamp()) OR
+            (state='processing' AND lease_expires_at<=clock_timestamp() AND
+              dispatch_started_at IS NULL AND attempt_count=0) OR
+            (state='blocked' AND block_reason='authorization_required' AND attempt_count=0 AND EXISTS (
+               SELECT FROM conversations c WHERE c.tenant_id=a.tenant_id AND c.scope=t.scope
+                 AND c.revoked_at IS NULL AND c.credential_ciphertext IS NOT NULL AND NOT c.opt_out_grant_invalid
+                 AND c.credential_expires_at>clock_timestamp())))
+     ORDER BY a.updated_at,a.action_id LIMIT $4`,
+    [ref?.tenant ?? null, ref?.ndr ?? null, ref?.scope ?? null, ref ? 1 : 4])).rows, store.budget)
 }

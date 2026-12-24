@@ -82,16 +82,17 @@ function otherIntent(words: string, question: boolean): Intent | undefined {
   if (/\b(?:discount|refund|free delivery|coupon)\b|छूट|தள்ளுபடி/u.test(words)) return { kind: 'commercial' }
   if (/\b(?:cricket|weather|football)\b|क्रिकेट|கிரிக்கெட்/u.test(words)) return { kind: 'off_topic' }
   if (/\b(?:phone|mobile|telephone)\b|फ़ोन|फोन|தொலைபேசி/u.test(words)) return { kind: 'phone' }
-  if (/\b(?:not my order|did not order|didn't order|wrong order)\b|मेरा ऑर्डर नहीं|என் ஆர்டர் இல்லை/u.test(words))
+  if (/\b(?:not my order|did not order|didn't order|wrong order|maine order nahi kiya|yeh mera order nahi hai)\b|मेरा ऑर्डर नहीं|मैंने यह ऑर्डर नहीं किया|என் ஆர்டர் இல்லை|நான் இந்த ஆர்டரை செய்யவில்லை/u.test(words))
     return { kind: 'dispute' }
-  if (/^(?:(?:yes|okay|ok|haan|han|हाँ|ஆம்),? )?(?:(?:but|lekin|लेकिन|ஆனால்) )?(?:no|cancel(?: it| (?:the )?(?:appointment|booking|delivery|order)(?: \d+)?)?|change(?: it)?|(?:do not|don't) confirm|रद्द करें|ரத்து செய்யுங்கள்|cancel karo|nahi|नहीं|இல்லை)$/u.test(words))
+  if (/^(?:(?:yes|okay|ok|haan|han|हाँ|ஆம்),? )?(?:(?:but|lekin|लेकिन|ஆனால்) )?(?:no|cancel(?: it| (?:the )?(?:appointment|booking|delivery|order|return|payment change|prepaid change)(?: \d+)?)?|change(?: it)?|(?:do not|don't) confirm|रद्द करें|ரத்து செய்யுங்கள்|cancel karo|nahi|नहीं|இல்லை)$/u.test(words))
     return { kind: 'decline' }
+  if (/^i (?:do not|don't) want (?:(?:this|the) )?delivery$/u.test(words)) return { kind: 'refusal' }
   if (/\b(?:do not|don't)\b/u.test(words)) return { kind: 'unknown' }
-  if (/\b(?:refuse|rto|return to sender|reject delivery|delivery nahi chahiye)\b|डिलीवरी नहीं चाहिए|டெலிவரி வேண்டாம்/u.test(words))
+  if (/\b(?:refuse|rto|return to sender|return (?:this|the) (?:shipment|parcel)|reject delivery|delivery nahi chahiye)\b|डिलीवरी नहीं चाहिए|டெலிவரி வேண்டாம்|டெலிவரியை மறுக்கிறேன்/u.test(words))
     return { kind: 'refusal' }
   if (/\b(?:address|landmark|pin code|pincode)\b|(?:^| )पता(?! नहीं)(?: |$)|முகவரி/u.test(words)) return { kind: 'address' }
-  if (/\b(?:prepaid|pay online|payment link)\b|ऑनलाइन भुगतान|ஆன்லைனில் பணம்/u.test(words)) return { kind: 'prepaid' }
-  if (/^(?:accept(?: delivery)?|डिलीवरी लूँगा|டெலிவரியை ஏற்கிறேன்)$/u.test(words)) return { kind: 'accept' }
+  if (/\b(?:prepaid|pay online|payment link)\b|प्रीपेड|ऑनलाइन भुगतान|முன்பணம்|முன்பணமாக|ஆன்லைனில் பணம்/u.test(words)) return { kind: 'prepaid' }
+  if (/^(?:(?:i )?accept(?: delivery)?|i still want (?:it|the shipment|the delivery)|i want (?:the shipment|the delivery)|delivery chahiye|डिलीवरी लूँगा|डिलीवरी चाहिए|டெலிவரியை ஏற்கிறேன்|டெலிவரி வேண்டும்)$/u.test(words)) return { kind: 'accept' }
 }
 
 export function interpret(text: string, now: Date, storedDate?: string): Intent {
@@ -152,10 +153,12 @@ export function responseLanguage(text: string, intent: Intent, previous?: string
   const completeOrCorrected = intent.kind === 'choice' && intent.choice.slot &&
     (intent.choice.date || correction.test(words))
   if (completeOrCorrected || intent.kind === 'address' ||
-    intent.kind === 'prepaid' || intent.kind === 'refusal' || intent.kind === 'dispute') {
+    intent.kind === 'prepaid' || intent.kind === 'refusal' || intent.kind === 'dispute' || intent.kind === 'accept') {
     if (/\p{Script=Tamil}/u.test(words)) return 'ta'
     if (/\p{Script=Devanagari}/u.test(words)) return 'hi'
-    if (/\b(?:aaj|kal|subah|dopahar|shaam|lekin|nahi|karo)\b/u.test(words)) return 'hinglish'
+    if (/\b(?:aaj|kal|subah|dopahar|shaam|lekin|nahi|karo|kar do)\b/u.test(words)) return 'hinglish'
+    if (intent.kind === 'refusal' && /^(?:return to sender|return (?:this|the) (?:shipment|parcel)|reject delivery|i (?:do not|don't) want .*delivery)$/u.test(explicitRequest(text)))
+      return 'en'
     if (/\b(?:today|tomorrow|reschedule|address|prepaid|refuse|my order)\b/u.test(words)) return 'en'
   }
   if (!prior && !['unknown', 'ack', 'stop'].includes(intent.kind)) {
@@ -165,4 +168,10 @@ export function responseLanguage(text: string, intent: Intent, previous?: string
     return 'en'
   }
   return prior
+}
+
+export function explicitRequest(text: string) {
+  const normalized = normalize(text)
+  const words = languagePrefix(normalized)?.rest ?? normalized
+  return words.replace(/[.!।]+$/u, '').replace(/^please /u, '').replace(/,? please$/u, '')
 }

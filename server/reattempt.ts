@@ -34,7 +34,7 @@ function isAuthorizationError(error: unknown) {
   return error instanceof Error && error.message === 'Credential unavailable'
 }
 
-function classifyPreDispatchFailure(outcome: MutationResult, budget: DatabaseBudget): PreDispatchDeferral {
+export function classifyPreDispatchFailure(outcome: MutationResult, budget: DatabaseBudget): PreDispatchDeferral {
   switch (outcome.kind) {
     case 'rate_limit': return 'quota_deferred'
     case 'database_unavailable':

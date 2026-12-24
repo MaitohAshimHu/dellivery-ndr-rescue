@@ -2,6 +2,8 @@ import type { Context, Hono } from 'hono'
 import { messageInput, startInput, startOutput, turnOutput } from '../shared/contracts.ts'
 import { conversationService, ConversationError } from './conversation.ts'
 import type { TurnBudget } from './conversation.ts'
+import { deliveryWorkerPass, startOptOutWorker } from './delivery-dispatch.ts'
+import { createDeliveryClient } from './tms/delivery-actions.ts'
 import { createPool } from './db.ts'
 import { ConfigurationError, persistenceConfig } from './persistence/protection.ts'
 import { createAddressPinClient } from './tms/address.ts'
@@ -24,7 +26,7 @@ const statuses = {
   timeout: 504, provider: 502, unavailable: 503,
 } as const
 
-function defaultService() {
+function createDefaultRuntime() {
   const config = persistenceConfig()
   if (!process.env.DATABASE_URL?.trim()) throw new ConfigurationError(['DATABASE_URL'], true)
   let pool
@@ -34,10 +36,31 @@ function defaultService() {
     throw new ConfigurationError(['DATABASE_URL', 'PG_CA_FILE'])
   }
   pool.on('error', () => console.error('Conversation database unavailable'))
-  return conversationService({ pool, config },
+  const store = { pool, config }
+  const delivery = createDeliveryClient()
+  const service = conversationService(store,
     createTmsClient({ reportFailure: (result, status) => diagnostic('ndr_lookup', result, status) }),
     createReattemptClient({ evidence: sandboxEvidence, report: diagnostic }),
-    createAddressPinClient(fetch, sharedTmsReliability))
+    createAddressPinClient(fetch, sharedTmsReliability), delivery)
+  return { store, service, delivery }
+}
+
+let runtime: ReturnType<typeof createDefaultRuntime> | undefined
+function defaultRuntime() {
+  return runtime ??= createDefaultRuntime()
+}
+
+let optOutWorker: ReturnType<typeof startOptOutWorker> | undefined
+export function startEvaluatorOptOutWorker() {
+  if (process.env.EVAL_ENABLED !== 'true' || optOutWorker) return
+  optOutWorker = startOptOutWorker(async () => {
+    const { store, delivery } = defaultRuntime()
+    const timeout = 12000
+    const signal = AbortSignal.timeout(timeout)
+    const deadlineMs = Date.now() + timeout
+    const budget = { signal, deadlineMs, remainingMs: () => deadlineMs - Date.now() }
+    await deliveryWorkerPass({ ...store, signal, budget }, delivery)
+  }, () => diagnostic('delivery_worker', 'unavailable'))
 }
 
 function diagnostic(stage: string, result: string, httpStatus?: number, details?: object) {
@@ -82,13 +105,13 @@ export function registerEvaluator(app: Hono, options: EvalOptions) {
     if (id !== undefined) {
       const parsed = messageInput.safeParse(body)
       if (!parsed.success) return c.json({ error: 'invalid_input' }, 400)
-      service ??= defaultService()
+      service ??= defaultRuntime().service
       return c.json(turnOutput.parse(await service.message(id, parsed.data.text, budget)))
     }
     const parsed = startInput.safeParse(body)
     if (!parsed.success || !isValidAwb(parsed.data.awb) || !isValidApiKey(parsed.data.tms_api_key))
       return c.json({ error: 'invalid_input' }, 400)
-    service ??= defaultService()
+    service ??= defaultRuntime().service
     return c.json(startOutput.parse(await service.start(parsed.data, budget)))
   }
 

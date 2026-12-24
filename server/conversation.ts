@@ -5,19 +5,22 @@ import type { PoolClient } from 'pg'
 import type { z } from 'zod'
 import type { startInput } from '../shared/contracts.ts'
 import { chooseLanguage, openingCopy, responseCopy } from './conversation-copy.ts'
-import { interpret, isStop, responseLanguage } from './conversation-intent.ts'
+import { explicitRequest, interpret, isStop, responseLanguage, storedLanguage } from './conversation-intent.ts'
 import type { Choice, Intent, Language } from './conversation-intent.ts'
 import type { DatabaseBudget } from './db.ts'
 import { allowsReattempt, supportsOpening } from './ndr-policy.ts'
-import { addressResult, currentAddress, loadReattempt, reattemptResult } from './persistence/actions.ts'
+import { addressResult, currentAddress, currentDeliveryAction, deliveryActionResult, loadReattempt, reattemptResult } from './persistence/actions.ts'
 import { conversations } from './persistence/conversations.ts'
 import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
-import { close, invalidateProposal, locked, readConversation } from './persistence/records.ts'
-import type { Ref, Store } from './persistence/records.ts'
+import { close, eligible, invalidateProposal, locked, readConversation } from './persistence/records.ts'
+import type { Conversation, Ref, Store } from './persistence/records.ts'
 import type { TmsClient } from './tms/client.ts'
 import type { ReattemptClient, StoredReattempt } from './tms/reattempt.ts'
 import { advanceReattempt } from './reattempt.ts'
 import { deliveryWindow } from './window.ts'
+import { deliveryConfirmation, deliveryCopy, deliveryPrompt, requestsPrepaid, requestsReturn, withdrawsDeliveryChange } from './delivery-copy.ts'
+import { dispatchDeliveryAction, optOutDispatch } from './delivery-dispatch.ts'
+import { deliveryActionAllowed, type ConfirmedDeliveryAction, type DeliveryClient } from './tms/delivery-actions.ts'
 
 export { interpret } from './conversation-intent.ts'
 
@@ -70,8 +73,23 @@ function interactiveReader(tms: TmsClient, budget: TurnBudget): TmsClient {
   }
 }
 
-async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref, version: string,
-  reason: string, input: Intent, language: Language | undefined, now: Date, dispatchEnabled = false) {
+type TurnStore = Store & { transactionClient: PoolClient }
+
+async function clarifyDispute(store: TurnStore, ref: Ref, language: Language | undefined) {
+  const asked = await store.transactionClient.query(
+    `UPDATE conversations SET dispute_clarified=true WHERE tenant_id=$1 AND conversation_id=$2
+      AND NOT dispute_clarified`, [ref.tenant, ref.id])
+  const row = await readConversation(store.transactionClient, ref)
+  const message = asked.rowCount ? deliveryCopy(language).clarify : responseCopy(language).dispute
+  if (!row || !await conversations(store.pool, store.config, store).reply(ref, row.version, message))
+    throw new ConversationError('conflict')
+  return output(message)
+}
+
+async function answer(store: TurnStore, row: Conversation, text: string,
+  input: Intent, language: Language | undefined, now: Date, dispatchEnabled: boolean, deliveryEnabled: boolean) {
+  const { version, reasonCode: reason } = row
+  const ref: Ref = row
   const current = await loadProposal(store, ref)
   const previous: Choice = current?.value.kind === 'reattempt' ? current.value : {}
   const copy = responseCopy(language)
@@ -90,7 +108,67 @@ async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref
        WHERE tenant_id=$1 AND conversation_id=$2`, [ref.tenant, ref.id],
     )
   }
+  const actionCopy = deliveryCopy(language)
+  const canPresent = deliveryEnabled && row.scope === 'evaluator' && eligible(row)
+  const activeKind = current?.value.kind === 'prepaid' || current?.value.kind === 'rto' ? current.value.kind : undefined
+  const confirmation = deliveryConfirmation(text)
+  async function present(kind: ConfirmedDeliveryAction) {
+    if (!canPresent || !deliveryActionAllowed(kind, reason)) {
+      await abandon()
+      return reply(copy[kind === 'rto' ? 'refusal' : 'prepaid'])
+    }
+    if (current?.status === 'presented' && activeKind === kind)
+      return reply(deliveryPrompt(row.language, kind, current.version))
+    const prompt = deliveryPrompt(row.language, kind, (row.proposal ?? 0) + 1)
+    const saved = await saveProposal(store, ref, { version, change: { kind }, prompt,
+      expiresAt: new Date(row.databaseTime.getTime() + 15 * 60_000) })
+    if (!saved?.presented) throw new ConversationError('conflict')
+    return output(prompt)
+  }
+  if (confirmation) {
+    if (!activeKind || !current || current.status !== 'presented') {
+      // A stale delivery-action confirmation cannot confirm an appointment.
+      return reply(previous.date && previous.slot ? copy.restatement(previous.date, previous.slot) : actionCopy.unavailable)
+    }
+    if (canPresent && confirmation.kind === activeKind && confirmation.revision === current.version) {
+      const action = await confirmProposal(store, ref, { version, proposal: current.version, decision: 'confirm',
+        deliveryAction: activeKind })
+      if (action) return { deliveryAction: action, deliveryKind: activeKind }
+      return reply(actionCopy.unavailable)
+    }
+    return reply(deliveryPrompt(row.language, activeKind, current.version))
+  }
+  const words = explicitRequest(text)
   const guidance = supportsOpening(reason) ? openingCopy(reason, language ?? 'en') : copy.restricted
+  if (activeKind && withdrawsDeliveryChange(words, activeKind)) {
+    await abandon()
+    return reply(guidance)
+  }
+  if (input.kind === 'prepaid' && requestsPrepaid(words)) return present('prepaid')
+  if (input.kind === 'refusal' && requestsReturn(words)) return present('rto')
+  if (canPresent && reason === 'COD_NOT_READY' && input.kind === 'unknown' &&
+    /(?:prepaid|payment link|pay online|प्रीपेड|முன்பணம்)/iu.test(words))
+    return reply(actionCopy.paymentInfo)
+  if (input.kind === 'dispute') {
+    await abandon()
+    return clarifyDispute(store, ref, language)
+  }
+  if (input.kind === 'accept' && reason === 'CUSTOMER_REFUSED') {
+    await abandon()
+    return reply(actionCopy.reconsider)
+  }
+  if (activeKind && current?.status === 'presented' && (input.kind === 'choose_language' || input.kind === 'ack' ||
+    input.kind === 'unknown' || input.kind === 'status' ||
+    (input.kind === 'confirm' && !input.choice.date && !input.choice.slot)))
+    return reply(deliveryPrompt(row.language, activeKind, current.version))
+  if (activeKind && (input.kind === 'choice' || input.kind === 'invalid' || input.kind === 'confirm')) {
+    if (!allowsReattempt(reason)) {
+      await abandon()
+      return reply(copy.restricted)
+    }
+    // saveProposal below supersedes the incompatible presentation. A corrected
+    // appointment still requires the exact date and slot in its confirmation.
+  }
   switch (input.kind) {
     case 'abuse': {
       const response = await reply(copy.abuse)
@@ -99,7 +177,11 @@ async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref
       await close(store.transactionClient, store.config, row, 'closed')
       return response
     }
-    case 'address': case 'prepaid': case 'refusal': case 'dispute': case 'phone': case 'accept':
+    case 'prepaid':
+      if (reason === 'COD_NOT_READY' && deliveryEnabled) return reply(actionCopy.paymentInfo)
+      await abandon()
+      return reply(copy.prepaid)
+    case 'address': case 'refusal': case 'phone': case 'accept':
       await abandon()
       return reply(input.kind === 'accept' ? copy.restricted : copy[input.kind])
     case 'commercial': case 'off_topic':
@@ -115,8 +197,8 @@ async function answer(store: Store & { transactionClient: PoolClient }, ref: Ref
       return reply(guidance)
   }
   if (!allowsReattempt(reason)) return reply(language ? guidance : chooseLanguage)
-  // Commit 10 leaves other proposal types for their own flows.
-  if (current && current.value.kind !== 'reattempt') return output()
+  // Address drafts are handled by the address flow.
+  if (current && current.value.kind !== 'reattempt' && !activeKind) return output()
   const expired = previous.date && !deliveryWindow(now).some(day => day.date === previous.date && day.eligible)
   if (input.kind === 'invalid' || (expired && input.kind !== 'choice')) {
     const slot = input.kind === 'invalid' ? input.slot ?? previous.slot : previous.slot
@@ -154,7 +236,8 @@ function isRepeat(input: Intent, target: StoredReattempt) {
     (!input.choice.date || input.choice.date === target.date) && (!input.choice.slot || input.choice.slot === target.slot))
 }
 
-export function conversationService(store: Store, tms: TmsClient, client?: ReattemptClient, address?: AddressClient) {
+export function conversationService(store: Store, tms: TmsClient, client?: ReattemptClient, address?: AddressClient,
+  delivery?: DeliveryClient) {
   async function resolveAction(ref: Ref, action: string, budget: TurnBudget, advance: boolean) {
     const scoped = { ...store, budget, signal: budget.signal }
     if (client && advance) {
@@ -188,9 +271,9 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       const scoped = { ...store, transactionClient: db, signal: budget.signal, budget }
       const chat = conversations(store.pool, store.config, scoped)
       if (isStop(text)) {
-        if (row.closed && row.closeReason !== 'resolved') throw new ConversationError('missing')
+        if (row.closeReason === 'stop') throw new ConversationError('missing')
         await chat.inbound(ref, text)
-        return output()
+        return { stopNdr: row.ndr }
       }
       if (row.reasonCode === 'ADDRESS_ISSUE' && !row.closed) {
         if (row.version !== before.version) throw new ConversationError('conflict')
@@ -199,7 +282,8 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       const now = store.businessClock?.() ?? row.databaseTime
       const existing = await loadReattempt(scoped, ref)
       const input = interpret(text, now, existing?.target.date)
-      const language = responseLanguage(text, input, row.language)
+      const said = deliveryConfirmation(text)
+      const language = said ? storedLanguage(row.language) : responseLanguage(text, input, row.language)
       if (row.reasonCode === 'ADDRESS_ISSUE' && row.proposal && row.owner === 'bot' &&
         (matchesConfirmation(text, row.proposal) || (row.closeReason === 'resolved' && (input.kind === 'confirm' || input.kind === 'status')))) {
         const item = await currentAddress(db, row)
@@ -209,9 +293,18 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         }
       }
       const duplicate = existing && isRepeat(input, existing.target)
+      const saved = row.proposal && (said || row.state === 'action_pending' || row.state === 'needs_review')
+        ? await currentDeliveryAction(db, row) : undefined
+      const exact = !!saved && said?.kind === saved.kind && said.revision === row.proposal
       if (row.closed) {
+        if (row.owner === 'bot' && exact && saved.state === 'succeeded')
+          return { deliveryAction: saved.id, deliveryKind: saved.kind, resolved: true }
         if (row.closeReason === 'resolved' && duplicate) return { action: existing.id, resolved: true }
         throw new ConversationError('missing')
+      }
+      if (row.owner === 'bot' && saved && exact) {
+        await chat.inbound(ref, text, language, { pendingIntent: 'unrelated' })
+        return { deliveryAction: saved.id, deliveryKind: saved.kind, resolved: row.state !== 'action_pending' }
       }
       if (row.owner === 'bot' && duplicate) {
         await chat.inbound(ref, text, language, { pendingIntent: 'unrelated' })
@@ -233,17 +326,51 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       const preserveAddress = row.reasonCode === 'ADDRESS_ISSUE' && input.kind === 'choose_language'
       const result = await chat.inbound(ref, text, language, preserveAddress ? { pendingIntent: 'unrelated' } : {})
       if (!result.accepted) throw new ConversationError('missing')
-      if (result.suppressed || row.owner === 'human' || row.state === 'action_pending' ||
-        row.state === 'needs_review' || row.ndrStatus?.toLowerCase() !== 'open') return output()
+      if (result.suppressed || row.owner === 'human' || row.ndrStatus?.toLowerCase() !== 'open') return output()
+      if (row.state === 'action_pending' || row.state === 'needs_review') {
+        if (row.reasonCode === 'CUSTOMER_REFUSED' && input.kind === 'dispute')
+          return clarifyDispute(scoped, ref, language)
+        if (saved?.kind === 'rto' && input.kind === 'accept') {
+          const updated = await readConversation(db, ref)
+          const acknowledgement = deliveryCopy(language).reconsiderPending
+          if (updated && await chat.reply(ref, updated.version, acknowledgement)) return output(acknowledgement)
+        }
+        return output()
+      }
       const updated = await readConversation(db, ref)
       if (!updated?.authorized) throw new ConversationError('missing')
       if (updated.reasonCode === 'ADDRESS_ISSUE' &&
         ['address', 'unknown', 'confirm', 'ack', 'status', 'choose_language', 'invalid'].includes(input.kind))
         return collectAddress(scoped, updated, text, input, !!address?.write)
-      return answer(scoped, ref, updated.version, updated.reasonCode, input, language,
-        store.businessClock?.() ?? updated.databaseTime, client?.dispatchEnabled)
+      return answer(scoped, updated, text, input, language, store.businessClock?.() ?? updated.databaseTime,
+        !!client?.dispatchEnabled, !!delivery)
     })
     const scoped = { ...store, budget, signal: budget.signal }
+    if ('stopNdr' in result && result.stopNdr) {
+      if (delivery && ref.scope === 'evaluator') {
+        // Suppression already committed. Bound remote work separately from the local STOP transaction.
+        const deadlineMs = Math.min(Date.now() + 5000, budget.deadlineMs - 150)
+        const remote = { signal: AbortSignal.any([budget.signal, AbortSignal.timeout(Math.max(1, deadlineMs - Date.now()))]),
+          deadlineMs, remainingMs: () => deadlineMs - Date.now() }
+        try {
+          await optOutDispatch({ ...scoped, budget: remote, signal: remote.signal }, delivery, { ...ref, ndr: result.stopNdr })
+        } catch {
+          // The queue and dispatch marker survive interrupted attempts.
+        }
+      }
+      return output()
+    }
+    if ('deliveryAction' in result && result.deliveryAction && result.deliveryKind) {
+      if (delivery && !('resolved' in result && result.resolved)) {
+        try {
+          await dispatchDeliveryAction(scoped, { ...ref, kind: result.deliveryKind }, result.deliveryAction, delivery)
+        } catch {
+          // The immutable action is recoverable before the marker and fenced afterward.
+        }
+      }
+      budget.signal.throwIfAborted()
+      return output(await deliveryActionResult(scoped, ref, result.deliveryAction) ?? undefined)
+    }
     if ('lookup' in result && result.lookup) {
       const checked = await checkAddress(scoped, ref, result.lookup, address, budget)
       if ('addressAction' in checked && checked.addressAction)
@@ -267,6 +394,11 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     async message(id: string, text: string, budget: TurnBudget) {
       const scoped = { ...store, budget, signal: budget.signal }
       const sessions = conversations(store.pool, store.config, scoped)
+      if (isStop(text)) {
+        const stop = await sessions.resumeStop(id)
+        if (!stop) throw new ConversationError('missing')
+        return turn(stop, text, budget)
+      }
       const ref = await sessions.resume(id)
       if (ref) return turn(ref, text, budget)
       const resolved = await sessions.resumeResolved(id)

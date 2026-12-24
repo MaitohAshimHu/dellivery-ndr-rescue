@@ -8,7 +8,7 @@ import {
   append,
   bindTenant,
   cancelJobs,
-  cancelUndispatchedReattempt,
+  cancelUndispatchedDeliveryChanges,
   close,
   eligible,
   event,
@@ -31,7 +31,7 @@ export async function takeOver(client: PoolClient, row: Conversation, operator: 
     updated_at=clock_timestamp() WHERE tenant_id=$1 AND conversation_id=$2`,
     [row.tenant, row.id, operator],
   )
-  await cancelUndispatchedReattempt(client, row)
+  await cancelUndispatchedDeliveryChanges(client, row)
   await event(client, row, 'human_takeover', operator ? 'human' : 'system')
 }
 
@@ -81,24 +81,29 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
     return config.digest('continuation', ref.tenant, ref.id).toString('base64url')
   }
 
-  async function resolve(token: string, resolved: boolean): Promise<Ref | null> {
+  async function resolve(token: string, purpose: 'active' | 'receipt' | 'stop'): Promise<Ref | null> {
     if (!/^[\w-]{43}$/.test(token)) return null
     return inTransaction(pool, async client => {
       const result = await client.query<Ref>(
         `SELECT tenant_id AS tenant,conversation_id AS id,scope
         FROM conversations JOIN tenants USING (tenant_id,scope)
         WHERE scope='evaluator' AND token_digest=$1 AND disabled_at IS NULL AND revoked_at IS NULL
-          AND (CASE WHEN $2 THEN close_reason='resolved' AND EXISTS (SELECT FROM actions a
-            WHERE a.tenant_id=conversations.tenant_id AND a.conversation_id=conversations.conversation_id
-              AND a.proposal_version=conversations.current_proposal_version AND a.state='succeeded'
-              AND ((a.payload_version=1 AND a.result_message_seq IS NOT NULL) OR (a.address_wire AND a.address_receipt IS NOT NULL))) ELSE closed_at IS NULL END)
+          AND (CASE $2 WHEN 'stop' THEN (closed_at IS NULL OR close_reason IN ('resolved','rto','closed'))
+            WHEN 'receipt' THEN close_reason IN ('resolved','rto') AND EXISTS (SELECT FROM actions a
+              WHERE a.tenant_id=conversations.tenant_id AND a.conversation_id=conversations.conversation_id
+                AND a.proposal_version=conversations.current_proposal_version AND a.state='succeeded'
+                AND ((a.payload_version=1 AND a.result_message_seq IS NOT NULL)
+                  OR (a.address_wire AND a.address_receipt IS NOT NULL)
+                  OR (a.delivery_wire AND a.delivery_receipt IS NOT NULL)))
+            ELSE closed_at IS NULL END)
           AND session_expires_at>clock_timestamp() AND credential_expires_at>clock_timestamp()`,
-        [config.digest('lookup', token), resolved],
+        [config.digest('lookup', token), purpose],
       )
       const ref = result.rows[0]
       if (!ref || tokenFor(ref) !== token) return null
       const row = await readConversation(client, ref)
-      return row?.authorized && (resolved ? row.closeReason === 'resolved' : !row.closed) && !row.suppressed
+      return row?.authorized && !row.suppressed &&
+        (purpose === 'stop' ? !row.closed || row.closeReason !== 'stop' : purpose === 'receipt' ? row.closed : !row.closed)
         && (await recoverCredential(ref, client, config)) ? ref : null
     }, options.budget)
   }
@@ -217,8 +222,9 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
       }, options.budget)
     },
 
-    resume: (token: string) => resolve(token, false),
-    resumeResolved: (token: string) => resolve(token, true),
+    resume: (token: string) => resolve(token, 'active'),
+    resumeResolved: (token: string) => resolve(token, 'receipt'),
+    resumeStop: (token: string) => resolve(token, 'stop'),
 
     async load(ref: Ref) {
       const row = options.budget ? await inTransaction(pool, client => readConversation(client, ref), options.budget)
@@ -261,7 +267,7 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
             WHERE tenant_id=$1 AND conversation_id=$2`,
             [ref.tenant, ref.id],
           )
-          await cancelUndispatchedReattempt(client, row)
+          await cancelUndispatchedDeliveryChanges(client, row)
           await event(client, row, 'action_review_requested', 'customer', row.proposal)
         }
         return { ...result, accepted: true }

@@ -5,7 +5,9 @@ import { createTmsClient } from '../server/tms/client.ts'
 import { decodeAddress, decodePinResponse, describeAddressReceipt, describeAddressShipment, freezeAddress, snapshotMatches } from '../server/tms/address.ts'
 import { createTmsReliability, sharedTmsReliability, type ReliableReadResult, type SandboxReliability } from '../server/tms/reliability.ts'
 import { sandboxFixtureBody, sandboxFixtureResponse } from '../server/tms/sandbox.ts'
-import { isValidApiKey } from '../server/tms/request-values.ts'
+import { classifyDelivery, deliveryRateLimited, deliveryWire, describeDeliveryResponse, describeDeliveryTransport, type DeliveryAction,
+  type DeliveryEvidence } from '../server/tms/delivery-actions.ts'
+import { isValidApiKey, isValidShipmentAwb } from '../server/tms/request-values.ts'
 
 const sample = { line: '12 Synthetic Lane', landmark: 'Test Gate', city: 'Chennai', pin: '600010' }
 export const pinCandidates = [
@@ -141,6 +143,89 @@ function offline(): typeof fetch {
   }
 }
 
+const deliveryCases = { prepaid: 'COD_NOT_READY', rto: 'CUSTOMER_REFUSED', 'opt-out': 'CUSTOMER_NOT_REACHABLE' } as const
+type DeliveryCase = keyof typeof deliveryCases
+const deliveryKinds: Record<DeliveryCase, DeliveryAction> = { prepaid: 'prepaid', rto: 'rto', 'opt-out': 'opt_out' }
+
+function isDeliveryCase(value: string | undefined): value is DeliveryCase {
+  return value !== undefined && Object.hasOwn(deliveryCases, value)
+}
+
+function statusValue(value: unknown) {
+  if (!value || typeof value !== 'object' || !Object.hasOwn(value, 'status')) return undefined
+  const status: unknown = Reflect.get(value, 'status')
+  return typeof status === 'string' && status.trim() !== '' ? status.trim().toLowerCase() : undefined
+}
+
+async function runDeliveryProbe(sampleCase: DeliveryCase, request: typeof fetch, transport: SandboxReliability, key: string,
+  evidence?: DeliveryEvidence) {
+  const budget = { deadlineMs: Date.now() + 20000, signal: AbortSignal.timeout(20000) }
+  const reason = deliveryCases[sampleCase]
+  const created = await transport.createFixture(request, key, {
+    idempotencyKey: randomUUID(), body: sandboxFixtureBody(reason),
+  }, budget)
+  const fresh = sandboxFixtureResponse.extend({ reason_code: z.literal(reason).optional() })
+    .safeParse(created.kind === 'ok' && created.status === 201 ? created.body : null)
+  const fixture_result = describeDeliveryTransport(created)
+  if (!fresh.success || !isValidShipmentAwb(fresh.data.awb)) return { ok: false, fixture_result, missing: 'fresh_fixture' }
+  const { awb } = fresh.data
+  const lookup = await createTmsClient({ fetch: request, reliability: transport, maxAttempts: 1 })
+    .lookupNdr({ apiKey: key, awb, ...budget })
+  const tenant_fixture_matches = lookup.kind === 'found' && lookup.ndr.ndrId === fresh.data.ndr_id &&
+    lookup.ndr.reasonCode === reason && lookup.ndr.status.toLowerCase() === 'open'
+  const observation = { fixture_result, lookup_category: lookup.kind, tenant_fixture_matches }
+  if (!tenant_fixture_matches) return { ok: false, ...observation, missing: 'matching_open_ndr' }
+  const before = await transport.readShipment(request, key, awb, { ...budget, maxAttempts: 1 })
+  const baseline = describeDeliveryResponse(before.kind === 'ok' ? before.body : null, awb)
+  if (before.kind !== 'ok' || baseline.awb_matches !== true || baseline.explicit_rejection || baseline.pending ||
+    (sampleCase === 'prepaid' && baseline.prepaid_matches === true))
+    return { ok: false, ...observation, before_result: describeDeliveryTransport(before), before: baseline,
+      missing: 'matching_eligible_baseline' }
+  const kind = deliveryKinds[sampleCase]
+  const wire = deliveryWire(kind, awb, randomUUID())
+  const result = await transport.writeDelivery(request, key, kind, async () => wire, budget)
+  const cooldown = deliveryRateLimited(result)
+  const after = cooldown ? { kind: 'cancelled' as const } :
+    await transport.readShipment(request, key, awb, { ...budget, maxAttempts: 1, deferRateLimit: true, stopOn429: true })
+  const classification = classifyDelivery(kind, wire, result, before, after, evidence)
+  const beforeStatus = statusValue(before.body)
+  const afterStatus = after.kind === 'ok' ? statusValue(after.body) : undefined
+  const status_changed = classification.after.awb_matches === true && beforeStatus && afterStatus ?
+    beforeStatus !== afterStatus : null
+  return { ok: classification.classification === 'confirmed' && classification.after.awb_matches === true,
+    ...observation, before_result: describeDeliveryTransport(before), mutation_result: describeDeliveryTransport(result),
+    after_result: cooldown ? { category: 'skipped_rate_limit', http: null } : describeDeliveryTransport(after),
+    status_changed, ...classification,
+    timeline_count_changed: classification.after.awb_matches === true && classification.before.timeline_count !== null &&
+      classification.after.timeline_count !== null ? classification.before.timeline_count !== classification.after.timeline_count : null,
+    observable_state_change: classification.observable_state_change ?? status_changed,
+    ...(classification.classification === 'unconfirmed' ? { missing: 'verified_exact_effect' } : {}) }
+}
+
+function offlineDelivery(sampleCase: DeliveryCase) {
+  const ndr = { awb: 'fixture-' + sampleCase, ndr_id: 'offline', reason_code: deliveryCases[sampleCase],
+    attempted_at: '2026-12-24T00:00:00Z' }
+  let changed = false
+  const request: typeof fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname
+    if (path === '/v1/sandbox/ndr') return Response.json(ndr, { status: 201 })
+    if (path === '/v1/ndr') return Response.json({ data: [{ ...ndr, brand: 'fixture', status: 'open' }], next_page: null })
+    if (path === '/v1/shipments/' + ndr.awb)
+      return Response.json({ awb: ndr.awb, fixture_effect: changed,
+        payment_mode: sampleCase === 'prepaid' && changed ? 'prepaid' : 'cod' })
+    const endpoint = sampleCase === 'prepaid' ? 'payment-mode' : sampleCase
+    if (path !== '/v1/shipments/' + ndr.awb + '/' + endpoint || init?.method !== 'POST' || changed)
+      throw Error('Unexpected synthetic request')
+    changed = true
+    return Response.json({ awb: ndr.awb })
+  }
+  const evidence: DeliveryEvidence = {
+    state: (_kind, snapshot) => snapshot && typeof snapshot === 'object' && Object.hasOwn(snapshot, 'fixture_effect') ?
+      Reflect.get(snapshot, 'fixture_effect') === true : undefined,
+  }
+  return runDeliveryProbe(sampleCase, request, createTmsReliability(), 'synthetic', evidence)
+}
+
 export async function probe(args: string[], request: typeof fetch = fetch, transport = sharedTmsReliability,
   credential?: string) {
   try {
@@ -151,11 +236,16 @@ export async function probe(args: string[], request: typeof fetch = fetch, trans
       if (!isValidApiKey(key)) return { ok: false, failure: 'configuration' }
       return { offline: false, ...await checkPins(request, transport, key) }
     }
-    const allowed = ['--sandbox', '--case', 'address', '--allow-write']
-    if (args.length !== allowed.length || args.some((arg, i) => arg !== allowed[i])) return { ok: false, failure: 'options' }
+    const [mode, caseFlag, sampleCase, approval] = args
+    if (mode === '--offline' && caseFlag === '--case' && isDeliveryCase(sampleCase) && args.length === 3)
+      return { offline: true, ...await offlineDelivery(sampleCase) }
+    if (args.length !== 4 || mode !== '--sandbox' || caseFlag !== '--case' || approval !== '--allow-write' ||
+      (sampleCase !== 'address' && !isDeliveryCase(sampleCase))) return { ok: false, failure: 'options' }
     const key = credential ?? process.env.TMS_API_KEY
     if (!isValidApiKey(key)) return { ok: false, failure: 'configuration' }
-    return { offline: false, ...await run(request, transport, key) }
+    const result = sampleCase === 'address' ? await run(request, transport, key) :
+      await runDeliveryProbe(sampleCase, request, transport, key)
+    return { offline: false, ...result }
   } catch {
     return { ok: false, failure: 'unavailable' }
   }

@@ -62,8 +62,7 @@ checks for Commit 10. All four competing COD action states blocked a second acti
 The synthetic isolation verifier returned 404 in both cross-tenant directions,
 200 for the second tenant and one booking after repeat. Hosted access-log
 verification remains pending. The phrase vocabulary can miss out-of-scope wording.
-Remote opt-out, model privacy controls and the 300-conversation evaluation
-remain future work.
+Model privacy controls and the 300-conversation evaluation remain future work.
 
 ## Persistence boundary · Day 2, Commit 6
 
@@ -197,3 +196,30 @@ shipment can accompany an unconfirmed write. The synthetic writer treats
 attempt fenced against replay. Probe output reports allowlisted field names,
 booleans, counts and fixed categories. Hosted log redaction still needs
 verification.
+
+
+## Commit 12 · Prepaid, return and opt-out boundary
+
+Payment-mode and return changes require a current, unexpired presentation and
+an action-specific confirmation. The app revalidates scope, shipment, NDR
+reason, grant, owner, suppression, lease, action version and the 15-minute
+dispatch window before marking. A valid in-flight request can settle after
+proposal expiry. Receipt storage rechecks the action and lease and rejects
+presentation messages as completion receipts.
+The encrypted action freezes the target and body. The return reason is a
+constant. Payment links, provider bodies and arbitrary receipt fields are
+excluded from customer replies and diagnostics. Discovery reports fixed field
+types, categories, match flags and counts.
+
+STOP commits local suppression first, including under human ownership and after
+authorized ordinary closure. The closed-chat route still verifies the token,
+tenant, grant expiry and revocation. The normal receipt route grants access
+only to a matching stored receipt. Opt-out processing can borrow a valid
+same-tenant credential, while checking the action's own AWB, shipment digest
+and suppression. Provider failures or expired credentials preserve local
+suppression. A grant that fails local authentication is excluded from further
+opt-out selection. Only opt-out is eligible for background dispatch. Shared
+quota applies across interactive and background calls. Background recovery
+moves expired marked prepaid, RTO and opt-outs to review. Marked authorization
+and routing errors preserve uncertainty. Probe diagnostics expose fixed redirect
+and quota categories and skip read-back during a provider cooldown.

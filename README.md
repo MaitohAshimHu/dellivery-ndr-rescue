@@ -32,7 +32,7 @@ Build a delivery recovery system that can:
 | Area | Current status |
 |---|---|
 | Local preview | Implemented and locally tested. Server-side IST date and slot validation and the health endpoint are available. |
-| Database foundation | Isolated PostgreSQL passed fresh installation through 008, upgrade through 006 and 007 with an existing version-1 action and a legacy address proposal, and repeat migration. |
+| Database foundation | Isolated PostgreSQL passed fresh installation through 009, upgrade from 008 with legacy actions preserved and repeat execution. |
 | Read-only TMS AWB reader | Implemented and tested with synthetic responses. A valid lookup uses credential-scoped GETs with a shared rolling quota, deadline-aware read retries, a four-second attempt cap, a 2 MiB streamed body limit, exact AWB matching and runtime response validation. |
 | TMS reliability | PostgreSQL coordinates admission of 30 attempts/minute per credential, with background admission capped at 24 total attempts and six slots reserved for interactive calls. Up to three read attempts, shared 429 cooldown and cancellation. |
 | Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers NDR response shapes and `npm run --silent tms:verify` exercises the typed NDR reader. `npm run --silent tms:shipment-inspect` projects allowlisted shipment and timeline metadata. All three use the shared PostgreSQL quota. |
@@ -41,7 +41,8 @@ Build a delivery recovery system that can:
 | Evaluator API | Both exact POST hooks share a deterministic conversation service behind `EVAL_ENABLED=true` (off by default). It supports five openings in English, Hinglish, Devanagari Hindi and Tamil script. When enabled, the hooks use the sandbox re-attempt adapter, require a corroborated booking before reporting success, and allow one bounded immediate same-key retry. |
 | Live sandbox acceptance | On 24 December 2026, operator-run verification passed live re-attempt acknowledgement, immediate identical-key replay deduplication, repeated confirmation deduplication and two-tenant isolation on fresh synthetic sandbox fixtures. Long-term idempotency retention and action-specific restart reconciliation remain unverified. |
 | Address correction | Local evaluator tests with PostgreSQL and fake transport cover four fields, PIN replacement, confirmation, one targeted write and a durable receipt. The default evaluator collects and corrects drafts, checks PIN serviceability and shows a checked preview. Shipment address writes remain gated on provider evidence. |
-| Remaining scope | Customer web chat, live evaluator address writes (pending provider confirmation evidence), prepaid, RTO, remote opt-out, Gemini runtime integration, operations console, external reminders and evaluation against the 300 sample conversations remain planned. |
+| Prepaid, returns and STOP | The evaluator presents confirmed prepaid and return requests, asks one persisted dispute question, and submits the documented mutations. STOP suppresses outreach immediately and queues one remote opt-out per shipment. Operator sandbox probes left prepaid and opt-out completion unconfirmed and stopped before an RTO write. |
+| Remaining scope | Customer web chat, live evaluator address writes, Gemini runtime integration, operations console, external reminders and evaluation against the 300 sample conversations remain open. |
 | Hosted preview | Cloud hosting (AWS) deployment, persistent production PostgreSQL configuration, HTTPS evaluator verification, proxy access-log redaction and fresh-browser verification remain pending. No public hosted URL or demo credentials are published yet. |
 
 **Phase 02 verification (24 Dec 2026)** — Automated offline (408 tests across 11 files), strict typecheck, production build, loopback smoke, isolated PostgreSQL 17 integration and both synthetic evaluator verification modes passed, including mocked lost-response recovery, exact reconciliation, inconclusive evidence, repeated confirmation and cross-tenant isolation. Separately, operator-run live sandbox checks on 24 December 2026 passed immediate identical-key replay (`ok: true`, `same_key_and_body: true`, `acknowledged: true`, `replay.schedule_delta: 0`) and live evaluator verification with two-tenant isolation (`ok: true`, cross-credential `404`/`404`, second-tenant start `200`, `booking_delta: 1`, `bookings_after_repeat: 1`). Live evidence does not establish long-term idempotency-key retention, independently returned date/slot fields, action-specific correlation IDs in timeline events, or guaranteed reconciliation of ambiguous historical writes after a delayed restart. See the [Foundation](docs/phases/01-foundation.md) and [TMS integration](docs/phases/02-tms.md) checklists.
@@ -49,6 +50,12 @@ Build a delivery recovery system that can:
 **Commit 10 local verification (24 Dec 2026)** — On Node 24.24.0, 69 focused conversation tests and 455 offline tests across 11 files passed, with strict typecheck, production build and loopback smoke. Isolated PostgreSQL 17 passed all 20 openings, verified receipts in four languages and four COD competing-action denials. The synthetic verifier returned two cross-tenant 404s, one new booking and one total after repeat. Live and hosted checks for the expanded scope remain pending.
 
 **Commit 11 local verification (24 Dec 2026)** — Node 24.24.0 passed 250 focused address, conversation and re-attempt tests and 604 offline tests across 12 files. Typecheck, build, loopback smoke, the offline probe and isolated PostgreSQL 17 passed. Database checks include fresh, upgrade and repeat migration through 008, read-only evaluator PIN validation, concurrent confirmation, and a matching shipment after an unconfirmed write. Synthetic scheduling isolation returned two cross-tenant 404s and one booking after repeat. Operator-run sandbox evidence is recorded below.
+
+**Commit 12 acceptance verification (25 Dec 2026)** — Node 24.24.0 passed
+310 focused tests, 664 offline tests across 13 files, strict typecheck, build,
+loopback smoke, isolated PostgreSQL 17.12, synthetic evaluator isolation and
+all four offline probes. The [Phase 03 checklist](docs/phases/03-agent.md)
+records synthetic and operator-run evidence separately.
 
 ## Proposed Architecture
 
@@ -99,6 +106,8 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] Deterministic multilingual openings, interpretation and stale-confirmation checks (offline tests)
 - [x] Verify multilingual booking and migration 007 on disposable PostgreSQL
 - [x] Local address workflow with synthetic transport and migration 008
+- [x] Confirmed prepaid and RTO requests, dispute clarification and evaluator opt-out synchronization
+- [ ] Establish exact provider completion evidence for prepaid, RTO and opt-out
 - [x] Verify sandbox PIN response shape and connect the evaluator PIN reader
 - [ ] Verify the address mutation contract, then verify live evaluator write-back
 - [ ] Operations console and human takeover
@@ -152,7 +161,7 @@ npm run test:db
 ```
 
 For application setup, verify the intended database first. Run the migration
-command twice to check repeatability. An installation through 007 applies only 008. Keep the migration ledger and previously applied files intact.
+command twice to check repeatability. An installation through 008 applies only 009. Keep the migration ledger and previously applied files intact.
 
 ```bash
 npm run db:init
@@ -161,7 +170,7 @@ npm run db:init
 
 ### Persistence and quota configuration
 
-Apply migrations through `db/008.sql` with the command above before running the evaluator or recovery command.
+Apply migrations through `db/009.sql` with the command above before running the evaluator or recovery command.
 Keep the same PostgreSQL database and server secrets across all deployments,
 pollers and CLI processes through 31 January 2027. Generate two independent
 random 32-byte values and store each in canonical padded Base64 in the
@@ -211,7 +220,7 @@ delivery remains future work.
 The existing `EVAL_ENABLED` setting defaults to `false`. Set it to literal
 `true` to register the two evaluator POST routes. Both return HTTP 404 when
 disabled. The enabled service requires `DATABASE_URL`, `IDENTITY_HMAC_KEY`,
-`DATA_ENCRYPTION_KEY` and migrations through 008. The start request supplies
+`DATA_ENCRYPTION_KEY` and migrations through 009. The start request supplies
 its own TMS key. Demo polling remains independently configured.
 
 The [evaluator lifecycle](ARCHITECTURE.md#implemented-evaluator-lifecycle)
@@ -223,7 +232,7 @@ documents the exact envelopes, response errors and service behavior.
 | `FUTURE_DELIVERY_REQUESTED` | Ask for a later date and slot | Re-attempt after confirmation |
 | `ADDRESS_ISSUE` | Ask for house/street, landmark, city and PIN | Collect locally and validate PINs for identified customers. Default evaluator presents a checked preview while writes remain gated |
 | `CUSTOMER_REFUSED` | Ask whether the customer accepts or refuses the delivery | Direct the unresolved issue to seller support |
-| `COD_NOT_READY` | Ask about prepaid or a new slot | Re-attempt on an explicit scheduling request when there is no competing action |
+| `COD_NOT_READY` | Offer prepaid conversion or a new slot | Re-attempt on an explicit scheduling request when there is no competing action |
 
 Openings use the persisted preference for English, Hinglish, Devanagari Hindi or
 Tamil script. Missing and unknown preferences prompt a language choice. A
@@ -310,9 +319,59 @@ completion status or equivalent confirmation signal remains unresolved.
 Live evaluator address writes and hosted checks remain pending.
 
 
+### Confirmed prepaid, returns and STOP
+
+A COD customer can ask about prepaid, request a prepaid conversion or choose
+another eligible appointment. A refusal can lead to a return proposal. The
+service asks once per conversation when the customer disputes an order. A
+customer who changes their mind about a refusal can request delivery review.
+The service issues a separate confirmation command with an action name and
+proposal revision, in the current language. A confirmation expires after 15
+minutes. The transport system handles payment links. Payment-mode confirmation
+does not indicate payment collection. A verified return resolves the
+conversation with the return outcome.
+
+An authorized STOP commits local suppression before the bounded remote attempt.
+The evaluator stays silent. The production server processes up to four eligible
+evaluator opt-out rows per 15-second scan using background quota. It can use a
+valid grant from the same tenant while sending the stored shipment's AWB. An
+expired pre-dispatch lease can be reclaimed. Expired marked leases become
+uncertain. A marked write has no automatic replay. Requests that lack verified
+completion evidence go to review.
+
+The following commands are for operator-run sandbox discovery. Each needs an
+authorized sandbox key and the configured PostgreSQL quota coordinator. Each
+creates a fresh synthetic shipment, checks the matching open NDR under the same
+key, reads its initial state, attempts one mutation and reads back the result.
+
+```bash
+npm run --silent phase3:probe -- --sandbox --case prepaid --allow-write
+npm run --silent phase3:probe -- --sandbox --case rto --allow-write
+npm run --silent phase3:probe -- --sandbox --case opt-out --allow-write
+```
+
+Use `--offline --case <prepaid|rto|opt-out>` for an in-process fixture.
+Live discovery reports fixed status categories, field types, counts and
+identity or state comparisons. A result with
+`classification: "unconfirmed"` and `missing: "verified_exact_effect"`
+means the request or state inspection did not establish the exact effect.
+A required baseline timeout or shipment mismatch defers an unmarked prepaid or
+return request. An opt-out can proceed after local suppression even if optional
+evidence is unavailable. Marked HTTP 401, 403 and 404 are inconclusive. The
+probes skip immediate read-back on HTTP 429 and report the cooldown category.
+
+The operator's prepaid and opt-out probes received HTTP 200 on both the POST
+and the independent shipment GET. Identity matched and timeline count grew
+from one to two in each case. The status did not change, and the prepaid field
+did not match prepaid before or after. These observations leave both outcomes
+unconfirmed. The RTO probe stopped before POST because the baseline GET
+returned HTTP 500. No receipt contract for any of the three was established.
+The default evaluator keeps unfamiliar completion evidence in review. The existing evaluator PIN and address preview
+remain available. Live address mutation confirmation is still pending.
+
 ### Bounded re-attempt recovery
 
-Use the configured application database after applying 008.
+Use the configured application database after applying 009.
 
 ```bash
 npm run --silent tms:reattempt-recover
@@ -346,7 +405,7 @@ The second command produces this successful summary on stdout.
 ```
 
 Start the application with `EVAL_ENABLED` set to `true` and migrations
-through 008. The verifier targets `http://127.0.0.1:3000` by default and uses
+through 009. The verifier targets `http://127.0.0.1:3000` by default and uses
 the same shared quota configuration as the application. Set `TMS_API_KEY`
 for the verification command. Set `EVAL_VERIFY_SECOND_TMS_API_KEY` only for
 the optional two-credential test. Each invocation creates its own fixture.
@@ -504,7 +563,7 @@ with synthetic responses. Hosted acceptance and full M2 remain open.
 
 Run from the repository root with the configured demo `TMS_API_KEY` and
 the existing PostgreSQL quota settings. Migration 004 is the minimum quota
-schema for this inspector. The current application schema is 008.
+schema for this inspector. The current application schema is 009.
 
 ```bash
 npm run --silent tms:shipment-inspect
@@ -657,8 +716,7 @@ Current product scope limits:
 
 - The evaluator checks PIN serviceability and previews the validated address.
   Live address writes await evidence that the provider completed the specific
-  mutation. Phone-number changes, prepaid conversion, RTO and remote opt-out
-  remain outside automated writes.
+  mutation. Prepaid conversion, RTO and remote opt-out requests use documented endpoints. Customer success replies for those actions require evidence of the exact effect. Phone-number changes remain outside automated writes.
 - Customer web chat, operations console, external reminder delivery and Gemini
   runtime AI remain planned.
 - Hosted HTTPS deployment, reverse-proxy access-log redaction, persistent
@@ -686,3 +744,4 @@ planned for Phase 03.
 | 21 Dec 2026 | ChatGPT / Codex | Requirements interpretation, architecture planning, scaffolding, implementation assistance and local aggregate profiling utilities (`scripts/profile-pilot.mjs`). | Local unit tests, typecheck, build and loopback smoke. |
 | 22–23 Dec 2026 | Codex | TMS integration, bounded JSON parsing, shared rolling quota and ingestion with checkpoints, migrations `001`–`004`, encrypted persistence, evaluator workflow, implementation assistance, debugging and regression testing. | Offline tests, typecheck, build, smoke and isolated PostgreSQL 17 integration (synthetic TMS). |
 | 24 Dec 2026 | ChatGPT / Codex / Antigravity | Phase 02 adapter, migrations `005`–`006`, recovery and review. Commit 10 included ChatGPT planning, Codex multilingual routing and migration `007`, and Antigravity read-only review. Commit 11 included ChatGPT planning, Codex address handling and final integration review, and Antigravity PIN diagnostics, response compatibility, tests and docs. | Offline, build, smoke, isolated PostgreSQL 17 and synthetic isolation checks. Final Commit 11 review passed 250 focused and 604 offline tests plus the offline probe. |
+| 24–25 Dec 2026 | Codex | Commit 12 implementation and synthetic verification for action-bound prepaid and returns, dispute clarification, remote opt-out recovery, migration 009, probe tooling and acceptance corrections. | Focused and offline tests, build, smoke, PostgreSQL 17, synthetic isolation and offline probes passed. The operator ran the live probes. |

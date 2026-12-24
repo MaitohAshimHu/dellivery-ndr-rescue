@@ -2,6 +2,7 @@ import { startPolling } from '../server/tms/poll.ts'
 import { serve } from '@hono/node-server'
 import { createServer } from 'vite'
 import { createApp } from '../server/app.ts'
+import { startEvaluatorOptOutWorker } from '../server/eval.ts'
 
 const port = Number(process.env.PORT || 3000)
 const api = serve({ fetch: createApp().fetch, port, hostname: '127.0.0.1' })
@@ -22,3 +23,4 @@ try {
 }
 
 startPolling()
+startEvaluatorOptOutWorker()

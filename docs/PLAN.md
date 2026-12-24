@@ -28,6 +28,13 @@ shipment state and left the mutation receipt unconfirmed. Live address
 write-back and hosted T14 remain pending. T2, T7, T9 and T11 have additional
 local duplicate, STOP, scope and sentinel checks.
 
+Commit 12 implements the local T6 prepaid and refusal flows, and extends
+T7 to remote opt-out request and restart handling. Synthetic transport tests
+exercise confirmed mutations and ambiguous outcomes through both evaluator
+hooks. Operator-run prepaid and opt-out probes left the exact effects
+unconfirmed. The RTO probe stopped on baseline HTTP 500 before writing.
+Live address mutation confirmation and hosted T14 remain open.
+
 ## Acceptance tests
 
 | ID | Exercise | Pass condition |

@@ -1,3 +1,4 @@
+import { deliveryActionChecks } from './delivery-actions.integration.ts'
 import { conversationChecks } from './conversation.integration.ts'
 import { reattemptChecks } from './reattempt.integration.ts'
 import assert from 'node:assert/strict'
@@ -95,7 +96,7 @@ async function testDatabase() {
     await Promise.all([migrate(pool), migrate(pool)])
     await migrate(pool)
     const files = async () => (await pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql', '009.sql'])
     const config = persistenceConfig({
       IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
       DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
@@ -157,7 +158,57 @@ async function testDatabase() {
       pinCheck: { pin: '123456', result: 'serviceable' },
     })
     assert(legacyProposal?.presented)
+    await pool.query(await readFile(new URL('../db/008.sql', import.meta.url), 'utf8'))
+    await pool.query("INSERT INTO schema_migrations(filename) VALUES ('008.sql')")
+    stage = 'upgrade_008'
+    const oldAddress = await confirmProposal(upgradeStore, legacyAddress, {
+      version: (await upgradeChat.load(legacyAddress))!.version, proposal: legacyProposal.version, decision: 'confirm',
+      pinCheck: { pin: '123456', result: 'serviceable' },
+    })
+    assert(oldAddress)
+    const preserved = [oldAddress]
+    for (const kind of ['prepaid', 'rto', 'opt_out'] as const) {
+      const legacy = await upgradeChat.start({ lookupNdr: async ({ awb }) => ({
+        kind: 'found', customerRef: null,
+        ndr: { awb, ndrId: 'legacy-' + kind, reasonCode: kind === 'rto' ? 'CUSTOMER_REFUSED' : 'COD_NOT_READY',
+          brand: 'synthetic', status: 'open', attemptedAt: '2026-12-24T00:00:00Z', preferredLanguage: 'en' },
+      }) }, { scope: 'evaluator', apiKey: 'SYNTHETIC-MIGRATION-' + kind, awb: 'legacy-' + kind })
+      assert(legacy)
+      if (kind === 'opt_out') {
+        await pool.query(`UPDATE conversations SET state='closed',close_reason='closed',closed_at=clock_timestamp()
+          WHERE conversation_id=$1`, [legacy.id])
+        assert((await upgradeChat.inbound(legacy, 'STOP')).suppressed)
+        const stop = (await pool.query<{ id: string }>(`SELECT action_id AS id FROM actions
+          WHERE tenant_id=$1 AND ndr_id='legacy-opt_out' AND kind='opt_out'`, [legacy.tenant])).rows[0]
+        assert(stop)
+        preserved.push(stop.id)
+        continue
+      }
+      assert((await upgradeChat.inbound(legacy, 'Synthetic request')).accepted)
+      const proposal = await saveProposal(upgradeStore, legacy, {
+        version: (await upgradeChat.load(legacy))!.version, change: { kind }, prompt: 'Legacy synthetic presentation',
+      })
+      assert(proposal?.presented)
+      const action = await confirmProposal(upgradeStore, legacy, {
+        version: (await upgradeChat.load(legacy))!.version, proposal: proposal.version, decision: 'confirm',
+      })
+      assert(action)
+      preserved.push(action)
+    }
+    const snapshot009 = async () => (await pool.query(
+      `SELECT action_id,kind,idempotency_key,payload_ciphertext,state,address_wire,suppression_id,shipment_ref
+        FROM actions WHERE action_id=ANY($1::uuid[]) ORDER BY action_id`, [preserved])).rows
+    const before009 = await snapshot009()
+    assert.equal(before009.length, 4)
     await Promise.all([migrate(pool), migrate(pool)])
+    assert.deepEqual(await snapshot009(), before009)
+    assert.equal((await pool.query(`SELECT FROM actions WHERE action_id=ANY($1::uuid[])
+      AND NOT delivery_wire AND delivery_receipt IS NULL`, [preserved])).rowCount, 4)
+    assert.equal((await pool.query(`SELECT FROM conversations WHERE dispute_clarified OR opt_out_grant_invalid`)).rowCount, 0)
+    await pool.query('UPDATE conversations SET dispute_clarified=true WHERE conversation_id=$1', [legacyAddress.id])
+    await migrate(pool)
+    assert.equal((await pool.query('SELECT dispute_clarified FROM conversations WHERE conversation_id=$1',
+      [legacyAddress.id])).rows[0].dispute_clarified, true)
     assert.equal(await confirmProposal(upgradeStore, legacyAddress, {
       version: (await upgradeChat.load(legacyAddress))!.version, proposal: legacyProposal.version, decision: 'confirm',
       pinCheck: { pin: '123456', result: 'serviceable' }, addressIdentity: 'new-binding',
@@ -168,7 +219,7 @@ async function testDatabase() {
     assert.equal(after007?.payload_version, 1)
     assert.equal(after007?.state, 'pending')
     await migrate(pool)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql', '009.sql'])
     stage = 'migrations'
     // Recreate only this disposable schema's tables in the original 001 state.
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
@@ -184,7 +235,7 @@ async function testDatabase() {
     // Exercise migration from an untracked 001 installation all the way through 004.
     await pool.query('DROP TABLE schema_migrations')
     await migrate(pool)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql', '009.sql'])
     assert.equal((await pool.query('SELECT reason_code FROM ndr_events')).rows[0].reason_code, 'original')
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
     await pool.query('CREATE SCHEMA ' + schema)
@@ -292,7 +343,7 @@ async function testDatabase() {
       ).rows[0].credential_fingerprint.equals(fingerprint),
     )
     await migrate(pool)
-    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql'])
+    assert.deepEqual(await files(), ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql', '009.sql'])
     assert.equal((await pool.query("SELECT next_page FROM ndr_poll_progress WHERE tenant_id='progress-only'")).rows[0].next_page, 7)
     assert.deepEqual(await beforeUpgrade(), original)
     assert.deepEqual((await pool.query('SELECT * FROM ndr_poll_progress')).rows, progress)
@@ -424,6 +475,7 @@ async function testDatabase() {
     const second = new Pool({ ...testOptions, max: 2 })
     try {
       await persistenceChecks(pool, second, name => { stage = name })
+      await deliveryActionChecks(pool, second, config, name => { stage = name })
       await conversationChecks(pool, second, config, name => { stage = name })
       await reattemptChecks(pool, second, config, name => { stage = name })
       stage = 'operator_eval_verify_http'
