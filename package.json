@@ -17,6 +17,7 @@
     "pilot": "node scripts/profile-pilot.mjs",
     "smoke": "node scripts/smoke.mjs",
     "eval:verify": "node --env-file-if-exists=.env scripts/eval-verify-cli.ts",
+    "gemini:verify": "node scripts/gemini-verify.ts",
     "phase3:probe": "node --env-file-if-exists=.env scripts/phase3-probe.ts",
     "test:db": "node --env-file-if-exists=.env tests/postgres.integration.ts",
     "tms:sync": "node --env-file-if-exists=.env scripts/tms-sync.ts",

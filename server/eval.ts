@@ -3,6 +3,7 @@ import { messageInput, startInput, startOutput, turnOutput } from '../shared/con
 import { conversationService, ConversationError } from './conversation.ts'
 import type { TurnBudget } from './conversation.ts'
 import { deliveryWorkerPass, startOptOutWorker } from './delivery-dispatch.ts'
+import { createGeminiInterpreter } from './gemini.ts'
 import { createDeliveryClient } from './tms/delivery-actions.ts'
 import { createPool } from './db.ts'
 import { ConfigurationError, persistenceConfig } from './persistence/protection.ts'
@@ -41,7 +42,7 @@ function createDefaultRuntime() {
   const service = conversationService(store,
     createTmsClient({ reportFailure: (result, status) => diagnostic('ndr_lookup', result, status) }),
     createReattemptClient({ evidence: sandboxEvidence, report: diagnostic }),
-    createAddressPinClient(fetch, sharedTmsReliability), delivery)
+    createAddressPinClient(fetch, sharedTmsReliability), delivery, createGeminiInterpreter())
   return { store, service, delivery }
 }
 

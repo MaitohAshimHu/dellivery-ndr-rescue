@@ -35,6 +35,17 @@ hooks. Operator-run prepaid and opt-out probes left the exact effects
 unconfirmed. The RTO probe stopped on baseline HTTP 500 before writing.
 Live address mutation confirmation and hosted T14 remain open.
 
+Commit 13 adds an optional Gemini date or slot clarification for a fully
+allowlisted scheduling phrase with AQ.-style API key compatibility.
+Verification passed 744 automated tests (80 focused Gemini tests), 6/6
+offline Gemini cases, 2/2 live synthetic Gemini cases (max latency 1359 ms,
+237 total tokens) and independent AGY review (GO). Synthetic coverage
+exercises T10–11 and T13, including failure fallback, exact request
+inspection and four languages. Prior PostgreSQL regression cases cover state
+changes while inference is pending, STOP, deterministic confirmation and
+tenant isolation. Real-world customer conversation accuracy, outstanding TMS
+mutation evidence and hosted checks remain open.
+
 ## Acceptance tests
 
 | ID | Exercise | Pass condition |

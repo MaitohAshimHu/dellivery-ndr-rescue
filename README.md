@@ -42,7 +42,8 @@ Build a delivery recovery system that can:
 | Live sandbox acceptance | On 24 December 2026, operator-run verification passed live re-attempt acknowledgement, immediate identical-key replay deduplication, repeated confirmation deduplication and two-tenant isolation on fresh synthetic sandbox fixtures. Long-term idempotency retention and action-specific restart reconciliation remain unverified. |
 | Address correction | Local evaluator tests with PostgreSQL and fake transport cover four fields, PIN replacement, confirmation, one targeted write and a durable receipt. The default evaluator collects and corrects drafts, checks PIN serviceability and shows a checked preview. Shipment address writes remain gated on provider evidence. |
 | Prepaid, returns and STOP | The evaluator presents confirmed prepaid and return requests, asks one persisted dispute question, and submits the documented mutations. STOP suppresses outreach immediately and queues one remote opt-out per shipment. Operator sandbox probes left prepaid and opt-out completion unconfirmed and stopped before an RTO write. |
-| Remaining scope | Customer web chat, live evaluator address writes, Gemini runtime integration, operations console, external reminders and evaluation against the 300 sample conversations remain open. |
+| Gemini scheduling clarification | Implemented behind `GEMINI_ENABLED=true`. The evaluator uses fixed scheduling categories for eligible ambiguous turns, supports AQ.-style dot-containing API keys, and passed 6/6 offline and 2/2 live synthetic evaluation cases (max 1359 ms, 237 total tokens). Independent AGY review: GO. Real-world customer conversation accuracy remains unverified. |
+| Remaining scope | Customer web chat, live evaluator address writes, operations console, external reminders and evaluation against the 300 sample conversations remain open. |
 | Hosted preview | Cloud hosting (AWS) deployment, persistent production PostgreSQL configuration, HTTPS evaluator verification, proxy access-log redaction and fresh-browser verification remain pending. No public hosted URL or demo credentials are published yet. |
 
 **Phase 02 verification (24 Dec 2026)** — Automated offline (408 tests across 11 files), strict typecheck, production build, loopback smoke, isolated PostgreSQL 17 integration and both synthetic evaluator verification modes passed, including mocked lost-response recovery, exact reconciliation, inconclusive evidence, repeated confirmation and cross-tenant isolation. Separately, operator-run live sandbox checks on 24 December 2026 passed immediate identical-key replay (`ok: true`, `same_key_and_body: true`, `acknowledged: true`, `replay.schedule_delta: 0`) and live evaluator verification with two-tenant isolation (`ok: true`, cross-credential `404`/`404`, second-tenant start `200`, `booking_delta: 1`, `bookings_after_repeat: 1`). Live evidence does not establish long-term idempotency-key retention, independently returned date/slot fields, action-specific correlation IDs in timeline events, or guaranteed reconciliation of ambiguous historical writes after a delayed restart. See the [Foundation](docs/phases/01-foundation.md) and [TMS integration](docs/phases/02-tms.md) checklists.
@@ -56,6 +57,18 @@ Build a delivery recovery system that can:
 loopback smoke, isolated PostgreSQL 17.12, synthetic evaluator isolation and
 all four offline probes. The [Phase 03 checklist](docs/phases/03-agent.md)
 records synthetic and operator-run evidence separately.
+
+**Commit 13 verification (25 Dec 2026)** — 744 automated tests passed
+across 14 files, including 80 focused Gemini tests; strict typecheck,
+production build and `git diff --check` passed. The offline Gemini probe
+passed 6/6 evaluation cases across four languages, skipped eight ineligible
+messages and fell back on a conflicting suggestion and an abstention. The
+live synthetic Gemini probe passed 2/2 cases (max latency 1359 ms, total
+tokens 237), verifying AQ.-style API key compatibility. Independent AGY
+review: GO. Prior local checks on Node 24.24.0 also passed loopback smoke,
+the PostgreSQL 17.12 suite and synthetic evaluator isolation (404/404 and
+one booking after repeat). Real-world customer conversation accuracy,
+outstanding TMS evidence and hosted acceptance remain unverified.
 
 ## Proposed Architecture
 
@@ -85,7 +98,7 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 | Backend | Hono |
 | Database | PostgreSQL |
 | Schema validation | Zod |
-| AI inference | Gemini API (planned, Phase 03 — not used at runtime yet) |
+| AI inference | Gemini Developer API, optional structured scheduling clarification |
 | Testing | Vitest |
 | CI | GitHub Actions |
 | Containerization | Docker |
@@ -111,7 +124,8 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] Verify sandbox PIN response shape and connect the evaluator PIN reader
 - [ ] Verify the address mutation contract, then verify live evaluator write-back
 - [ ] Operations console and human takeover
-- [ ] Runtime AI safety and privacy controls (planned with Phase 03)
+- [x] Opt-in Gemini scheduling clarification with local input allowlisting and simulated verification
+- [ ] Operator-run live Gemini contract verification and measured interpretation quality
 - [ ] Automated evaluation harness on supplied conversations and performance measurement
 
 ## Local Development
@@ -146,6 +160,35 @@ No public hosted URL or demo login credentials are published yet.
 npm run check
 npm run smoke
 ```
+
+### Optional Gemini scheduling clarification
+
+The evaluator always parses locally first. For an ambiguous scheduling phrase
+in an open unreachable or future-delivery conversation without a stored proposal revision,
+the allowlist can send a language category, an ambiguity cue, relative day
+offsets and slot categories. Gemini can suggest asking about the date or slot.
+The evaluator checks every suggestion against current local evidence and uses
+the existing localized prompts. It keeps the usual deterministic reply on
+provider failure or abstention. STOP and address collection use the local flow.
+
+| Server setting | Default | Purpose |
+|---|---|---|
+| `GEMINI_ENABLED` | `false` | Use literal `true` to enable Gemini for eligible evaluator turns. |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Approved model identifier. Model access depends on the operator's Gemini project. |
+| `GEMINI_API_KEY` | Unset | Server-side Gemini Developer API key (16–256 chars: letters, digits, `.`, `_`, `-`). |
+
+The offline probe stays isolated from `.env` and uses simulated responses.
+The live operator probe loads `.env` (shell exports take precedence), sends at
+most two invented scheduling hints and prints aggregate results, latency and
+reported token counts.
+
+```bash
+npm run --silent gemini:verify -- --offline
+GEMINI_ENABLED=true node --env-file-if-exists=.env scripts/gemini-verify.ts --live
+```
+
+See the [runtime flow and process limits](ARCHITECTURE.md#6-ai-and-business-logic)
+and the [input privacy boundary](docs/SECURITY.md#runtime-gemini-privacy-boundary).
 
 ### Database and demo ingestion
 
@@ -688,8 +731,10 @@ evaluation and runtime inference:
 3. **Automated evaluation:** replaying the 300 sample conversations against
    expected outcomes remains planned work (Phase 05); no accuracy figure is
    claimed yet.
-4. **Runtime inference:** Gemini-based interpretation of customer messages is
-   planned for Phase 03 and is not active in the current application.
+4. **Simulated inference verification:** injected Gemini responses exercise six
+   invented scheduling cases and the privacy and authorization boundaries.
+5. **Runtime inference:** the optional Gemini adapter receives fixed scheduling
+   features. Live model behavior and accuracy remain unverified.
 
 The supplied pilot dataset is not assumed to represent live production traffic
 or to be suitable for unrestricted external processing.
@@ -717,8 +762,8 @@ Current product scope limits:
 - The evaluator checks PIN serviceability and previews the validated address.
   Live address writes await evidence that the provider completed the specific
   mutation. Prepaid conversion, RTO and remote opt-out requests use documented endpoints. Customer success replies for those actions require evidence of the exact effect. Phone-number changes remain outside automated writes.
-- Customer web chat, operations console, external reminder delivery and Gemini
-  runtime AI remain planned.
+- Customer web chat, operations console and external reminder delivery remain
+  planned. The optional Gemini path covers a narrow set of scheduling phrases.
 - Hosted HTTPS deployment, reverse-proxy access-log redaction, persistent
   backups and production retention scheduling remain pending.
 
@@ -733,11 +778,10 @@ Current product scope limits:
 ## AI Usage Log
 
 This repository used AI coding assistants during development, debugging,
-test generation, review and documentation preparation. Operator-run live
-sandbox checks are recorded in the status and phase documentation above
-rather than here, since they were executed manually. The runtime application
-does **not** yet use Gemini or any external LLM; runtime AI integration is
-planned for Phase 03.
+test generation, review and documentation preparation. The status and phase
+checklists record operator-run TMS sandbox checks. Runtime Gemini clarification
+is a separate, opt-in feature verified with simulated responses and a 2/2
+live synthetic operator probe.
 
 | Date | Tool | Engineering activity | Verification |
 |---|---|---|---|
@@ -745,3 +789,4 @@ planned for Phase 03.
 | 22–23 Dec 2026 | Codex | TMS integration, bounded JSON parsing, shared rolling quota and ingestion with checkpoints, migrations `001`–`004`, encrypted persistence, evaluator workflow, implementation assistance, debugging and regression testing. | Offline tests, typecheck, build, smoke and isolated PostgreSQL 17 integration (synthetic TMS). |
 | 24 Dec 2026 | ChatGPT / Codex / Antigravity | Phase 02 adapter, migrations `005`–`006`, recovery and review. Commit 10 included ChatGPT planning, Codex multilingual routing and migration `007`, and Antigravity read-only review. Commit 11 included ChatGPT planning, Codex address handling and final integration review, and Antigravity PIN diagnostics, response compatibility, tests and docs. | Offline, build, smoke, isolated PostgreSQL 17 and synthetic isolation checks. Final Commit 11 review passed 250 focused and 604 offline tests plus the offline probe. |
 | 24–25 Dec 2026 | Codex | Commit 12 implementation and synthetic verification for action-bound prepaid and returns, dispute clarification, remote opt-out recovery, migration 009, probe tooling and acceptance corrections. | Focused and offline tests, build, smoke, PostgreSQL 17, synthetic isolation and offline probes passed. The operator ran the live probes. |
+| 25 Dec 2026 | Codex / Antigravity | Commit 13 implementation of allowlisted scheduling hints, bounded Gemini REST integration, deterministic clarification validation, AQ.-style API key compatibility fix, synthetic tests, live-probe docs and independent AGY review. | 744 automated tests (80 focused Gemini), 6/6 offline and 2/2 live synthetic Gemini cases passed (max 1359 ms, 237 tokens). Independent AGY review: GO. Real-world customer conversation accuracy, outstanding TMS evidence and hosted acceptance remain unverified. |

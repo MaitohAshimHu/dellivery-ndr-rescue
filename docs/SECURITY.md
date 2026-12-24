@@ -31,20 +31,30 @@ Use tests T1–T14 in [PLAN.md](PLAN.md). Keep public reports free of private da
 Phone-number changes are not currently represented as a supported TMS operation
 and remain outside automated write scope unless a provider endpoint is documented.
 
-## Planned runtime AI privacy boundaries (Phase 03 — not yet implemented)
+## Runtime Gemini privacy boundary
 
-The current application does not call Gemini or any external LLM. When runtime
-AI integration is added in Phase 03, it is planned to enforce these boundaries:
+Optional Gemini inference receives one JSON object with a language category,
+ambiguity cue, zero to two relative day offsets and zero to two slot
+categories. A local grammar must match the entire phrase and emit fixed
+enum values. Unknown words, digits in any script, labels, links, control
+characters and instructions outside the grammar fail the match. The provider
+receives no customer text, history, address, PIN, phone, identifier or TMS
+credential. Existing local processing handles address and phone data.
 
-- Extract necessary phone numbers and addresses locally.
-- Keep raw sensitive customer details out of model prompts.
-- Send only minimized, sanitized model inputs.
-- Fall back to deterministic processing or human review when sanitization cannot
-  be established.
-- Validate structured model outputs against strict schemas in code.
-- Keep business authorization in application code; never permit the model to
-  directly authorize a shipment mutation.
-- Never promise refunds, discounts or unsupported benefits.
+The adapter sends its own server credential in `x-goog-api-key` to the fixed
+Gemini API origin. Redirects are rejected. The API key stays outside browser
+configuration, URLs and metrics. Response bodies and failures remain inside
+the adapter, which exposes only validated clarification topics and fixed
+aggregate counters, latency and token counts. The application emits no prompt,
+provider response, credential or customer identifier in model diagnostics.
+Hosted tracing and access-log redaction remain deployment checks.
+
+Inference runs after the initial snapshot transaction ends. Before storing a
+clarification, the service rechecks the bound conversation under lock and
+validates ownership, suppression, authorization, version, proposal and
+current IST day. The strict schema permits only `date`, `slot` and `none`.
+Local evidence must support the topic. The selected reply comes from existing
+multilingual templates, and this branch cannot create a proposal or action.
 
 The deterministic conversation path keeps normalized classification local and
 stores customer messages encrypted. Opening templates receive only the persisted
@@ -55,7 +65,15 @@ withdrawal takes precedence over mixed shipment instructions and suppresses
 outreach during takeover or a pending action. The evaluator remains silent on
 opt-out. An already dispatched action may need reconciliation.
 
-Offline regressions cover mixed correction and opt-out phrasing, language
+Offline tests inspect the full outbound request with synthetic privacy
+sentinels and reject injected instructions, identifiers, conflicting
+suggestions and malformed output. Simulated inference tests (6/6 offline) and
+a 2/2 live synthetic operator probe (AQ.-style API key compatibility, max
+1359 ms, 237 total tokens) exercise the provider boundary. Real-world
+customer conversation accuracy, broader live provider behavior and hosted
+privacy remain unverified.
+
+Offline regressions also cover mixed correction and opt-out phrasing, language
 evidence and both SQL reason predicates. The isolated PostgreSQL 17 suite passed
 synthetic sentinel, stale-proposal, wrong-tenant, closed-NDR and revoked-grant
 checks for Commit 10. All four competing COD action states blocked a second action.

@@ -169,3 +169,25 @@ target state transition. The RTO probe stopped on a baseline HTTP 500 before
 dispatch. Keep the three receipt contracts unverified. Report the fixed
 payment-mode category, redirect flag and quota data in diagnostics, and skip
 read-back during upstream cooldown.
+
+### Commit 13 · Allowlisted Gemini scheduling clarification
+
+Require a full match against a small multilingual scheduling grammar before
+constructing provider input. Sending categories instead of redacted prose
+avoids relying on name or address recognition for privacy. This limits
+coverage for open-ended text and privacy-sensitive contexts. The model can
+choose a clarification topic supported by local candidates. Existing reply
+templates and deterministic authorization keep it outside shipment decisions.
+
+Use native fetch and the official Gemini structured-output REST contract.
+Run inference between the snapshot and the locked turn. If another turn,
+takeover or STOP changes the snapshot, reject the pending response before it
+stores a message or updates a proposal. An IST date rollover falls back to
+deterministic processing with the new date.
+
+Keep admission limits, cooldown and counters in memory across tenants of one
+evaluator process. A 2.5-second cap, one attempt and no queue protect the
+existing turn budget. Replicas and restarts have independent limits. Live
+synthetic verification passed 2/2 cases (AQ.-style API key compatibility, max
+1359 ms, 237 total tokens); revisit coverage and provider coordination when
+measured real-world traffic and accuracy justify changes.

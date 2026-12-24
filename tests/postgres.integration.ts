@@ -1,4 +1,5 @@
 import { deliveryActionChecks } from './delivery-actions.integration.ts'
+import { geminiChecks } from './gemini.integration.ts'
 import { conversationChecks } from './conversation.integration.ts'
 import { reattemptChecks } from './reattempt.integration.ts'
 import assert from 'node:assert/strict'
@@ -477,6 +478,7 @@ async function testDatabase() {
       await persistenceChecks(pool, second, name => { stage = name })
       await deliveryActionChecks(pool, second, config, name => { stage = name })
       await conversationChecks(pool, second, config, name => { stage = name })
+      await geminiChecks(pool, second, config, name => { stage = name })
       await reattemptChecks(pool, second, config, name => { stage = name })
       stage = 'operator_eval_verify_http'
       await checkEvaluatorCli(pool, input)

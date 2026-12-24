@@ -1,10 +1,10 @@
 # System Architecture
 
-**Status:** Local preview, multilingual evaluator hooks, sandbox re-attempts, evaluator PIN checks, synthetic address write-back and guarded delivery mutations implemented
+**Status:** Local preview, multilingual evaluator hooks, sandbox re-attempts, evaluator PIN checks, synthetic address write-back, guarded delivery mutations and optional Gemini clarification implemented
 **Last updated:** 25 December 2026
 
 The local preview serves the UI, health and delivery scheduling endpoints.
-Behind `EVAL_ENABLED=true`, both evaluator hooks share one deterministic
+Behind `EVAL_ENABLED=true`, both evaluator hooks share one deterministic-first
 conversation service. Commit 10 adds five NDR openings in four languages and
 expands the confirmed re-attempt reason policy through migration 007. All 455 offline tests and loopback smoke passed. Isolated PostgreSQL 17 verified
 20 openings and localized receipts in four languages. Live verification of the
@@ -14,7 +14,10 @@ two-tenant isolation. Commit 11 adds local address correction with synthetic
 transport. Commit 12 adds confirmed prepaid conversion and returns, one-time
 dispute clarification, and evaluator opt-out synchronization. The exact live
 receipts for these three actions and address writes await provider evidence.
-Customer web chat, Gemini, operations console and hosted deployment remain planned.
+Commit 13 adds optional Gemini scheduling clarification with offline (6/6)
+and live synthetic (2/2) verification (real-world accuracy remains
+unverified). Customer web chat, operations console and hosted deployment
+remain planned.
 
 ## 1. Design Objectives
 
@@ -61,7 +64,7 @@ flowchart TD
 | NDR Ingestion | Retrieve and process failed delivery events | Implemented (sandbox-verified) |
 | Conversation Orchestrator | Manage conversation state and customer interactions | Five NDR openings in English, Hinglish, Devanagari Hindi and Tamil |
 | Customer Chat | Provide a WhatsApp-style communication interface | Planned (preview UI only) |
-| Intent and language | Classify bounded customer text and render reviewed templates | Deterministic. Gemini runtime integration is planned. |
+| Intent and language | Classify bounded customer text and render reviewed templates | Deterministic first with optional structured Gemini clarification for ambiguous scheduling. |
 | Business Rules | Validate proposed actions and customer confirmations | Implemented (IST window, proposals, confirmation) |
 | TMS Integration | Retrieve shipment information and execute authorized updates | Implemented (re-attempt write-back & immediate replay sandbox-verified) |
 | PostgreSQL | Persist application state, shipment events and operational records | Migrations `001`–`009` verified on isolated PostgreSQL. |
@@ -439,7 +442,7 @@ Each dry run also participates in PostgreSQL quota accounting.
 | React and Vite | Interactive customer and operational interfaces |
 | PostgreSQL | Persistent storage, transactions and data integrity |
 | Zod | Runtime validation of external and internal data |
-| Gemini API | Planned multilingual intent extraction (Phase 03; not used at runtime) |
+| Gemini API | Optional date or slot clarification from fixed local scheduling features |
 | Vitest | Automated unit and integration testing |
 | Docker | Portable development and deployment environments |
 
@@ -581,28 +584,51 @@ because pg returns bigint as text.
 
 ## 6. AI and Business Logic
 
-**Status:** Planned for Phase 03. No external LLM or Gemini API call is active
-in the current runtime.
+Phase 03 adds opt-in scheduling assistance in the shared evaluator
+conversation service. All turns start with deterministic interpretation.
+Only ambiguous phrases in an open unreachable or future-delivery chat
+in bot ownership, with a valid grant and no stored proposal revision, can reach the provider.
+The local matcher requires a fully recognized scheduling phrase. For example,
+the only dynamic content for a choice between time slots tomorrow is
+`{"language":"en","cue":"alternatives","relativeDays":[1],"slots":["morning","evening"]}`.
 
-The target architecture separates natural language interpretation from business
-action authorization:
+The snapshot read completes before `generateContent`. The adapter uses the
+fixed Gemini API origin, the server-only API-key header, redirect rejection,
+a 16 KiB streamed JSON reader and a strict one-field result with topic
+`date`, `slot` or `none`. A returned topic must be supported by the local
+ambiguity evidence. After inference the normal tenant and conversation locks
+protect the authorization, suppression, ownership, state, version, shipment
+reason and proposal checks. Relative dating is rechecked against the current
+IST day. A newer turn or takeover produces a conflict, and STOP produces the
+existing missing-session response to the pending turn. An IST date rollover
+uses the deterministic interpretation under the current date.
 
-- **Planned AI-assisted processing:** language identification, intent
-  classification, structured extraction and disambiguation of unclear replies,
-  using minimized and sanitized inputs only.
-- **Application-level business rules (implemented):** IST date and slot
-  eligibility, customer confirmation requirements, permitted shipment actions,
-  customer opt-out and human escalation policies.
+An accepted topic adds one inbound message and one reviewed localized
+clarification. This branch has no proposal or action operation. Explicit
+confirmation, immutable action creation and transport verification remain in
+the deterministic flow. Abstention, unsupported output, failed preprocessing,
+disabled configuration and provider failures use the normal local reply.
 
-When Phase 03 introduces Gemini:
+The adapter makes one attempt for an eligible turn and caps it at 2.5 seconds,
+with 1.5 seconds reserved for the rest of the turn and a 400 ms minimum
+available call budget. It shares two in-flight slots, ten admissions per
+rolling minute and 120 per rolling day across evaluator tenants in a process.
+HTTP 429 uses `Retry-After` with a 30-second default and a one-second minimum.
+Authentication and unavailable-model errors cool down for one minute and
+5xx responses for five seconds. Admissions, cooldown and telemetry reset on
+restart and are independent across replicas. Counters report fixed
+outcomes, call latency and validated token counts when present. A provider
+suggestion count is independent of whether the reply later passes the
+conversation checks.
 
-- Address fields are collected locally. Phone changes remain unsupported.
-- Raw sensitive customer details will stay out of model prompts.
-- Failures to establish safe sanitization will fall back to deterministic
-  processing or human review.
-- Structured model outputs will be validated in code; the model will never
-  directly authorize a shipment mutation or promise refunds, discounts or
-  unsupported benefits.
+The [Gemini model documentation](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite)
+lists structured output support. The adapter follows the
+[generateContent REST contract](https://aistudio.google.com/api-reference/generate-content/generate-content)
+and [structured output schema guidance](https://ai.google.dev/gemini-api/docs/structured-output).
+The live synthetic probe verified 2/2 cases (AQ.-style API key
+compatibility, max latency 1359 ms, 237 total tokens). Real-world customer
+conversation accuracy, sustained production costs and hosted acceptance remain
+open.
 
 ## 7. Reliability Considerations
 
@@ -633,10 +659,11 @@ business-action confirmation, idempotent dispatch markers, STOP suppression,
 human ownership enforcement and separation of synthetic and live verification
 paths.
 
-**Planned controls (Phase 03 and deployment):** local PII extraction and
-minimization before external Gemini prompts, fallback on sanitization failure,
-hosted reverse-proxy access-log redaction, encrypted backups and scheduled
-retention cleanup.
+**Gemini controls:** full local phrase allowlisting, enum-only input, fixed
+provider endpoint, bounded and validated output, and deterministic fallback.
+
+**Planned deployment controls:** hosted reverse-proxy access-log redaction,
+encrypted backups and scheduled retention cleanup.
 
 Detailed security boundaries are documented in [SECURITY.md](docs/SECURITY.md).
 
@@ -648,8 +675,8 @@ The following areas remain open for upcoming phases and deployment:
   correlation IDs for delayed restart reconciliation.
 - Provider opt-out completion evidence and phone-number change availability (not
   currently represented as a supported TMS operation).
-- Gemini model selection, prompt sanitization verification and inference costs
-  (Phase 03).
+- Real-world customer conversation accuracy and sustained inference costs for
+  Gemini (2/2 live synthetic cases verified; max 1359 ms, 237 total tokens).
 - Background job scheduling, external reminder delivery and operations console
   UX (Phase 04).
 - Hosted cloud deployment, HTTPS deadlines, proxy access-log privacy, backups

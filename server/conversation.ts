@@ -8,6 +8,8 @@ import { chooseLanguage, openingCopy, responseCopy } from './conversation-copy.t
 import { explicitRequest, interpret, isStop, responseLanguage, storedLanguage } from './conversation-intent.ts'
 import type { Choice, Intent, Language } from './conversation-intent.ts'
 import type { DatabaseBudget } from './db.ts'
+import type { InterpretationClient } from './gemini.ts'
+import { permitsClarification, prepareSchedulingHint } from './interpretation-input.ts'
 import { allowsReattempt, supportsOpening } from './ndr-policy.ts'
 import { addressResult, currentAddress, currentDeliveryAction, deliveryActionResult, loadReattempt, reattemptResult } from './persistence/actions.ts'
 import { conversations } from './persistence/conversations.ts'
@@ -236,8 +238,14 @@ function isRepeat(input: Intent, target: StoredReattempt) {
     (!input.choice.date || input.choice.date === target.date) && (!input.choice.slot || input.choice.slot === target.slot))
 }
 
+function canAskForClarification(row: Conversation) {
+  return eligible(row) && row.ndrStatus?.toLowerCase() === 'open' && row.proposal === null &&
+    (row.state === 'open' || row.state === 'collecting') &&
+    (row.reasonCode === 'CUSTOMER_NOT_REACHABLE' || row.reasonCode === 'FUTURE_DELIVERY_REQUESTED')
+}
+
 export function conversationService(store: Store, tms: TmsClient, client?: ReattemptClient, address?: AddressClient,
-  delivery?: DeliveryClient) {
+  delivery?: DeliveryClient, interpreter?: InterpretationClient) {
   async function resolveAction(ref: Ref, action: string, budget: TurnBudget, advance: boolean) {
     const scoped = { ...store, budget, signal: budget.signal }
     if (client && advance) {
@@ -266,6 +274,12 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     const sessions = conversations(store.pool, store.config, { budget })
     const before = await sessions.load(ref)
     if (!before) throw new ConversationError('missing')
+    const beforeTime = interpreter && !store.transactionClient && canAskForClarification(before) ?
+      store.businessClock?.() ?? before.databaseTime : undefined
+    const hint = beforeTime ? prepareSchedulingHint(text, beforeTime) : undefined
+    // The snapshot read has committed. STOP, takeover and other turns can proceed during inference.
+    const suggestion = hint ? await interpreter?.suggest(hint, budget).catch(() => undefined) : undefined
+    budget.signal.throwIfAborted()
     const result = await locked({ ...store, signal: budget.signal, budget }, ref, async (db, row) => {
       if (!row.authorized || row.suppressed) throw new ConversationError('missing')
       const scoped = { ...store, transactionClient: db, signal: budget.signal, budget }
@@ -280,10 +294,16 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         if (!text.trim()) return output()
       }
       const now = store.businessClock?.() ?? row.databaseTime
+      if (hint && (row.version !== before.version || row.reasonCode !== before.reasonCode || row.ndr !== before.ndr ||
+        row.state !== before.state || !canAskForClarification(row))) throw new ConversationError('conflict')
       const existing = await loadReattempt(scoped, ref)
       const input = interpret(text, now, existing?.target.date)
       const said = deliveryConfirmation(text)
-      const language = said ? storedLanguage(row.language) : responseLanguage(text, input, row.language)
+      const localHint = suggestion && beforeTime && deliveryWindow(now)[0]?.date === deliveryWindow(beforeTime)[0]?.date ?
+        prepareSchedulingHint(text, now, input) : undefined
+      const clarification = localHint && permitsClarification(localHint, suggestion) ? suggestion : undefined
+      const language = said ? storedLanguage(row.language) : responseLanguage(text, input, row.language) ??
+        (clarification && localHint?.language !== 'mixed' ? localHint?.language : undefined)
       if (row.reasonCode === 'ADDRESS_ISSUE' && row.proposal && row.owner === 'bot' &&
         (matchesConfirmation(text, row.proposal) || (row.closeReason === 'resolved' && (input.kind === 'confirm' || input.kind === 'status')))) {
         const item = await currentAddress(db, row)
@@ -339,6 +359,11 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       }
       const updated = await readConversation(db, ref)
       if (!updated?.authorized) throw new ConversationError('missing')
+      if (clarification) {
+        const text = responseCopy(language)[clarification]
+        if (!await chat.reply(ref, updated.version, text)) throw new ConversationError('conflict')
+        return output(text)
+      }
       if (updated.reasonCode === 'ADDRESS_ISSUE' &&
         ['address', 'unknown', 'confirm', 'ack', 'status', 'choose_language', 'invalid'].includes(input.kind))
         return collectAddress(scoped, updated, text, input, !!address?.write)
