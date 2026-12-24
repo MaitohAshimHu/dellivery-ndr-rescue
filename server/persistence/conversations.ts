@@ -71,6 +71,10 @@ export function isStop(text: string) {
   return /^stop[.!]?$/i.test(text.trim())
 }
 
+export function evaluatorTenant(config: Config, apiKey: string) {
+  return 'eval_' + config.digest('tenant', 'evaluator', apiKey).toString('hex')
+}
+
 export function conversations(pool: Pool, config: Config, options: Pick<Store, 'transactionClient' | 'signal' | 'budget'> = {}) {
   const store = { pool, config, ...options }
 
@@ -129,7 +133,7 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
       const tenant =
         input.scope === 'demo'
           ? input.tenant
-          : 'eval_' + config.digest('tenant', 'evaluator', apiKey).toString('hex')
+          : evaluatorTenant(config, apiKey)
       if (!tenant.trim() || tenant !== tenant.trim() || tenant === apiKey) return null
       store.signal?.throwIfAborted()
       const result = await tms.lookupNdr({ apiKey, awb, identity: { tenant, config } })

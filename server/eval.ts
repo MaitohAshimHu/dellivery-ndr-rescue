@@ -3,10 +3,12 @@ import { messageInput, startInput, startOutput, turnOutput } from '../shared/con
 import { conversationService, ConversationError } from './conversation.ts'
 import type { TurnBudget } from './conversation.ts'
 import { createPool } from './db.ts'
-import { persistenceConfig } from './persistence/protection.ts'
+import { ConfigurationError, persistenceConfig } from './persistence/protection.ts'
 import { createTmsClient } from './tms/client.ts'
 import { createReattemptClient } from './tms/reattempt.ts'
+import { sandboxEvidence } from './tms/sandbox.ts'
 import { isValidApiKey, isValidAwb } from './tms/request-values.ts'
+import { databaseFailure } from './tms/postgres-rate-limiter.ts'
 
 type Service = Pick<ReturnType<typeof conversationService>, 'start' | 'message'>
 export interface EvalOptions {
@@ -22,12 +24,23 @@ const statuses = {
 
 function defaultService() {
   const config = persistenceConfig()
-  const pool = createPool({ statement_timeout: 2500, lock_timeout: 1500 })
+  if (!process.env.DATABASE_URL?.trim()) throw new ConfigurationError(['DATABASE_URL'], true)
+  let pool
+  try {
+    pool = createPool({ statement_timeout: 2500, lock_timeout: 1500 })
+  } catch {
+    throw new ConfigurationError(['DATABASE_URL', 'PG_CA_FILE'])
+  }
   pool.on('error', () => console.error('Conversation database unavailable'))
-  // Provider evidence is intentionally absent until the write and reconciliation contract is verified.
-  return conversationService({ pool, config }, createTmsClient(), createReattemptClient())
+  return conversationService({ pool, config },
+    createTmsClient({ reportFailure: (result, status) => diagnostic('ndr_lookup', result, status) }),
+    createReattemptClient({ evidence: sandboxEvidence, report: diagnostic }))
 }
 
+function diagnostic(stage: string, result: string, httpStatus?: number, details?: object) {
+  console.warn(JSON.stringify({ evaluator: stage, result, ...(httpStatus === undefined ? {} : { upstream_status: httpStatus }),
+    ...(details ? { details } : {}) }))
+}
 async function readBody(request: Request, signal: AbortSignal) {
   const reader = request.body?.getReader()
   if (!reader) return null
@@ -94,9 +107,13 @@ export function registerEvaluator(app: Hono, options: EvalOptions) {
     } catch (error) {
       if (signal.aborted) return c.json({ error: 'timeout' }, 504)
       if (error instanceof ConversationError) {
+        if (error.diagnostic) diagnostic(id ? 'message' : 'start', error.diagnostic)
         if (error.retryAfter !== undefined) c.header('Retry-After', String(error.retryAfter))
         return c.json({ error: error.code }, statuses[error.code])
       }
+      const category = databaseFailure(error)
+      diagnostic(id ? 'message' : 'start', error instanceof ConfigurationError ? error.kind :
+        category !== 'quota_coordination_unavailable' ? category : service ? 'application_or_persistence_failure' : 'service_initialization_failure')
       return c.json({ error: 'unavailable' }, 503)
     } finally {
       clearTimeout(timer)

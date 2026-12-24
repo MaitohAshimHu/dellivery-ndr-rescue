@@ -23,6 +23,7 @@ async function checkEvaluatorCli(pool: Pool, testDatabaseUrl: string) {
   const options = {
     cwd: fileURLToPath(new URL('..', import.meta.url)), timeout: 30_000, maxBuffer: 32_768,
     env: { ...process.env, TEST_DATABASE_URL: testDatabaseUrl,
+      TMS_API_KEY: '', EVAL_VERIFY_SECOND_TMS_API_KEY: '',
       PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter) },
   }
   const fixtureSchemas = async () => (await pool.query(`SELECT nspname FROM pg_namespace
@@ -44,7 +45,7 @@ async function checkEvaluatorCli(pool: Pool, testDatabaseUrl: string) {
   }
   for (const [args, failure, databaseUrl] of [
     [['--synthetic'], 'write_approval_required', testDatabaseUrl],
-    [['--allow-write'], 'sandbox_contract_unavailable', testDatabaseUrl],
+    [['--allow-write'], 'configuration_missing', testDatabaseUrl],
     [['--synthetic', '--allow-write'], 'synthetic_database_unavailable', 'postgresql://rescue@127.0.0.1/not_rescue_test'],
   ] as const) {
     await assert.rejects(run('npm', ['run', '--silent', 'eval:verify', '--', ...args], {

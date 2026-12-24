@@ -22,6 +22,8 @@ interface Action {
   state: 'processing' | 'uncertain'
   expected_version: string | null
   dispatch_started_at: Date | null
+  lease_expires_at: Date | null
+  created_at: Date
   idempotency_key: string
   payload_ciphertext: Buffer
   attempt_count: number
@@ -282,29 +284,34 @@ export function authorizeDispatch(store: Store, claim: Claim) {
     }
     checkBudget(store.budget)
     const cutoff = store.budget && clock ? new Date(clock.getTime() + remainingMs(store.budget)) : null
-    const updated = await client.query(
-      `UPDATE actions SET dispatch_started_at=clock_timestamp(),
-      attempt_count=attempt_count+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND action_id=$2
-      AND lease_token=$3 AND lease_expires_at>clock_timestamp() AND dispatch_started_at IS NULL
-      AND ($4::timestamptz IS NULL OR clock_timestamp()<$4)
-      AND ($5::date IS NULL OR ($5 BETWEEN (clock_timestamp() AT TIME ZONE 'Asia/Kolkata')::date
-        AND (clock_timestamp() AT TIME ZONE 'Asia/Kolkata')::date+3 AND extract(isodow FROM $5::date)<>7))
-      AND (payload_version=0 OR attempt_count=0 OR EXISTS (SELECT FROM reattempt_replays r
-        WHERE r.tenant_id=actions.tenant_id AND r.ndr_id=actions.ndr_id AND r.action_id=actions.action_id
-        AND r.attempt_no=actions.attempt_count AND r.expires_at>clock_timestamp()))`,
-      [claim.tenant, claim.action, claim.lease, cutoff, dispatchDate],
-    )
-    if (!updated.rowCount) return null
-    await event(
-      client,
-      { tenant: claim.tenant, ndr: item.ndr_id, id: item.conversation_id },
-      'dispatch_authorized',
-      'system',
-      item.proposal_version,
-      item.action_id,
-    )
+    if (!await markDispatch(client, claim, item, cutoff, dispatchDate)) return null
     return { body, kind: item.kind, idempotencyKey: item.idempotency_key, attempt: item.attempt_count + 1 }
   })
+}
+
+async function markDispatch(client: PoolClient, claim: Claim, item: Action, cutoff: Date | null, dispatchDate: string | null) {
+  const updated = await client.query(
+    `UPDATE actions SET dispatch_started_at=clock_timestamp(),
+    attempt_count=attempt_count+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND action_id=$2
+    AND lease_token=$3 AND lease_expires_at>clock_timestamp() AND dispatch_started_at IS NULL
+    AND ($4::timestamptz IS NULL OR clock_timestamp()<$4)
+    AND ($5::date IS NULL OR ($5 BETWEEN (clock_timestamp() AT TIME ZONE 'Asia/Kolkata')::date
+      AND (clock_timestamp() AT TIME ZONE 'Asia/Kolkata')::date+3 AND extract(isodow FROM $5::date)<>7))
+    AND (payload_version=0 OR attempt_count=0 OR EXISTS (SELECT FROM reattempt_replays r
+      WHERE r.tenant_id=actions.tenant_id AND r.ndr_id=actions.ndr_id AND r.action_id=actions.action_id
+      AND r.attempt_no=actions.attempt_count AND r.expires_at>clock_timestamp()))`,
+    [claim.tenant, claim.action, claim.lease, cutoff, dispatchDate],
+  )
+  if (!updated.rowCount) return null
+  await event(
+    client,
+    { tenant: claim.tenant, ndr: item.ndr_id, id: item.conversation_id },
+    'dispatch_authorized',
+    'system',
+    item.proposal_version,
+    item.action_id,
+  )
+  return true
 }
 
 export function recordOutcome(
@@ -392,17 +399,50 @@ export function allowReattemptReplay(store: Store, ref: Ref, action: string, att
       item.attempt_count !== attempt) return false
     const { date } = decodeReattempt(store.config.open('action', [ref.tenant, action, item.kind], item.payload_ciphertext))
     if (!deliveryWindow(store.businessClock?.() ?? row.databaseTime).some(day => day.eligible && day.date === date)) return false
-    const proof = await client.query(`INSERT INTO reattempt_replays (tenant_id,ndr_id,action_id,attempt_no,expires_at)
-      SELECT tenant_id,ndr_id,action_id,attempt_count,created_at+$3 * interval '1 millisecond'
-      FROM actions WHERE tenant_id=$1 AND action_id=$2 AND created_at+$3 * interval '1 millisecond'>clock_timestamp()
-      ON CONFLICT DO NOTHING`, [ref.tenant, action, Math.min(retentionMs, 86_400_000)])
-    if (!proof.rowCount) return false
-    await client.query(`UPDATE actions SET state='pending',outcome_code='retry_safe',dispatch_started_at=NULL,
-      next_retry_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND action_id=$2`, [ref.tenant, action])
-    await client.query(`UPDATE conversations SET state='action_pending',version=version+1,updated_at=clock_timestamp()
-      WHERE tenant_id=$1 AND conversation_id=$2`, [ref.tenant, ref.id])
-    await event(client, row, 'action_replay_verified', 'system', item.proposal_version, item.action_id)
-    return true
+    return queueVerifiedReplay(client, row, item, new Date(item.created_at.getTime() + Math.min(retentionMs, 86_400_000)))
+  })
+}
+
+async function queueVerifiedReplay(client: PoolClient, row: Conversation, item: Action, cutoff: Date) {
+  const proof = await client.query(`INSERT INTO reattempt_replays (tenant_id,ndr_id,action_id,attempt_no,expires_at)
+    SELECT tenant_id,ndr_id,action_id,attempt_count,$3::timestamptz
+    FROM actions WHERE tenant_id=$1 AND action_id=$2 AND $3::timestamptz>clock_timestamp()
+    ON CONFLICT DO NOTHING`, [row.tenant, item.action_id, cutoff])
+  if (!proof.rowCount) return false
+  await client.query(`UPDATE actions SET state='pending',outcome_code='retry_safe',dispatch_started_at=NULL,
+    next_retry_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND action_id=$2`, [row.tenant, item.action_id])
+  await client.query(`UPDATE conversations SET state='action_pending',version=version+1,updated_at=clock_timestamp()
+    WHERE tenant_id=$1 AND conversation_id=$2`, [row.tenant, row.id])
+  await event(client, row, 'action_replay_verified', 'system', item.proposal_version, item.action_id)
+  return true
+}
+
+// Called only by the turn holding the first attempt's lease, after new quota admission.
+// Consume the replay proof and mark attempt two in one commit. No pending retry is visible.
+export function authorizeImmediateReattemptRetry(store: Store, claim: Claim, apiKey: string) {
+  const budget = store.budget
+  if (!budget || claim.scope !== 'evaluator') return Promise.resolve(null)
+  return withAction(store, claim, claim.action, async (client, item, row) => {
+    if (item.kind !== 'reattempt' || item.payload_version !== 1 || item.state !== 'processing' ||
+        item.attempt_count !== 1 || !item.dispatch_started_at || !item.lease_expires_at ||
+        !row || row.id !== claim.credentialConversationId || !eligible(row) || row.state !== 'action_pending' ||
+        row.actionVersion !== item.expected_version || row.proposal !== item.proposal_version ||
+        await recoverCredential(row, client, store.config) !== apiKey) return null
+    const body = store.config.open('action', [claim.tenant, item.action_id, item.kind], item.payload_ciphertext)
+    const { date } = decodeReattempt(body)
+    const clock = (await client.query<{ now: Date }>('SELECT clock_timestamp() AS now')).rows[0]!.now
+    if (!deliveryWindow(store.businessClock?.() ?? clock).some(day => day.eligible && day.date === date)) return null
+    checkBudget(budget)
+    // This cutoff grants local authorization within the turn and original lease.
+    const cutoff = new Date(Math.min(clock.getTime() + remainingMs(budget), item.lease_expires_at.getTime(),
+      item.created_at.getTime() + 86_400_000))
+    if (cutoff <= clock || !await transition(client, store, claim, item, row, claim, 'unconfirmed')) return null
+    if (!await queueVerifiedReplay(client, row, item, cutoff)) return null
+    await client.query(`UPDATE actions SET state='processing',lease_token=$3,lease_expires_at=$4
+      WHERE tenant_id=$1 AND action_id=$2`, [claim.tenant, claim.action, claim.lease, item.lease_expires_at])
+    if (!await markDispatch(client, claim, item, cutoff, store.businessClock ? null : date))
+      throw Error('Immediate retry authorization expired')
+    return { body, kind: item.kind, idempotencyKey: item.idempotency_key, attempt: 2 }
   })
 }
 

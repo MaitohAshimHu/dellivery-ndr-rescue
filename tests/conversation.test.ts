@@ -80,6 +80,7 @@ it('requires the literal true flag and skips all dependencies when disabled', as
 
 it('keeps thrown credentials, bearer paths and customer text out of errors and logs', async () => {
   const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const diagnostic = vi.spyOn(console, 'warn').mockImplementation(() => {})
   try {
     const secret = new Error(start.tms_api_key + messages + 'CUSTOMER_SENTINEL')
     service.start.mockRejectedValueOnce(secret)
@@ -89,10 +90,34 @@ it('keeps thrown credentials, bearer paths and customer text out of errors and l
       expect(await response.json()).toEqual({ error: 'unavailable' })
     }
     expect(log).not.toHaveBeenCalled()
+    expect(diagnostic.mock.calls).toEqual([
+      [JSON.stringify({ evaluator: 'start', result: 'application_or_persistence_failure' })],
+      [JSON.stringify({ evaluator: 'message', result: 'application_or_persistence_failure' })],
+    ])
   } finally {
     log.mockRestore()
+    diagnostic.mockRestore()
   }
 })
+
+it.each([
+  [new ConversationError('unavailable', undefined, 'tms_unavailable'), 503, 'tms_unavailable'],
+  [new ConversationError('rate_limit', 14, 'tms_rate_limit'), 429, 'tms_rate_limit'],
+  [new ConversationError('unavailable', undefined, 'quota_coordination_unavailable'), 503, 'quota_coordination_unavailable'],
+  [Object.assign(new Error('PRIVATE_DATABASE_ERROR'), { code: 'ECONNREFUSED' }), 503, 'database_unavailable'],
+])('distinguishes upstream, cooldown and database failures without changing evaluator error envelopes',
+  async (failure, status, classification) => {
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      service.start.mockRejectedValueOnce(failure)
+      const response = await post(path, start)
+      expect(response.status).toBe(status)
+      expect(await response.json()).toEqual({ error: status === 429 ? 'rate_limit' : 'unavailable' })
+      expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ evaluator: 'start', result: classification }))
+    } finally {
+      log.mockRestore()
+    }
+  })
 
 it('ends the request and aborts slow work within the same turn budget', async () => {
   let observed: AbortSignal | undefined

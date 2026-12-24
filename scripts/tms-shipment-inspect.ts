@@ -1,17 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { ndrSampleEnvelope } from '../server/tms/contracts.ts'
-import { maxResponseBytes } from '../server/tms/read-json.ts'
-import { maxAttemptTimeoutMs, sharedTmsReliability } from '../server/tms/reliability.ts'
-import type { ReliableReadResult, ShipmentReliability } from '../server/tms/reliability.ts'
-import { isValidApiKey, isValidShipmentAwb, retryAfterSeconds } from '../server/tms/request-values.ts'
+import { sharedTmsReliability, sleepUntilReady } from '../server/tms/reliability.ts'
+import type { MutationResult, ReliableReadResult, SandboxReliability, ShipmentReliability } from '../server/tms/reliability.ts'
+import { isValidApiKey, isValidShipmentAwb } from '../server/tms/request-values.ts'
 import { deliveryWindow } from '../server/window.ts'
 import { slots } from '../shared/contracts.ts'
+import { decodeReattempt, freezeReattempt, shipmentTimeline } from '../server/tms/reattempt.ts'
+import { describeSandboxReceipt, describeSandboxShipment, isScheduleEvent, sandboxEnum, sandboxEventNames,
+  sandboxEvidence, sandboxFixtureBody, sandboxReason, scheduleCount, scheduledEvent } from '../server/tms/sandbox.ts'
 
-const sandboxOrigin = 'https://d2fx6o52qv8n2b.cloudfront.net'
-const defaultReasonCode = 'CUSTOMER_NOT_REACHABLE'
 const defaultLanguage = 'en'
-const fixtureNote = 'Customer confirmed delivery re-attempt'
 
 // These are candidate field names, not a provider response contract.
 const envelopes = ['data', 'shipment', 'shipments', 'result', 'results', 'record']
@@ -21,19 +20,14 @@ const containers = new Set([
   'tracking_events', 'shipment_timeline', 'shipment_events', 'status_history', 'event_history', 'delivery_attempts', 'attempts',
   'appointment', 'appointments', 'schedule', 'delivery_schedule', 'reattempt', 'reattempts', 'metadata',
 ])
-const eventTypes = [
-  'reattempt', 're_attempt', 'reattempt_scheduled', 're_attempt_scheduled', 'reattempt_requested',
-  'delivery_reattempt', 'delivery_attempt', 'delivery_attempted', 'delivery_scheduled', 'appointment_scheduled',
-  'status_update', 'ndr', 'scheduled', 'rescheduled', 'out_for_delivery', 'delivered',
-]
 const statuses = [
   'open', 'closed', 'scheduled', 'rescheduled', 'pending', 'accepted', 'confirmed', 'applied', 'booked',
-  'completed', 'success', 'succeeded', 'failed', 'rejected', 'cancelled', 'canceled', 'not_applied',
+  scheduledEvent, 'completed', 'success', 'succeeded', 'failed', 'rejected', 'cancelled', 'canceled', 'not_applied',
   'in_progress', 'in_transit', 'out_for_delivery', 'delivered', 'undelivered', 'returned',
 ]
 const enums = new Map<string, readonly string[]>([
-  ['type', eventTypes], ['event', eventTypes], ['event_type', eventTypes], ['action', eventTypes],
-  ['action_type', eventTypes], ['event_name', eventTypes], ['status', statuses], ['state', statuses], ['outcome', statuses],
+  ['type', sandboxEventNames], ['event', sandboxEventNames], ['event_type', sandboxEventNames], ['action', sandboxEventNames],
+  ['action_type', sandboxEventNames], ['event_name', sandboxEventNames], ['status', statuses], ['state', statuses], ['outcome', statuses],
   ['shipment_status', statuses], ['delivery_status', statuses],
   ['reason_code', ['customer_not_reachable']], ['slot', slots], ['delivery_slot', slots],
   ['scheduled_slot', slots], ['reattempt_slot', slots],
@@ -42,7 +36,8 @@ const fields = [
   ...containers, ...identifiers, ...enums.keys(), 'id', 'shipment_id', 'ndr_id', 'event_id', 'action_id',
   'request_id', 'idempotency_key', 'correlation_id', 'reference', 'reference_id', 'note', 'date', 'delivery_date',
   'scheduled_date', 'reattempt_date', 'timestamp', 'occurred_at', 'created_at', 'updated_at', 'attempted_at',
-  'scheduled_at', 'page', 'next_page', 'total', 'per_page', 'language', 'reattempt_id', 'booking_id', 'ok', 'accepted',
+  'scheduled_at', 'scheduled_for', 'appointment_date', 'appointment_slot', 'requested_date', 'requested_slot',
+  'external_reference', 'idempotency_token', 'page', 'next_page', 'total', 'per_page', 'language', 'reattempt_id', 'booking_id', 'ok', 'accepted',
   'updated',
 ]
 const allowedFieldSet = new Set(fields)
@@ -62,7 +57,7 @@ function describeShipment(body: unknown) {
     const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
     const allowed = name ? enums.get(name) : undefined
     if (allowed && typeof value === 'string') {
-      const spelling = value.trim().toLowerCase().replace(/[ -]/g, '_')
+      const spelling = sandboxEnum(value)
       return { type, classification: allowed.find(token => token === spelling) ?? 'unrecognized' }
     }
     if (depth >= 8 || (name && !containers.has(name))) return { type }
@@ -133,7 +128,7 @@ function status(result: ReliableReadResult): ReadStatus {
   }
 }
 
-const diagnosticRead = () => ({ deadlineMs: Date.now() + 5000, maxAttempts: 1 as const, deferRateLimit: true })
+const diagnosticRead = () => ({ deadlineMs: Date.now() + 5000, maxAttempts: 1 as const, deferRateLimit: true, stopOn429: true })
 
 export async function inspectShipment(
   apiKey: unknown, request: typeof fetch = fetch, reliability: ShipmentReliability = sharedTmsReliability,
@@ -172,6 +167,7 @@ export async function inspectShipment(
 
 export type DiscoverOptions = {
   discover?: boolean
+  verifyReplay?: boolean
   allowWrite?: boolean
   reasonCode?: string
   language?: string
@@ -181,6 +177,7 @@ export function parseInspectOptions(args: string[]): DiscoverOptions | null {
   const options: DiscoverOptions = {}
   for (const arg of args) {
     if (arg === '--discover-contract' && options.discover === undefined) options.discover = true
+    else if (arg === '--verify-replay' && options.verifyReplay === undefined) options.verifyReplay = true
     else if (arg === '--allow-write' && options.allowWrite === undefined) options.allowWrite = true
     else if (arg.startsWith('--reason-code=') && options.reasonCode === undefined) {
       const value = arg.slice('--reason-code='.length)
@@ -192,7 +189,7 @@ export function parseInspectOptions(args: string[]): DiscoverOptions | null {
       options.language = value
     } else return null
   }
-  if (!options.discover && (options.allowWrite || options.reasonCode || options.language)) return null
+  if (!options.discover && (options.allowWrite || options.reasonCode || options.language || options.verifyReplay)) return null
   return options
 }
 
@@ -215,10 +212,11 @@ function extractCreatedAwb(body: unknown): { awb: string | null; field: string |
   return { awb: found[0]?.awb ?? null, field: found[0]?.field ?? null, ambiguous: false }
 }
 
-function findMatchingPaths(body: unknown, target: string): string[] {
+function findMatchingPaths(body: unknown, target: string, redactUnlisted = false): string[] {
   const matches = new Set<string>()
+  let remaining = 500
   function visit(value: unknown, path: string, depth: number) {
-    if (depth >= 8) return
+    if (depth >= 8 || remaining-- <= 0) return
     if (typeof value === 'string') {
       if (value === target && path) matches.add(path)
       return
@@ -229,8 +227,8 @@ function findMatchingPaths(body: unknown, target: string): string[] {
     }
     if (!object(value)) return
     for (const key of Object.keys(value)) {
-      if (!allowedFieldSet.has(key)) continue
-      visit(value[key], path ? `${path}.${key}` : key, depth + 1)
+      const field = allowedFieldSet.has(key) ? key : redactUnlisted ? '[unlisted]' : null
+      if (field) visit(value[key], path ? `${path}.${field}` : field, depth + 1)
     }
   }
   visit(body, '', 0)
@@ -254,45 +252,6 @@ function timelineCount(body: unknown): number | null {
   return visit(body, 0)
 }
 
-async function readBoundedBody(response: Response, signal: AbortSignal): Promise<{ parsed: boolean; present: boolean; body?: unknown }> {
-  if (response.status === 204) {
-    void response.body?.cancel().catch(() => {})
-    return { parsed: false, present: false }
-  }
-  const reader = response.body?.getReader()
-  if (!reader) return { parsed: false, present: false }
-  const cancel = () => { void reader.cancel().catch(() => {}) }
-  signal.addEventListener('abort', cancel, { once: true })
-  try {
-    const decoder = new TextDecoder('utf-8', { fatal: true })
-    let remaining = maxResponseBytes
-    let text = ''
-    while (true) {
-      const { done, value } = await reader.read()
-      if (signal.aborted) return { parsed: false, present: true }
-      if (done) break
-      remaining -= value.byteLength
-      if (remaining < 0) {
-        cancel()
-        return { parsed: false, present: true }
-      }
-      text += decoder.decode(value, { stream: true })
-    }
-    const complete = text + decoder.decode()
-    if (!complete.trim()) return { parsed: false, present: false }
-    try {
-      return { parsed: true, present: true, body: JSON.parse(complete) as unknown }
-    } catch {
-      return { parsed: false, present: true }
-    }
-  } catch {
-    return { parsed: false, present: true }
-  } finally {
-    signal.removeEventListener('abort', cancel)
-    reader.releaseLock()
-  }
-}
-
 type PostDiscoveryResult = {
   ok: boolean
   http_status?: number
@@ -301,102 +260,73 @@ type PostDiscoveryResult = {
   body_present?: boolean
   body_parsed?: boolean
   schema?: Shape
-  raw?: unknown
-  error?: 'timeout' | 'unavailable' | 'http_failure' | 'rate_limited'
+  error?: string
 }
 
-async function postDiscovery(
-  request: typeof fetch,
-  apiKey: string,
-  path: string,
-  body: object,
-  idempotencyKey: string,
-): Promise<PostDiscoveryResult> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), maxAttemptTimeoutMs)
-  try {
-    const url = new URL(path, sandboxOrigin)
-    const response = await request(url, {
-      method: 'POST',
-      redirect: 'error',
-      signal: controller.signal,
-      headers: {
-        Authorization: 'Bearer ' + apiKey,
-        'Content-Type': 'application/json',
-        'Idempotency-Key': idempotencyKey,
-      },
-      body: JSON.stringify(body),
-    })
-    if (response.redirected || response.status < 200 || response.status >= 300) {
-      const seconds = response.status === 429 && !response.redirected
-        ? retryAfterSeconds(response.headers.get('Retry-After'))
-        : undefined
-      void response.body?.cancel().catch(() => {})
-      return {
-        ok: false,
-        http_status: response.status,
-        redirected: response.redirected,
-        ...(seconds !== undefined ? { retry_after_seconds: seconds } : {}),
-        error: response.status === 429 && !response.redirected ? 'rate_limited' : 'http_failure',
-      }
-    }
-    const payload = await readBoundedBody(response, controller.signal)
-    return {
-      ok: true,
-      http_status: response.status,
-      redirected: false,
-      body_present: payload.present,
-      body_parsed: payload.parsed,
-      ...(payload.parsed ? { schema: describeShipment(payload.body), raw: payload.body } : {}),
-    }
-  } catch {
-    return { ok: false, error: controller.signal.aborted ? 'timeout' : 'unavailable' }
-  } finally {
-    clearTimeout(timer)
+function describePost(result: MutationResult): PostDiscoveryResult {
+  const meta = result.status === undefined ? {} : { http_status: result.status }
+  if (result.kind === 'ok') {
+    return { ...meta, ok: true, redirected: false, body_parsed: true,
+      body_present: true, schema: describeShipment(result.body) }
   }
+  if (result.kind === 'malformed_response' && result.status && result.status >= 200 && result.status < 300)
+    return { ...meta, ok: true, redirected: false, body_parsed: false }
+  if (result.kind === 'rate_limit' || (result.kind === 'http_failure' && result.status === 429 && !result.redirected)) {
+    return { ...meta, ok: false, error: 'rate_limited',
+      ...(result.retryAfterSeconds === undefined ? {} : { retry_after_seconds: result.retryAfterSeconds }) }
+  }
+  return { ...meta, ok: false, error: result.kind,
+    ...(result.kind === 'http_failure' ? { redirected: result.redirected } : {}) }
 }
 
 export type ContractDiscoverySummary = {
   ok: boolean
   failure?: string
-  fixture_create?: Omit<PostDiscoveryResult, 'raw'> & { awb_field?: string | null; awb_ambiguous?: boolean }
-  baseline?: Omit<ReadStatus, 'status'> & { status: ReadStatus['status'] | 'not_attempted'; identity?: Identity; schema?: Shape; timeline_count?: number | null }
+  replay?: { same_key_and_body: true; acknowledged: boolean; post: PostDiscoveryResult;
+    after?: ReadStatus & { snapshot?: ReturnType<typeof describeSandboxShipment> }; schedule_delta?: number }
+  fixture_create?: PostDiscoveryResult & { awb_field?: string | null; awb_ambiguous?: boolean }
+  baseline?: Omit<ReadStatus, 'status'> & { status: ReadStatus['status'] | 'not_attempted'; identity?: Identity;
+    schema?: Shape; timeline_count?: number | null; snapshot?: ReturnType<typeof describeSandboxShipment> }
   ndr_lookup?: Omit<ReadStatus, 'status'> & { status: ReadStatus['status'] | 'not_attempted'; count?: number; reason_match?: boolean; schema?: Shape }
-  reattempt_post?: Omit<PostDiscoveryResult, 'raw'> & { correlation_fields_matching_key?: string[] }
+  reattempt_post?: PostDiscoveryResult & { correlation_fields_matching_key?: string[];
+    identity?: Identity; appointment_fields_matching_date?: string[]; appointment_fields_matching_slot?: string[];
+    receipt?: ReturnType<typeof describeSandboxReceipt> }
   after?: Omit<ReadStatus, 'status'> & {
     status: ReadStatus['status'] | 'not_attempted'
     identity?: Identity
     schema?: Shape
     timeline_count?: number | null
     timeline_delta?: number | null
+    snapshot?: ReturnType<typeof describeSandboxShipment>
     appointment_fields_matching_date?: string[]
     appointment_fields_matching_slot?: string[]
     correlation_fields_matching_key?: string[]
+    scheduled_event_matches?: { date: string[]; slot: string[]; key: string[] }[]
   }
 }
 
 // Operator-only contract discovery on one freshly created synthetic sandbox shipment.
-// Never retries POSTs, never enables automatic replay, and never emits raw field values.
+// The explicit verification mode can replay one acknowledged write on this fresh fixture.
 export async function discoverContract(
   apiKey: unknown,
   options: DiscoverOptions,
   request: typeof fetch = fetch,
-  reliability: ShipmentReliability = sharedTmsReliability,
+  reliability: SandboxReliability = sharedTmsReliability,
   now: () => Date = () => new Date(),
 ): Promise<ContractDiscoverySummary> {
   if (!options.allowWrite) return { ok: false, failure: 'write_approval_required' }
   if (!isValidApiKey(apiKey)) return { ok: false, failure: 'invalid_credential' }
-  const reasonCode = options.reasonCode ?? defaultReasonCode
+  const reasonCode = options.reasonCode ?? sandboxReason
   const language = options.language ?? defaultLanguage
 
-  const createKey = randomUUID()
-  const created = await postDiscovery(request, apiKey, '/v1/sandbox/ndr', {
-    reason_code: reasonCode,
-    language,
-    customer_name: 'Synthetic Contract Fixture',
-  }, createKey)
-  const { raw: createdBody, ...createdMeta } = created
-  if (!created.ok) return { ok: false, failure: created.error ?? 'fixture_create_failed', fixture_create: createdMeta }
+  const created = await reliability.createFixture(request, apiKey, {
+    idempotencyKey: randomUUID(),
+    body: sandboxFixtureBody(reasonCode, language),
+  }, diagnosticRead())
+  const createdMeta = describePost(created)
+  if (created.kind !== 'ok')
+    return { ok: false, failure: createdMeta.error ?? 'fixture_create_failed', fixture_create: createdMeta }
+  const createdBody = created.body
   const extracted = extractCreatedAwb(createdBody)
   const summary: ContractDiscoverySummary = {
     ok: false,
@@ -414,17 +344,24 @@ export async function discoverContract(
     ...baselineMeta,
     identity: baselineIdentity,
     timeline_count: baselineCount,
+    snapshot: describeSandboxShipment(baselineRead.body, { awb }),
     ...(baselineIdentity !== 'mismatch' ? { schema: describeShipment(baselineRead.body) } : {}),
   }
   if (baselineIdentity !== 'match') return { ...summary, failure: 'baseline_identity_unverified' }
+  const baselineTimeline = shipmentTimeline(baselineRead.body, awb)
+  if (!baselineTimeline || baselineTimeline.some(entry => isScheduleEvent(entry.event)))
+    return { ...summary, failure: 'baseline_unverified' }
 
-  const ndrRead = await reliability.read(request, apiKey, { awb }, diagnosticRead())
+  const ndrRead = await reliability.read(request, apiKey, { awb }, {
+    ...diagnosticRead(), deadlineMs: Date.now() + 8000, maxAttempts: 3,
+  })
   const ndrMeta = status(ndrRead)
   if (ndrRead.kind !== 'ok') return { ...summary, failure: 'ndr_lookup_unavailable', ndr_lookup: ndrMeta }
   const ndrParsed = ndrSampleEnvelope.safeParse(ndrRead.body)
   const ndrRecords = ndrParsed.success ? ndrParsed.data.data : []
   const reasonMatch = ndrRecords.length === 1 && object(ndrRead.body) &&
     Array.isArray(ndrRead.body.data) && object(ndrRead.body.data[0]) &&
+    ndrRead.body.next_page === null && ndrRead.body.data[0].status === 'open' &&
     ndrRead.body.data[0].awb === awb &&
     ndrRead.body.data[0].reason_code === reasonCode
   summary.ndr_lookup = {
@@ -438,17 +375,27 @@ export async function discoverContract(
   const appointment = deliveryWindow(now()).find(day => day.eligible)
   if (!appointment) return { ...summary, failure: 'no_eligible_date' }
   const reattemptKey = randomUUID()
-  const posted = await postDiscovery(request, apiKey, '/v1/shipments/' + encodeURIComponent(awb) + '/reattempt', {
-    date: appointment.date,
-    slot: 'morning',
-    note: fixtureNote,
-  }, reattemptKey)
-  const { raw: postedBody, ...postedMeta } = posted
+  const target = { ...decodeReattempt(freezeReattempt(awb, appointment.date, 'morning')), idempotencyKey: reattemptKey }
+  const posted = await reliability.writeReattempt(request, apiKey, async () => target, { ...diagnosticRead(), readBody: true })
+  const postedMeta = describePost(posted)
   summary.reattempt_post = {
     ...postedMeta,
-    ...(posted.body_parsed ? { correlation_fields_matching_key: findMatchingPaths(postedBody, reattemptKey) } : {}),
+    ...(posted.kind === 'ok' ? {
+      identity: shipmentIdentity(posted.body, awb),
+      receipt: describeSandboxReceipt(posted.body, target),
+      appointment_fields_matching_date: findMatchingPaths(posted.body, appointment.date),
+      appointment_fields_matching_slot: findMatchingPaths(posted.body, 'morning'),
+      correlation_fields_matching_key: findMatchingPaths(posted.body, reattemptKey),
+    } : {}),
   }
-  if (!posted.ok) return { ...summary, failure: posted.error ?? 'reattempt_post_failed' }
+  if (summary.reattempt_post.receipt?.semantic_rejection) summary.failure = 'receipt_reports_rejection'
+  else if (summary.reattempt_post.receipt?.pending) summary.failure = 'receipt_reports_pending'
+  if (!postedMeta.ok) {
+    summary.failure = postedMeta.error ?? 'reattempt_post_failed'
+    const ambiguous = posted.kind === 'timeout' || posted.kind === 'unavailable' ||
+      (posted.kind === 'http_failure' && !posted.redirected && posted.status >= 500)
+    if (!ambiguous) return summary
+  }
 
   const afterRead = await reliability.readShipment(request, apiKey, awb, diagnosticRead())
   const afterMeta = status(afterRead)
@@ -460,15 +407,46 @@ export async function discoverContract(
     identity: afterIdentity,
     timeline_count: afterCount,
     timeline_delta: baselineCount !== null && afterCount !== null ? afterCount - baselineCount : null,
+    snapshot: describeSandboxShipment(afterRead.body, target),
     ...(afterIdentity !== 'mismatch' ? {
       schema: describeShipment(afterRead.body),
       appointment_fields_matching_date: findMatchingPaths(afterRead.body, appointment.date),
       appointment_fields_matching_slot: findMatchingPaths(afterRead.body, 'morning'),
       correlation_fields_matching_key: findMatchingPaths(afterRead.body, reattemptKey),
+      scheduled_event_matches: shipmentTimeline(afterRead.body, awb)?.filter(entry => isScheduleEvent(entry.event))
+        .slice(0, 10).map(entry => ({
+          date: findMatchingPaths(entry, appointment.date, true),
+          slot: findMatchingPaths(entry, 'morning', true),
+          key: findMatchingPaths(entry, reattemptKey, true),
+        })),
     } : {}),
   }
   if (afterIdentity !== 'match') return { ...summary, failure: 'after_identity_unverified' }
-  summary.ok = true
+  summary.ok = postedMeta.ok && !summary.failure
+  if (options.verifyReplay) {
+    summary.ok = false
+    const firstTimeline = shipmentTimeline(afterRead.body, awb)
+    if (summary.failure || posted.kind !== 'ok' || posted.status !== 200 ||
+        sandboxEvidence.confirmsWrite?.(posted.body, target) !== true ||
+        !firstTimeline || scheduleCount(firstTimeline) !== 1)
+      return { ...summary, failure: 'initial_booking_unverified' }
+    const replayed = await reliability.writeReattempt(request, apiKey, async () => target, { ...diagnosticRead(), readBody: true })
+    const acknowledged = replayed.kind === 'ok' && replayed.status === 200 &&
+      sandboxEvidence.confirmsWrite?.(replayed.body, target) === true
+    summary.replay = { same_key_and_body: true, acknowledged, post: describePost(replayed) }
+    if (replayed.kind === 'rate_limit' || (replayed.kind === 'http_failure' && (replayed.status === 429 || replayed.redirected)))
+      return { ...summary, failure: 'replay_response_unverified' }
+    if (acknowledged) await sleepUntilReady(400)
+    const read = await reliability.readShipment(request, apiKey, awb, diagnosticRead())
+    summary.replay.after = status(read)
+    const timeline = read.kind === 'ok' ? shipmentTimeline(read.body, awb) : null
+    if (read.kind === 'ok') summary.replay.after.snapshot = describeSandboxShipment(read.body, target)
+    if (!timeline) return { ...summary, failure: 'replay_timeline_unverified' }
+    summary.replay.schedule_delta = scheduleCount(timeline) - 1
+    if (summary.replay.schedule_delta !== 0) return { ...summary, failure: 'replay_schedule_count_changed' }
+    if (!acknowledged) return { ...summary, failure: 'replay_response_unverified' }
+    summary.ok = true
+  }
   return summary
 }
 

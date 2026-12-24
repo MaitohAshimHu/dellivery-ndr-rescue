@@ -8,11 +8,14 @@ import { conversations, takeOver } from '../server/persistence/conversations.ts'
 import type { Config } from '../server/persistence/protection.ts'
 import { confirmProposal, loadProposal } from '../server/persistence/proposals.ts'
 import { locked } from '../server/persistence/records.ts'
-import { advanceReattempt, recoverAbandonedReattempts } from '../server/reattempt.ts'
+import { advanceReattempt, inspectLatestUncertainReattempt, recoverAbandonedReattempts } from '../server/reattempt.ts'
 import { createTmsClient } from '../server/tms/client.ts'
 import { createReattemptClient } from '../server/tms/reattempt.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
 import type { ReattemptReliability } from '../server/tms/reliability.ts'
+import { sandboxEvidence } from '../server/tms/sandbox.ts'
+import { verifyEvaluator } from '../scripts/eval-verify.ts'
+import { sandboxFixtureProvider } from '../scripts/eval-verify-sandbox.ts'
 import { startOutput, turnOutput } from '../shared/contracts.ts'
 
 const path = '/api/eval/conversations'
@@ -103,6 +106,209 @@ export async function reattemptChecks(pool: Pool, second: Pool, config: Config, 
   await reattemptScenarios(pool, second, config, stage)
   await auditBoundaries(pool, second, config, stage)
   await remediationChecks(pool, second, config, stage)
+  await sandboxVerification(pool, config, stage)
+  await immediateSandboxRetry(pool, second, config, stage)
+}
+
+async function sandboxVerification(pool: Pool, config: Config, stage: (name: string) => void) {
+  const modes = ['lost', 'receipt', 'inconclusive', 'wrong_identity', 'no_schedule', 'delayed', 'semantic_rejection'] as const
+  const clock = () => new Date('2026-12-24T12:00:00Z')
+  for (const [index, mode] of modes.entries()) {
+    stage('sandbox_verifier_' + mode)
+    const tenants = { primary: 'SYNTHETIC-PRIMARY-' + mode, secondary: 'SYNTHETIC-SECONDARY-' + mode }
+    const fixtures = new Map<string, { credential: string; events: object[] }>()
+    const writes: string[] = []
+    let pendingVisibility = false
+    const request: typeof fetch = async (input, init) => {
+      const url = new URL(String(input))
+      assert.equal(url.origin, 'https://d2fx6o52qv8n2b.cloudfront.net')
+      const headers = new Headers(init?.headers)
+      const credential = headers.get('authorization')?.slice('Bearer '.length)
+      assert(credential === tenants.primary || credential === tenants.secondary)
+      if (url.pathname === '/v1/sandbox/ndr') {
+        assert.equal(init?.method, 'POST')
+        assert(headers.get('idempotency-key'))
+        assert.equal(JSON.parse(String(init?.body)).reason_code, 'CUSTOMER_NOT_REACHABLE')
+        const awb = '0009' + index + fixtures.size
+        fixtures.set(awb, { credential, events: [{ event: 'ndr' }] })
+        return Response.json({ awb, ndr_id: awb, attempted_at: clock().toISOString(),
+          reason_code: 'CUSTOMER_NOT_REACHABLE' }, { status: 201 })
+      }
+      if (url.pathname === '/v1/ndr') {
+        const awb = url.searchParams.get('awb')!
+        return Response.json({ next_page: null, data: fixtures.get(awb)?.credential === credential ? [{
+          awb, ndr_id: awb, brand: 'fixture', status: 'open', reason_code: 'CUSTOMER_NOT_REACHABLE', attempted_at: clock().toISOString(),
+        }] : [] })
+      }
+      const awb = url.pathname.split('/')[3]!
+      const fixture = fixtures.get(awb)
+      assert(fixture && fixture.credential === credential)
+      if (init?.method === 'POST') {
+        assert.equal(url.pathname, '/v1/shipments/' + awb + '/reattempt')
+        const key = headers.get('idempotency-key')
+        assert(key && (!writes.includes(key) || mode === 'inconclusive'))
+        writes.push(key)
+        if (mode === 'inconclusive' && writes.length === 2) throw Error('Synthetic replay response also lost')
+        const { date, slot } = JSON.parse(String(init.body))
+        const event = 'reattempt_scheduled'
+        if (mode === 'no_schedule') return Response.json({ awb, status: 'unrecognized_status' })
+        if (mode === 'delayed') {
+          pendingVisibility = true
+          return Response.json({ awb, status: 'unrecognized_status' })
+        }
+        if (mode !== 'lost') {
+          fixture.events.push({ event: ' Reattempt-Scheduled ' })
+          if (mode === 'inconclusive') throw Error('Synthetic response loss without action correlation')
+          if (mode === 'semantic_rejection') return Response.json({ awb, status: 'FAILED', ok: false })
+          return Response.json({ awb: mode === 'wrong_identity' ? '0009wrong' : awb, status: 'unrecognized_status' })
+        }
+        fixture.events.push({ event, date, slot, idempotency_key: key })
+        throw Error('Synthetic response loss after provider commit')
+      }
+      const result = Response.json({ awb, status: 'fixture_status', timeline: fixture.events })
+      if (pendingVisibility) {
+        fixture.events.push({ event: 'reattempt_scheduled' })
+        pendingVisibility = false
+      }
+      return result
+    }
+    const reliability = createTmsReliability()
+    const app = createApp(undefined, { enabled: true, service: conversationService({ pool, config, businessClock: clock },
+      createTmsClient({ fetch: request, reliability }), createReattemptClient({ fetch: request, reliability, evidence: sandboxEvidence })) })
+    let token: string | undefined
+    const result = await verifyEvaluator({ allowWrite: true, isolation: mode === 'lost' }, tenants, {
+      provider: sandboxFixtureProvider(request, reliability), now: clock,
+      request: async (url, init) => {
+        const response = await app.request(String(url), init)
+        if (!token && new URL(String(url)).pathname === path && response.ok)
+          token = startOutput.parse(await response.clone().json()).conversation_id
+        return response
+      },
+    })
+    const succeeded = mode === 'lost' || mode === 'receipt' || mode === 'delayed'
+    if (!succeeded) {
+      assert.equal(result.failure, 'confirmation_unverified')
+      assert.equal(result.reply_verified, false)
+      assert.equal(result.booking_delta, mode === 'no_schedule' ? 0 : 1)
+      const repeated = await app.request(path + '/' + token + '/messages', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'booking status' }),
+      })
+      assert.match(turnOutput.parse(await repeated.json()).messages[0]?.text ?? '', /waiting to verify/)
+    } else {
+      assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(result.booking_delta, 1)
+      assert.equal(result.booking_measure, 'shipment_schedule_event_count')
+      assert.equal(result.bookings_after_repeat, 1)
+      if (mode === 'lost') assert.equal(result.tenant_isolation_verified, true)
+    }
+    assert.equal(writes.length, mode === 'inconclusive' ? 2 : 1)
+    const { rows } = await pool.query('SELECT state,attempt_count FROM actions WHERE idempotency_key=$1', [writes[0]])
+    assert.deepEqual(rows, [{ state: succeeded ? 'succeeded' : 'uncertain', attempt_count: mode === 'inconclusive' ? 2 : 1 }])
+    if (mode === 'semantic_rejection') {
+      const snapshot = () => pool.query('SELECT updated_at,state,attempt_count FROM actions WHERE idempotency_key=$1', [writes[0]])
+      const before = await snapshot()
+      const inspector = createReattemptClient({ fetch: request, reliability, evidence: sandboxEvidence })
+      assert.deepEqual(await inspectLatestUncertainReattempt({ pool, config }, inspector, tenants.primary, budget()),
+        { status: 'inspected', attempt_count: 1, evidence: 'unknown' })
+      assert.deepEqual((await snapshot()).rows, before.rows)
+      assert.equal(writes.length, 1)
+    }
+  }
+}
+
+async function immediateSandboxRetry(pool: Pool, second: Pool, config: Config, stage: (name: string) => void) {
+  const modes = ['lost', '500', 'timeout', 'quota', 'cancel', 'stop', 'takeover', 'concurrent', 'retry_rejected'] as const
+  const clock = () => new Date('2026-12-24T12:00:00Z')
+  for (const [index, mode] of modes.entries()) {
+    stage('sandbox_immediate_retry_' + mode)
+    const awb = '00621' + index
+    const key = 'SYNTHETIC-SAME-TURN-' + mode
+    const writes: { key: string; body: string }[] = []
+    const bookings = new Set<string>()
+    let probes = 0
+    let interrupt: (() => Promise<void>) | undefined
+    const request: typeof fetch = async (input, init) => {
+      const url = new URL(String(input))
+      const headers = new Headers(init?.headers)
+      assert.equal(headers.get('authorization'), 'Bearer ' + key)
+      if (url.pathname === '/v1/ndr') return Response.json({ data: [{
+        awb, ndr_id: awb, brand: 'fixture', status: 'open', reason_code: 'CUSTOMER_NOT_REACHABLE', attempted_at: clock().toISOString(),
+      }], next_page: null })
+      if (init?.method === 'POST') {
+        assert.equal(url.pathname, '/v1/shipments/' + awb + '/reattempt')
+        const idempotencyKey = headers.get('idempotency-key')
+        assert(idempotencyKey && typeof init.body === 'string')
+        writes.push({ key: idempotencyKey, body: init.body })
+        const history = (await second.query(`SELECT attempt_count FROM actions WHERE idempotency_key=$1`, [idempotencyKey])).rows
+        assert.deepEqual(history, [{ attempt_count: writes.length }])
+        if (writes.length === 1) {
+          if (mode === '500') return new Response(null, { status: 500 })
+          bookings.add(idempotencyKey)
+          if (mode === 'timeout') {
+            await new Promise<void>(resolve => init.signal?.addEventListener('abort', () => resolve(), { once: true }))
+            throw Error('Synthetic timeout after booking')
+          }
+          throw Error('Synthetic connection loss after booking')
+        }
+        assert.deepEqual(writes[1], writes[0])
+        assert(probes > 0)
+        if (mode === 'retry_rejected') return new Response(null, { status: 422 })
+        bookings.add(idempotencyKey)
+        return Response.json({ awb, status: 'reattempt_scheduled' })
+      }
+      assert.equal(url.pathname, '/v1/shipments/' + awb)
+      if (writes.length && ++probes === 1) await interrupt?.()
+      return Response.json({ awb, status: 'fixture', timeline: [
+        { event: 'ndr' }, ...Array.from(bookings, () => ({ event: 'Reattempt-Scheduled' })),
+      ] })
+    }
+    const reliability = createTmsReliability({ limiter: {
+      tryAcquire: () => mode === 'quota' && probes > 0
+        ? { kind: 'deferred', delayMs: 60_000, source: 'local' } : { kind: 'admitted' },
+      imposeCooldown() {},
+    } })
+    const appFor = (db: Pool) => createApp(undefined, { enabled: true, service: conversationService({
+      pool: db, config, businessClock: clock,
+    }, createTmsClient({ fetch: request, reliability }), createReattemptClient({ fetch: request, reliability,
+      evidence: { ...sandboxEvidence, definitelyRejected: status => status === 422 } })) })
+    const app = appFor(pool)
+    const restarted = appFor(second)
+    const post = (target: ReturnType<typeof appFor>, route: string, body: object) => target.request(route, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })
+    const started = await post(app, path, { awb, tms_api_key: key })
+    assert.equal(started.status, 200)
+    const token = startOutput.parse(await started.json()).conversation_id
+    const route = path + '/' + token + '/messages'
+    const message = async (target: ReturnType<typeof appFor>, text: string) => {
+      const reply = await post(target, route, { text })
+      assert.equal(reply.status, 200)
+      return turnOutput.parse(await reply.json()).messages[0]?.text ?? ''
+    }
+    assert.match(await message(app, 'tomorrow morning'), /confirm/i)
+    if (mode === 'cancel' || mode === 'stop') interrupt = async () => {
+      await message(restarted, mode === 'stop' ? 'STOP' : 'cancel')
+    }
+    if (mode === 'concurrent') interrupt = async () => {
+      assert.doesNotMatch(await message(restarted, 'yes'), /booked/)
+      assert.equal(writes.length, 1)
+    }
+    if (mode === 'takeover') interrupt = async () => {
+      const ref = await conversations(second, config).resume(token)
+      assert(ref)
+      await locked({ pool: second, config }, ref, (db, row) => takeOver(db, row, null))
+    }
+    const reply = await message(app, 'yes')
+    const succeeded = mode === 'lost' || mode === '500' || mode === 'timeout' || mode === 'concurrent'
+    const attempts = succeeded || mode === 'retry_rejected' ? 2 : 1
+    assert.equal(/booked/.test(reply), succeeded)
+    assert.equal(writes.length, attempts)
+    assert.equal(bookings.size, 1)
+    const state = (await pool.query('SELECT state,attempt_count FROM actions WHERE idempotency_key=$1', [writes[0]?.key])).rows
+    assert.deepEqual(state, [{ state: succeeded ? 'succeeded' : 'uncertain', attempt_count: attempts }])
+    if (mode !== 'stop') await message(restarted, 'booking status')
+    assert.equal(writes.length, attempts)
+  }
 }
 
 function fixture(pool: Pool, config: Config, label: string, reliability?: ReattemptReliability, awb = '000' + label) {
@@ -152,7 +358,7 @@ function fixture(pool: Pool, config: Config, label: string, reliability?: Reatte
   }
   const transport = reliability ?? createTmsReliability()
   const event = z.object({ event: z.enum(['fixture_booked', 'fixture_not_applied']), key: z.uuid(), date: z.iso.date(), slot: z.string() })
-  const newClient = (reliability = createTmsReliability()) => createReattemptClient({ fetch: request, reliability, evidence: {
+  const newClient = (reliability: ReattemptReliability = createTmsReliability()) => createReattemptClient({ fetch: request, reliability, evidence: {
     shipment(timeline, target) {
       const matches = timeline.map(item => event.safeParse(item)).flatMap(result => result.success &&
         result.data.key === target.idempotencyKey && result.data.date === target.date && result.data.slot === target.slot ? [result.data] : [])

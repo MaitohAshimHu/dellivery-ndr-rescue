@@ -1,21 +1,20 @@
 # System Architecture
 
-**Status:** Local preview, read-only TMS integration, PostgreSQL persistence and initial evaluator conversation service implemented and locally tested
-**Last updated:** 23 December 2026
+**Status:** Local preview, read-only TMS integration, PostgreSQL persistence, evaluator hooks, sandbox re-attempt write-back, immediate same-key replay and live two-tenant isolation implemented and verified
+**Last updated:** 24 December 2026
 
-This document outlines the proposed architecture for
-Dellivery NDR Rescue based on the client brief, kickoff
-transcript and preliminary analysis of the supplied
-dataset.
+This document describes the architecture of Dellivery NDR Rescue, separating
+implemented components from planned milestones.
 
-The architecture will evolve as integration behaviour,
-operational requirements and evaluation results are
-verified. The diagram and component responsibilities below describe
-the target system. The local preview serves the UI, health and delivery
-scheduling endpoints. The evaluator hooks are available with `EVAL_ENABLED=true`.
-Persistence supports local action authorization and recovery. Provider writes,
-the customer web chat, sandbox evaluator acceptance and hosted deployment remain
-planned.
+The local preview serves the UI, health and delivery scheduling endpoints.
+Behind `EVAL_ENABLED=true`, both evaluator hooks execute the deterministic
+English `CUSTOMER_NOT_REACHABLE` flow, persist immutable re-attempt actions,
+dispatch sandbox re-attempt writes with bounded immediate same-key retry and
+verify timeline corroboration. Operator-run live sandbox checks passed
+acknowledgement, immediate identical-key replay and two-tenant isolation on
+24 December 2026. Customer web chat, Gemini runtime integration, broader NDR
+flows, the operations console, external reminder delivery and hosted cloud
+deployment remain planned.
 
 ## 1. Design Objectives
 
@@ -51,16 +50,16 @@ flowchart TD
 
 ## 3. Component Responsibilities
 
-| Component | Responsibility |
-|---|---|
-| NDR Ingestion | Retrieve and process failed delivery events |
-| Conversation Orchestrator | Manage conversation state and customer interactions |
-| Customer Chat | Provide a WhatsApp-style communication interface |
-| AI Intent Extraction | Identify customer intent, language and relevant information |
-| Business Rules | Validate proposed actions and customer confirmations |
-| TMS Integration | Retrieve shipment information and execute authorized updates |
-| PostgreSQL | Persist application state, shipment events and operational records |
-| Operations Console | Monitor conversations, manage interventions and display metrics |
+| Component | Responsibility | Status |
+|---|---|---|
+| NDR Ingestion | Retrieve and process failed delivery events | Implemented (sandbox-verified) |
+| Conversation Orchestrator | Manage conversation state and customer interactions | Implemented for English `CUSTOMER_NOT_REACHABLE` |
+| Customer Chat | Provide a WhatsApp-style communication interface | Planned (preview UI only) |
+| AI Intent Extraction | Identify customer intent, language and relevant information | Planned (Phase 03, Gemini not active) |
+| Business Rules | Validate proposed actions and customer confirmations | Implemented (IST window, proposals, confirmation) |
+| TMS Integration | Retrieve shipment information and execute authorized updates | Implemented (re-attempt write-back & immediate replay sandbox-verified) |
+| PostgreSQL | Persist application state, shipment events and operational records | Implemented (migrations `001`–`006`, isolated PG17 verified) |
+| Operations Console | Monitor conversations, manage interventions and display metrics | Planned (Phase 04) |
 
 ### Implemented read-only TMS boundary
 
@@ -129,10 +128,14 @@ prevents dispatch but can leave an already queued statement to finish.
 Keep any committed slot charged for its full window. Pool queries release
 their clients on completion. No transaction spans network I/O or retry waits.
 
-The developer reported HTTP 200 with envelope field names `data`,
-`next_page`, `page`, and `total`. The nested schema and provider tenant
-isolation still require sandbox verification. The manual inspector discovers
-response shapes, and the separate verifier exercises the typed reader.
+Operator-run sandbox checks confirmed HTTP 200 envelope fields (`data`,
+`next_page`, `page`, `total`), `CUSTOMER_NOT_REACHABLE` fixture discovery,
+HTTP 200 re-attempt acknowledgement, normalized `reattempt_scheduled` timeline
+events and two-credential tenant isolation (cross-credential `404`/`404`).
+Broader pagination semantics, AWB max length, long-term idempotency-key
+retention and action-specific timeline correlation IDs remain unverified.
+The manual inspector discovers response shapes, and the separate verifier
+exercises the typed reader.
 
 ### Implemented evaluator lifecycle
 
@@ -180,7 +183,7 @@ authorized customer web chat. The current web UI provides a scheduling preview.
 
 1. The start operation performs an exact credential-scoped typed lookup outside
    the database transaction. It accepts an open `CUSTOMER_NOT_REACHABLE` NDR.
-   The current reason code has synthetic fixture evidence. The existing tenant
+   The operator verified this reason on a newly created sandbox fixture. The existing tenant
    binding and AES-GCM credential storage create or recover the active session.
 2. Concurrent initial starts share the tenant binding. The insert handles
    conflicts on either the tenant or scoped fingerprint constraint and verifies
@@ -201,19 +204,37 @@ authorized customer web chat. The current web UI provides a scheduling preview.
    supersede the old version. After an earlier presentation, require an explicit
    matching date and slot. Unrelated or ambiguous text requests clarification.
    Human-owned sessions accept inbound messages and pause automated replies.
-5. With a verified evidence adapter, a fresh confirmation consumes the current
-   proposal and commits one versioned encrypted wire payload and action key.
-   Concurrent matching confirmations converge on that action. The executor
-   commits an exact-action dispatch marker before invoking the single-attempt
-   POST outside the transaction. It reads the shipment for correlated evidence
-   before success. The verified success message commits with the outcome and
-   conversation closure. An authorized result-only continuation can retrieve
-   it without reopening the chat.
-6. The default evidence adapter leaves the proposal presented and reports
-   booking unavailable. The operator observed a matching AWB, status string
-   and a timeline event string. Live correlation, booking and rejection
-   semantics and replay guarantees remain open for Prompt 11. STOP remains
-   local, returns an empty message array and records deduplicated opt-out work.
+5. A fresh confirmation consumes the proposal and commits one encrypted
+   immutable payload and action key. Concurrent confirmations converge on that
+   action. The executor commits the dispatch marker before the POST and performs
+   provider I/O outside the transaction. PostgreSQL coordinates quota and HTTP
+   429 cooldowns across the application and operator commands.
+6. The sandbox path reads the matching shipment before dispatch. An HTTP 200
+   re-attempt response for the exact AWB can evidence the synchronous request
+   for the immutable appointment when the receipt has no explicit rejection or pending signal. The evaluator also requires a fresh
+   `reattempt_scheduled` event on the same shipment after shared event-label normalization. The unkeyed evidence path
+   requires a clean baseline and exactly one schedule event. Echoed fields
+   must agree when present. Without a validated acknowledgement, only a
+   timeline row that links the stored key, date and slot can confirm.
+   Confirmation saves the result and encrypted reply with conversation closure.
+   An authorized continuation can retrieve it without reopening the chat.
+7. After a retryable transport failure or HTTP 500/502/503/504, the turn
+   first checks for action-specific shipment evidence. If inconclusive, it
+   can use a second quota reservation to retry the same bytes and key once
+   before the original deadline. Under the original lease, one transaction
+   rechecks consent, grant, proposal and appointment. It applies the
+   existing replay guards and commits the second dispatch marker without
+   exposing a pending retry to another turn. A replay reply still needs
+   the same receipt and shipment checks.
+8. An inconclusive write remains uncertain. Sandbox recovery on a later
+   request or after restart reads the provider without replaying the POST.
+   The immediate authorization expires with the turn or original lease.
+   Immediate identical-key replay was verified on a fresh sandbox fixture on
+   24 December 2026 (`same_key_and_body: true`, `acknowledged: true`,
+   `schedule_delta: 0`). Long-term idempotency-key retention and delayed
+   replay safety remain unverified, so ambiguous historical writes stay in
+   ops review. STOP suppresses local outreach and records deduplicated opt-out
+   work.
 
 The adapter uses a single 22-second response deadline spanning body reading,
 interactive TMS reads and persistence. It reserves up to three seconds for
@@ -285,13 +306,30 @@ Each dry run also participates in PostgreSQL quota accounting.
 | React and Vite | Interactive customer and operational interfaces |
 | PostgreSQL | Persistent storage, transactions and data integrity |
 | Zod | Runtime validation of external and internal data |
-| Gemini API | Proposed multilingual intent extraction |
+| Gemini API | Planned multilingual intent extraction (Phase 03; not used at runtime) |
 | Vitest | Automated unit and integration testing |
 | Docker | Portable development and deployment environments |
 
-The initial architecture follows a modular monolith
-approach to reduce deployment complexity and maintain
-clear boundaries between application components.
+### Material Architectural Trade-offs
+
+- **Single deployable Node.js application:** simplifies deployment, debugging
+  and shared contracts as a modular monolith; revisit if queue volume justifies
+  a separate worker process.
+- **PostgreSQL-backed durable state and coordination:** unifies migrations,
+  conversations, immutable actions, job leases and rolling TMS quota admission
+  in one transactional store without adding Redis or a broker.
+- **Typed runtime validation:** Zod validates untrusted HTTP, TMS and internal
+  action payloads at runtime boundaries, since TypeScript types are erased.
+- **Explicit action confirmation:** prevents speculative or stale mutations by
+  requiring a fresh matching date and slot after an earlier presentation.
+- **Immutable persisted request payloads:** commits exact serialized bytes and
+  a UUID `Idempotency-Key` before dispatch so retries cannot drift.
+- **Bounded same-turn retries:** permits at most one immediate same-key retry
+  after an inconclusive check within the original turn/lease budget, supported
+  by sandbox-verified immediate deduplication.
+- **Conservative delayed recovery:** keeps ambiguous historical writes in ops
+  review using read-only GET reconciliation because long-term idempotency
+  retention and action-specific timeline correlation IDs are unverified.
 
 ## 5. PostgreSQL persistence
 
@@ -396,26 +434,28 @@ because pg returns bigint as text.
 
 ## 6. AI and Business Logic
 
-The proposed system separates natural language
-interpretation from business action authorization.
+**Status:** Planned for Phase 03. No external LLM or Gemini API call is active
+in the current runtime.
 
-AI-assisted processing will support:
+The target architecture separates natural language interpretation from business
+action authorization:
 
-- Language identification.
-- Customer intent classification.
-- Structured information extraction.
-- Interpretation of ambiguous customer responses.
+- **Planned AI-assisted processing:** language identification, intent
+  classification, structured extraction and disambiguation of unclear replies,
+  using minimized and sanitized inputs only.
+- **Application-level business rules (implemented):** IST date and slot
+  eligibility, customer confirmation requirements, permitted shipment actions,
+  customer opt-out and human escalation policies.
 
-Application-level business rules will govern:
+When Phase 03 introduces Gemini:
 
-- Delivery date and slot eligibility.
-- Address and pincode validation.
-- Customer confirmation requirements.
-- Permitted shipment actions.
-- Customer opt-out and escalation policies.
-
-Shipment modifications will require appropriate
-validation and authorization before execution.
+- Necessary phone numbers and addresses will be extracted locally.
+- Raw sensitive customer details will stay out of model prompts.
+- Failures to establish safe sanitization will fall back to deterministic
+  processing or human review.
+- Structured model outputs will be validated in code; the model will never
+  directly authorize a shipment mutation or promise refunds, discounts or
+  unsupported benefits.
 
 ## 7. Reliability Considerations
 
@@ -438,33 +478,37 @@ The proposed integration will incorporate:
 
 ## 8. Security and Privacy
 
-The following security requirements will guide
-implementation.
+**Implemented controls:** server-side credential handling, AES-256-GCM
+encrypted persistence for credentials/messages/proposals/actions, HMAC-SHA256
+protected customer and quota identities, tenant isolation, fixed-origin TMS
+requests with redirect rejection, sanitized structured diagnostics, explicit
+business-action confirmation, idempotent dispatch markers, STOP suppression,
+human ownership enforcement and separation of synthetic and live verification
+paths.
 
-- Mask personally identifiable information before
-  external AI processing and application logging.
-- Protect API credentials and sensitive configuration.
-- Enforce tenant isolation.
-- Validate external inputs and model-generated outputs.
-- Restrict unauthorized shipment modifications.
-- Enforce customer opt-out preferences.
-- Maintain an auditable operational timeline.
+**Planned controls (Phase 03 and deployment):** local PII extraction and
+minimization before external Gemini prompts, fallback on sanitization failure,
+hosted reverse-proxy access-log redaction, encrypted backups and scheduled
+retention cleanup.
 
-Additional security considerations are documented in
-[SECURITY.md](docs/SECURITY.md).
+Detailed security boundaries are documented in [SECURITY.md](docs/SECURITY.md).
 
 ## 9. Open Engineering Decisions
 
-The following decisions require further validation
-during development.
+The following areas remain open for upcoming phases and deployment:
 
-- TMS response schemas and failure behaviour.
-- AI model selection and inference costs.
-- Conversation state transition design.
-- Retry limits and request timeout allocation.
-- Background job scheduling and reminder intervals.
-- Deployment environment and resource requirements.
-- Evaluation methodology and recovery metrics.
+- Long-term TMS idempotency-key retention and action-specific timeline
+  correlation IDs for delayed restart reconciliation.
+- Provider opt-out endpoint semantics and phone-number change availability (not
+  currently represented as a supported TMS operation).
+- Gemini model selection, prompt sanitization verification and inference costs
+  (Phase 03).
+- Background job scheduling, external reminder delivery and operations console
+  UX (Phase 04).
+- Hosted cloud deployment, HTTPS deadlines, proxy access-log privacy, backups
+  and production retention scheduling.
+- Automated evaluation harness over the 300 sample conversations and measured
+  recovery metrics (Phase 05).
 
-Significant engineering decisions and their rationale
-will be maintained in [DECISIONS.md](docs/DECISIONS.md).
+Significant engineering decisions and their rationale are maintained in
+[DECISIONS.md](docs/DECISIONS.md).

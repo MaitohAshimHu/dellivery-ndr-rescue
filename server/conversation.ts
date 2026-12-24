@@ -25,11 +25,13 @@ type Failure = 'missing' | 'conflict' | 'authentication' | 'rate_limit' | 'timeo
 export class ConversationError extends Error {
   readonly code: Failure
   readonly retryAfter?: number
+  readonly diagnostic?: string
 
-  constructor(publicCode: Failure, retryAfter?: number) {
+  constructor(publicCode: Failure, retryAfter?: number, diagnostic?: string) {
     super(publicCode)
     this.code = publicCode
     this.retryAfter = retryAfter
+    this.diagnostic = diagnostic
   }
 }
 
@@ -53,13 +55,13 @@ function interactiveReader(tms: TmsClient, budget: TurnBudget): TmsClient {
         case 'authentication': throw new ConversationError('authentication')
         case 'not_found': throw new ConversationError('missing')
         case 'ambiguous': throw new ConversationError('conflict')
-        case 'rate_limit': throw new ConversationError('rate_limit', result.retryAfterSeconds)
+        case 'rate_limit': throw new ConversationError('rate_limit', result.retryAfterSeconds, 'tms_rate_limit')
         case 'cancelled':
         case 'timeout': throw new ConversationError('timeout')
         case 'malformed_response':
         case 'awb_mismatch':
         case 'request_rejected': throw new ConversationError('provider')
-        default: throw new ConversationError('unavailable')
+        default: throw new ConversationError('unavailable', undefined, result.kind === 'unavailable' ? 'tms_unavailable' : result.kind)
       }
     },
   }

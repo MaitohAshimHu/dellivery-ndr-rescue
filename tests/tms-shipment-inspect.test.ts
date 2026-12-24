@@ -157,6 +157,7 @@ it('aborts a stalled shipment body within the four-second request cap', async ()
 it('requires explicit write approval and valid arguments before contract discovery', async () => {
   const request = vi.fn<typeof fetch>()
   expect(parseInspectOptions(['--allow-write'])).toBeNull()
+  expect(parseInspectOptions(['--verify-replay', '--allow-write'])).toBeNull()
   expect(parseInspectOptions(['--discover-contract', '--reason-code=bad reason'])).toBeNull()
   expect(parseInspectOptions(['--discover-contract', '--language=english'])).toBeNull()
   expect(parseInspectOptions(['--discover-contract', '--awb=123'])).toBeNull()
@@ -165,9 +166,36 @@ it('requires explicit write approval and valid arguments before contract discove
   expect(request).not.toHaveBeenCalled()
 })
 
+it.each([false, true])('checks identical-key replay on a fresh fixture (duplicate: %s)', async duplicate => {
+  const posted: { key: string | null; body: unknown }[] = []
+  let bookings = 0
+  const request = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/v1/sandbox/ndr') return Response.json({ awb }, { status: 201 })
+    if (url.pathname === '/v1/ndr')
+      return Response.json({ data: [{ awb, status: 'open', reason_code: 'CUSTOMER_NOT_REACHABLE' }], next_page: null })
+    if (init?.method === 'POST') {
+      posted.push({ key: new Headers(init.headers).get('Idempotency-Key'), body: init.body })
+      if (posted.length === 1 || duplicate) bookings++
+      return Response.json({ awb, status: 'Reattempt-Scheduled' })
+    }
+    return Response.json({ awb, status: 'open', timeline: Array.from({ length: bookings }, () => ({ event: 'reattempt_scheduled' })) })
+  })
+  const options = parseInspectOptions(['--discover-contract', '--allow-write', '--verify-replay'])
+  expect(options?.verifyReplay).toBe(true)
+  const summary = await discoverContract(key, options!, request, createTmsReliability(), () => new Date('2026-12-24T12:00:00Z'))
+  expect(posted).toHaveLength(2)
+  expect(posted[0]?.key).toBeTruthy()
+  expect(posted[1]).toEqual(posted[0])
+  expect(summary).toMatchObject({ ok: !duplicate, replay: { acknowledged: true, schedule_delta: duplicate ? 1 : 0 } })
+  expect(summary.failure).toBe(duplicate ? 'replay_schedule_count_changed' : undefined)
+  expect(JSON.stringify(summary)).not.toContain(posted[0]!.key!)
+})
+
 it('runs one sanitized contract discovery pass and never leaks fixture values or keys', async () => {
   const fixedNow = () => new Date('2026-12-24T12:00:00Z')
   let postedKey = ''
+  let ndrReads = 0
   const request = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
     const url = new URL(String(input))
     expect(url.origin).toBe('https://d2fx6o52qv8n2b.cloudfront.net')
@@ -178,7 +206,7 @@ it('runs one sanitized contract discovery pass and never leaks fixture values or
       expect(JSON.parse(String(init.body))).toEqual({
         reason_code: 'CUSTOMER_NOT_REACHABLE',
         language: 'en',
-        customer_name: 'Synthetic Contract Fixture',
+        customer_name: 'Synthetic Evaluator Fixture',
       })
       return Response.json({ awb, reason_code: 'CUSTOMER_NOT_REACHABLE', language: 'en' }, { status: 201 })
     }
@@ -186,6 +214,7 @@ it('runs one sanitized contract discovery pass and never leaks fixture values or
       return Response.json({ awb, status: 'open', timeline: [{ event: 'ndr' }] })
     }
     if (init?.method === 'GET' && url.pathname === '/v1/ndr') {
+      if (++ndrReads === 1) return new Response('SYNTHETIC_TRANSIENT_ERROR', { status: 500 })
       return Response.json({ data: [{ awb, status: 'open', reason_code: 'CUSTOMER_NOT_REACHABLE' }], next_page: null })
     }
     if (init?.method === 'POST' && url.pathname === '/v1/shipments/' + awb + '/reattempt') {
@@ -200,7 +229,8 @@ it('runs one sanitized contract discovery pass and never leaks fixture values or
       status: 'scheduled',
       timeline: [
         { event: 'ndr' },
-        { event: 'reattempt_scheduled', date: '2026-12-24', slot: 'morning', idempotency_key: postedKey },
+        { event: ' Reattempt-Scheduled ', date: '2026-12-24', slot: 'morning', idempotency_key: postedKey,
+          SYNTHETIC_UNLISTED_FIELD: postedKey },
       ],
     })
   })
@@ -218,13 +248,40 @@ it('runs one sanitized contract discovery pass and never leaks fixture values or
     appointment_fields_matching_date: ['timeline[].date'],
     appointment_fields_matching_slot: ['timeline[].slot'],
     correlation_fields_matching_key: ['timeline[].idempotency_key'],
+    scheduled_event_matches: [{ date: ['date'], slot: ['slot'], key: ['[unlisted]', 'idempotency_key'] }],
+    snapshot: { identity_match: true, timeline_count: 2, schedule_event_count: 1, literal_schedule_event_count: 0 },
   })
   const output = JSON.stringify(result)
   expect(output).not.toContain(key)
   expect(output).not.toContain(awb)
   expect(output).not.toContain(postedKey)
+  expect(output).not.toContain('SYNTHETIC_UNLISTED_FIELD')
+  expect(output).not.toContain(' Reattempt-Scheduled ')
   expect(output).not.toContain('2026-12-24')
-  expect(request).toHaveBeenCalledTimes(5)
+  expect(request).toHaveBeenCalledTimes(6)
+})
+
+it('charges both discovery POSTs against the shared quota and reports a POST cooldown', async () => {
+  for (const used of [30, 27]) {
+    const reliability = createTmsReliability({ now: () => 0 })
+    const warmup = vi.fn<typeof fetch>().mockImplementation(async () => sample())
+    await Promise.all(Array.from({ length: used }, () => reliability.read(warmup, key, {})))
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ awb }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ awb, status: 'open', timeline: [] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ awb, status: 'open', reason_code: 'CUSTOMER_NOT_REACHABLE' }], next_page: null }))
+    const result = await discoverContract(key, { discover: true, allowWrite: true }, request, reliability,
+      () => new Date('2026-12-24T12:00:00Z'))
+    expect(result).toMatchObject({ ok: false, failure: 'rate_limited' })
+    expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(used === 30 ? [] : ['POST', 'GET', 'GET'])
+  }
+  const reliability = createTmsReliability({ now: () => 0 })
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '60' } }))
+  await discoverContract(key, { discover: true, allowWrite: true }, request, reliability)
+  expect(await reliability.read(request, key, {}, { deferRateLimit: true })).toMatchObject({
+    kind: 'rate_limit', rateLimitSource: 'upstream', retryAfterSeconds: 60,
+  })
+  expect(request).toHaveBeenCalledOnce()
 })
 
 it('stops discovery before mutation on wrong failure reason or rate limit', async () => {
@@ -240,4 +297,12 @@ it('stops discovery before mutation on wrong failure reason or rate limit', asyn
   expect(await discoverContract(key, { discover: true, allowWrite: true }, limited, createTmsReliability()))
     .toMatchObject({ ok: false, failure: 'rate_limited', fixture_create: { http_status: 429, retry_after_seconds: 12 } })
   expect(limited).toHaveBeenCalledOnce()
+
+  const readLimited = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ awb }, { status: 201 }))
+    .mockResolvedValueOnce(Response.json({ awb, status: 'open', timeline: [] }))
+    .mockResolvedValueOnce(new Response(null, { status: 429 }))
+  expect(await discoverContract(key, { discover: true, allowWrite: true }, readLimited, createTmsReliability()))
+    .toMatchObject({ ok: false, failure: 'ndr_lookup_unavailable', ndr_lookup: { http_status: 429 } })
+  expect(readLimited).toHaveBeenCalledTimes(3)
 })

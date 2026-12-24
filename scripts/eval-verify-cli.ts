@@ -1,5 +1,6 @@
 import { parseOptions, verifyEvaluator } from './eval-verify.ts'
 import type { Summary } from './eval-verify.ts'
+import { sandboxFixtureProvider } from './eval-verify-sandbox.ts'
 
 const options = parseOptions(process.argv.slice(2))
 let summary: Summary
@@ -12,8 +13,8 @@ else if (options.synthetic && options.allowWrite) {
     summary = { ok: false, failure: 'synthetic_database_unavailable' }
   }
 } else {
-  // No live fixture creation or booking timeline contract is currently verified.
-  summary = await verifyEvaluator(options, { primary: process.env.TMS_API_KEY, secondary: process.env.EVAL_VERIFY_SECOND_TMS_API_KEY })
+  summary = await verifyEvaluator(options, { primary: process.env.TMS_API_KEY, secondary: process.env.EVAL_VERIFY_SECOND_TMS_API_KEY },
+    { provider: sandboxFixtureProvider() })
 }
 console.log(JSON.stringify(summary))
 if (!summary.ok) process.exitCode = 1

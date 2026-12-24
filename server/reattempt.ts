@@ -1,14 +1,15 @@
 import { checkBudget, remainingMs } from './db.ts'
 import type { DatabaseBudget } from './db.ts'
-import { allowReattemptReplay, authorizeDispatch, blockReattempt, claimAction, deferReattempt, listReattemptRecovery, loadReattempt,
-  reconcile, recordOutcome, recordReconciliationPending, recoverReattempt } from './persistence/actions.ts'
+import { allowReattemptReplay, authorizeDispatch, authorizeImmediateReattemptRetry, blockReattempt, claimAction, deferReattempt,
+  listReattemptRecovery, loadReattempt, reconcile, recordOutcome, recordReconciliationPending, recoverReattempt } from './persistence/actions.ts'
 import type { PreDispatchDeferral } from './persistence/actions.ts'
-import { recoverCredential } from './persistence/conversations.ts'
+import { evaluatorTenant, recoverCredential } from './persistence/conversations.ts'
 import { inTransaction } from './persistence/records.ts'
 import type { Ref, Store } from './persistence/records.ts'
 import { databaseFailure } from './tms/postgres-rate-limiter.ts'
 import { decodeReattempt } from './tms/reattempt.ts'
 import type { ReattemptClient } from './tms/reattempt.ts'
+import { sleepUntilReady } from './tms/reliability.ts'
 import type { MutationResult } from './tms/reliability.ts'
 import { isValidApiKey } from './tms/request-values.ts'
 
@@ -59,7 +60,8 @@ async function markRecoveryAttempted(store: Store, ref: Ref, action: string, att
   }
 }
 
-async function verify(store: Store, ref: Ref, action: Action, client: ReattemptClient, allowReplay: boolean) {
+async function verify(store: Store, ref: Ref, action: Action, client: ReattemptClient, allowReplay: boolean,
+  receipt?: { attempt: number; baseline: number }) {
   if (!store.budget || remainingMs(store.budget) <= finalizationReserveMs) return 'uncertain'
   const readBudget = reserve(store.budget, finalizationReserveMs)
   const scoped = { ...store, budget: readBudget }
@@ -68,7 +70,12 @@ async function verify(store: Store, ref: Ref, action: Action, client: ReattemptC
     await recordReconciliationPending(store, ref, action.id, action.attempt)
     return 'uncertain'
   }
-  const evidence = await client.read(key, action.target, readBudget, async () => await credential(scoped, ref) === key)
+  const baseline = receipt?.attempt === action.attempt ? receipt.baseline : undefined
+  const read = () => client.read(key, action.target, readBudget, async () => await credential(scoped, ref) === key, baseline)
+  let evidence = await read()
+  // Allow a short visibility delay only after a validated synchronous receipt.
+  if (baseline === 0 && evidence.kind === 'unknown' && remainingMs(readBudget) > 800 &&
+    await sleepUntilReady(400, readBudget.signal)) evidence = await read()
   if (evidence.kind === 'confirmed' || evidence.kind === 'rejected') {
     const settled = await reconcile(store, ref, action.id, evidence.kind, action.attempt)
     if (settled) return 'settled'
@@ -86,7 +93,7 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
   const claim = await claimAction(scoped, ref, { id: ref.id, action: action.id })
   if (!claim) return false
 
-  let marked = false
+  let markedAttempt: number | undefined
   const release = async (reason: PreDispatchDeferral, retryAfterSeconds?: number) => {
     try {
       await deferReattempt(store, claim, reason, reason === 'quota_deferred' ? retryAfterSeconds : undefined)
@@ -118,19 +125,49 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
   }
 
   let outcome: MutationResult
+  let baseline: number | undefined
+  let immediatelyRetried = false
   try {
+    const before = await client.readBaseline?.(key, action.target, mutationBudget)
+    if (before && !('count' in before)) {
+      await release(classifyPreDispatchFailure(before, mutationBudget), before.retryAfterSeconds)
+      return false
+    }
+    baseline = before?.count
     outcome = await client.write(key, async () => {
       checkBudget(mutationBudget)
       const authorized = await authorizeDispatch(scoped, claim)
       if (!authorized || authorized.kind !== 'reattempt') return null
-      marked = true
+      markedAttempt = authorized.attempt
       const payload = decodeReattempt(authorized.body)
       return { awb: payload.awb, idempotencyKey: authorized.idempotencyKey, body: payload.body }
     }, mutationBudget)
+
+    if (markedAttempt === 1 && client.canRetryImmediately?.(outcome) && !mutationBudget.signal.aborted &&
+        remainingMs(mutationBudget) > 2000) {
+      // Give action-specific evidence a chance to settle the first attempt before
+      // resending, while leaving time for a new quota reservation and authorization.
+      const probeBudget = reserve(mutationBudget, Math.max(1500, remainingMs(mutationBudget) - 1500))
+      const found = await client.read(key, action.target, probeBudget,
+        async () => await credential({ ...store, budget: probeBudget }, ref) === key)
+      if (found.kind === 'confirmed' || found.kind === 'rejected') {
+        await recordOutcome(store, claim, 'unconfirmed')
+        await reconcile(store, ref, action.id, found.kind, 1)
+        return {}
+      }
+      outcome = await client.write(key, async () => {
+        const authorized = await authorizeImmediateReattemptRetry(scoped, claim, key)
+        if (!authorized) return null
+        immediatelyRetried = true
+        markedAttempt = authorized.attempt
+        const payload = decodeReattempt(authorized.body)
+        return { awb: payload.awb, idempotencyKey: authorized.idempotencyKey, body: payload.body }
+      }, mutationBudget)
+    }
   } catch (error) {
-    if (marked) {
+    if (markedAttempt !== undefined) {
       await recordOutcome(store, claim, 'unconfirmed')
-      return true
+      return {}
     }
     if (isAuthorizationError(error)) await blockUnauthorized()
     else if (isDeadlineError(error)) await release('deadline_deferred')
@@ -140,10 +177,12 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
     return false
   }
 
-  if (marked) {
-    const rejected = outcome.kind === 'http_failure' && !outcome.redirected && client.isDefiniteRejection(outcome.status)
+  if (markedAttempt !== undefined) {
+    const rejected = !immediatelyRetried && outcome.kind === 'http_failure' &&
+      !outcome.redirected && client.isDefiniteRejection(outcome.status)
+    const confirmedReceipt = client.confirmsWrite?.(outcome, action.target)
     await recordOutcome(store, claim, rejected ? 'rejected' : 'unconfirmed')
-    return true
+    return { receipt: confirmedReceipt && baseline !== undefined ? { attempt: markedAttempt, baseline } : undefined }
   }
 
   const reason = classifyPreDispatchFailure(outcome, mutationBudget)
@@ -155,14 +194,17 @@ export async function advanceReattempt(store: Store, ref: Ref, actionId: string,
   const scoped = { ...store, budget, signal: budget.signal }
   await recoverReattempt(scoped, ref, actionId)
   for (let cycle = 0; cycle < 2; cycle++) {
+    let receipt: { attempt: number; baseline: number } | undefined
     let action = await loadReattempt(scoped, ref)
     if (!action || action.id !== actionId) return
     if (action.state === 'pending' || action.state === 'processing') {
-      if (!await dispatch(scoped, ref, action, client, budget)) return
+      const sent = await dispatch(scoped, ref, action, client, budget)
+      if (!sent) return
+      receipt = sent.receipt
       action = await loadReattempt(scoped, ref)
     }
     if (!action || action.id !== actionId || action.state !== 'uncertain') return
-    if (await verify(scoped, ref, action, client, client.dispatchEnabled) !== 'requeued') return
+    if (await verify(scoped, ref, action, client, client.dispatchEnabled, receipt) !== 'requeued') return
   }
 }
 
@@ -190,4 +232,29 @@ export async function recoverAbandonedReattempts(store: Store, client: Reattempt
     }
   }
   return summary
+}
+
+export async function inspectLatestUncertainReattempt(store: Store, client: ReattemptClient, key: string, budget: DatabaseBudget) {
+  if (!isValidApiKey(key)) return { status: 'invalid_credential' }
+  const tenant = evaluatorTenant(store.config, key)
+  const scoped = { ...store, budget }
+  const latest = await inTransaction(store.pool, async db => {
+    await db.query('SET TRANSACTION READ ONLY')
+    const result = await db.query<{ id: string; action_id: string; payload_ciphertext: Buffer; idempotency_key: string;
+      attempt_count: number }>(`SELECT a.conversation_id AS id, a.action_id, a.payload_ciphertext, a.idempotency_key, a.attempt_count
+      FROM actions a JOIN conversations c USING (tenant_id, conversation_id)
+      WHERE a.tenant_id=$1 AND c.scope='evaluator' AND a.kind='reattempt' AND a.payload_version=1
+        AND a.state='uncertain' AND a.dispatch_started_at IS NOT NULL AND c.revoked_at IS NULL
+        AND c.credential_expires_at>clock_timestamp()
+      ORDER BY a.dispatch_started_at DESC, a.action_id DESC LIMIT 1`, [tenant])
+    const row = result.rows[0]
+    if (!row) return null
+    const ref: Ref = { tenant, scope: 'evaluator', id: row.id }
+    if (await recoverCredential(ref, db, store.config) !== key) return null
+    const target = decodeReattempt(store.config.open('action', [tenant, row.action_id, 'reattempt'], row.payload_ciphertext))
+    return { ref, target: { ...target, idempotencyKey: row.idempotency_key }, attempt: row.attempt_count }
+  }, budget)
+  if (!latest) return { status: 'no_authorized_uncertain_action' }
+  const evidence = await client.read(key, latest.target, budget, async () => await credential(scoped, latest.ref) === key)
+  return { status: 'inspected', attempt_count: latest.attempt, evidence: evidence.kind }
 }

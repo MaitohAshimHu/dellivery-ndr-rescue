@@ -34,4 +34,4 @@ Compare against a matched manual group by brand, failure reason and language. Se
 
 **Open decisions.** Confirm the RTO cohort, slot cutoffs, reminder delay and whether legal allows the single acknowledgement in the opt-out examples. A timeout can hide a successful change, so retry with the same key and check the timeline. Keep raw contact details out of prompts and logs. Escalate uncertainty instead of guessing.
 
-*These proposals draw on the client brief, kickoff transcript, pilot v1.1 aggregate counts and sandbox API reference. Pilot results are pending.*
+*These proposals draw on the client brief, kickoff transcript, pilot v1.1 aggregate counts and sandbox API reference. Targets above are business objectives, not achieved production results; no RTO reduction or delivery improvement has been measured from sandbox bookings.*

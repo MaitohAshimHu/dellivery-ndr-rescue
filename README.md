@@ -37,28 +37,13 @@ Build a delivery recovery system that can:
 | TMS reliability | PostgreSQL coordinates admission of 30 attempts/minute per credential, with background admission capped at 24 total attempts and six slots reserved for interactive calls. Up to three read attempts, shared 429 cooldown and cancellation. |
 | Manual TMS tools | Implemented and locally tested. `npm run --silent tms:inspect` discovers NDR response shapes and `npm run --silent tms:verify` exercises the typed NDR reader. `npm run --silent tms:shipment-inspect` projects allowlisted shipment and timeline metadata. All three use the shared PostgreSQL quota. |
 | Demo ingestion | Paginated read-only sync, durable recovery, replay, opt-in paced CLI and background polling. Operator-reported live ingestion and recovery passed. |
-| Sandbox contract | Operator observed an open-list record without status and an AWB lookup record with status. Operator-reported ingestion processed full 50-record pages. Live tenant isolation remains pending. |
-| Evaluator API | Both exact POST hooks and a shared deterministic English customer-unreachable conversation service are implemented and off by default. The re-attempt execution and recovery path is locally verified with synthetic TMS evidence. Default live wiring leaves the proposal presented while the provider evidence contract remains unverified. |
-| Remaining integration | Controlled live re-attempt verification, customer web chat, broader conversation flows and Gemini integration remain open. Full M2, M3, M4 and Phase 02 acceptance remain open. |
-| Hosted preview | Heroku eligibility, credit activation and expiry, deployment and fresh-browser verification are pending. |
+| Sandbox contract | The operator observed HTTP 201 fixture creation, one open unreachable NDR, HTTP 200 re-attempt and a new `reattempt_scheduled` timeline event. The exact appointment and action key were absent from the reported matching paths. |
+| Evaluator API | Both exact POST hooks and a shared deterministic English `CUSTOMER_NOT_REACHABLE` conversation service are implemented behind `EVAL_ENABLED=true` (off by default). When enabled, the hooks use the sandbox re-attempt adapter, require a corroborated booking before reporting success, and allow one bounded immediate same-key retry. |
+| Live sandbox acceptance | On 24 December 2026, operator-run verification passed live re-attempt acknowledgement, immediate identical-key replay deduplication, repeated confirmation deduplication and two-tenant isolation on fresh synthetic sandbox fixtures. Long-term idempotency retention and action-specific restart reconciliation remain unverified. |
+| Remaining scope | Customer web chat, broader NDR conversation flows, Gemini runtime integration, operations console, external reminder delivery and evaluation against the 300 sample conversations remain planned. |
+| Hosted preview | Cloud hosting (AWS) deployment, persistent production PostgreSQL configuration, HTTPS evaluator verification, proxy access-log redaction and fresh-browser verification remain pending. No public hosted URL or demo credentials are published yet. |
 
-**Local and synthetic verification (24 Dec 2026, Node 24.24.0)** — 65 focused
-tests (`eval-verify`, `reattempt`, `tms-shipment-inspect`) passed. `npm run check`
-passed all 391 offline tests in 11 files, strict type checking and the production
-build (`dist/assets/index-BSEwQQGt.js`, 300.04 kB / 91.39 kB gzip). Loopback
-`npm run smoke` passed. Isolated PostgreSQL 17 integration (`npm run test:db`)
-passed migrations 001–006 with rollback safety, ingestion, persistence,
-evaluator flows, pre-dispatch lease cleanup, deferral classification, SQL
-transition rejections, replay cancellation/takeover, H3 recovery rotation and
-subprocess CLI checks. Both standalone synthetic commands
-(`eval:verify -- --synthetic --allow-write` and with `--check-isolation`) exited
-0 with `booking_delta: 1` and `bookings_after_repeat: 1` (and two cross-tenant
-404 responses plus a second-tenant start). Regular live verification currently
-returns `{"ok":false,"failure":"sandbox_contract_unavailable"}`. All automated
-provider responses were synthetic; live sandbox re-attempt acceptance and hosted
-deployment verification remain pending.
-See the [Foundation](docs/phases/01-foundation.md) and
-[TMS integration](docs/phases/02-tms.md) checklists.
+**Verification status (24 Dec 2026)** — Automated offline (408 tests across 11 files), strict typecheck, production build, loopback smoke, isolated PostgreSQL 17 integration and both synthetic evaluator verification modes passed, including mocked lost-response recovery, exact reconciliation, inconclusive evidence, repeated confirmation and cross-tenant isolation. Separately, operator-run live sandbox checks on 24 December 2026 passed immediate identical-key replay (`ok: true`, `same_key_and_body: true`, `acknowledged: true`, `replay.schedule_delta: 0`) and live evaluator verification with two-tenant isolation (`ok: true`, cross-credential `404`/`404`, second-tenant start `200`, `booking_delta: 1`, `bookings_after_repeat: 1`). Live evidence does not establish long-term idempotency-key retention, independently returned date/slot fields, action-specific correlation IDs in timeline events, or guaranteed reconciliation of ambiguous historical writes after a delayed restart. See the [Foundation](docs/phases/01-foundation.md) and [TMS integration](docs/phases/02-tms.md) checklists.
 
 ## Proposed Architecture
 
@@ -88,7 +73,7 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 | Backend | Hono |
 | Database | PostgreSQL |
 | Schema validation | Zod |
-| AI inference | Gemini API (proposed) |
+| AI inference | Gemini API (planned, Phase 03 — not used at runtime yet) |
 | Testing | Vitest |
 | CI | GitHub Actions |
 | Containerization | Docker |
@@ -101,16 +86,15 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] Development and testing environment
 - [x] Read-only AWB reader, deadline-aware retries and manual verification tools (locally tested)
 - [x] Local read-only ingestion and durable polling checkpoints
-- [x] Day 2, Commit 6 persistence mechanisms and shared quota coordination (locally tested)
-- [x] Day 2, Commit 7 evaluator hooks and initial English re-attempt conversation (locally tested)
-- [ ] Full TMS integration and sandbox acceptance
+- [x] Durable conversation state and shared quota coordination (locally tested)
+- [x] Evaluator hooks and initial English re-attempt conversation (locally tested)
+- [x] Controlled live sandbox re-attempt acknowledgement, immediate same-key replay and two-tenant isolation (operator-verified 24 Dec 2026)
+- [ ] Hosted HTTPS acceptance, proxy access-log privacy and production deployment
 - [ ] Full conversation orchestration and customer web chat
-- [ ] Multilingual intent extraction
-- [ ] Idempotent shipment updates
+- [ ] Multilingual intent extraction (Gemini runtime integration planned)
 - [ ] Operations console and human takeover
-- [ ] Safety and privacy controls
-- [ ] Evaluation and performance measurement
-- [ ] Production deployment and verification
+- [ ] Runtime AI safety and privacy controls (planned with Phase 03)
+- [ ] Automated evaluation harness on supplied conversations and performance measurement
 
 ## Local Development
 
@@ -119,8 +103,9 @@ trade-offs are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 - Node.js 24.x
 - npm
 - Git
+- PostgreSQL 17 (required for `npm run test:db`, `npm run db:init`, evaluator hooks, ingestion and shared quota coordination)
 
-### Installation
+### Installation and build
 
 ```bash
 npm ci
@@ -128,13 +113,20 @@ cp .env.example .env
 npm run dev
 ```
 
-The development server will be available at
-http://127.0.0.1:5173.
+The development server runs at `http://127.0.0.1:5173`. Production build and start:
 
-### Testing
+```bash
+npm run build
+npm start
+```
+
+No public hosted URL or demo login credentials are published yet.
+
+### Testing and synthetic verification
 
 ```bash
 npm run check
+npm run smoke
 ```
 
 ### Database and demo ingestion
@@ -159,10 +151,9 @@ npm run db:init
 npm run db:init
 ```
 
-### Day 2, Commit 6 configuration
+### Persistence and quota configuration
 
-The persistence changes build on the five commits through `645bd65`. Apply
-migrations through `db/006.sql` with the command above before running the evaluator or recovery command.
+Apply migrations through `db/006.sql` with the command above before running the evaluator or recovery command.
 Keep the same PostgreSQL database and server secrets across all deployments,
 pollers and CLI processes through 31 January 2027. Generate two independent
 random 32-byte values and store each in canonical padded Base64 in the
@@ -205,9 +196,9 @@ waits for authorization. Three expired pre-dispatch claims require review.
 Possible dispatch with a lost result requires remote reconciliation.
 
 The persistence API can claim and complete jobs locally. External reminder
-delivery and shipment execution are future work.
+delivery remains future work.
 
-### Evaluator API (Commits 7–8)
+### Evaluator API
 
 The existing `EVAL_ENABLED` setting defaults to `false`. Set it to literal
 `true` to register the two evaluator POST routes. Both return HTTP 404 when
@@ -224,20 +215,39 @@ inbound turn. A repeat verified start for the same NDR reuses the active grant a
 the same saved opening while the conversation is still at its opening stage.
 
 A complete date and slot produce a versioned presentation. After an earlier
-presentation, confirmation requires the current date and slot. With a verified
-evidence adapter, a fresh confirmation creates one immutable action before the
-POST. The evaluator verifies the exact booking in the shipment timeline and
+presentation, confirmation requires the current date and slot. A fresh confirmation creates one immutable action before the POST. The evaluator verifies the exact booking in the shipment timeline and
 saves its reply atomically with closure. A repeated confirmation or `booking status`
 can recover the existing result. STOP suppresses local outreach and records
 deduplicated local opt-out work.
 
-The default adapter reports booking unavailable. The operator observed a matching
-string AWB, a shipment status string and a timeline with an event string. Prompt 11
-must verify which event and appointment fields prove the exact action, which
-responses are definitive rejections, and what same-key replay guarantees apply.
-Synthetic fixture event names and correlation fields are test-only.
+A synchronous HTTP 200 receipt can contribute evidence when it contains the
+exact AWB and carries no explicit rejection or pending signal. The evaluator also checks a matching shipment timeline before
+dispatch and after the acknowledgement. A clean baseline followed by exactly
+one `reattempt_scheduled` event corroborates the receipt. Discovery, the evaluator
+and the verifier share the same case, whitespace and hyphen normalization for
+this event. Fields the
+provider includes for the appointment or idempotency key must agree with the
+stored action. Generic shipment status, old events and timeline growth without
+an acknowledgement cannot confirm the action.
 
-### Bounded re-attempt recovery (Commit 8)
+After a connection loss, timeout or HTTP 500/502/503/504, the original
+evaluator turn checks for action-specific shipment evidence. If that evidence
+does not settle the action and time remains, it can send the exact saved
+request and `Idempotency-Key` once more. The second POST consumes a fresh
+quota reservation and requires a valid lease, grant, consent and appointment.
+The retry authorization and second dispatch marker commit together. Ordinary
+4xx responses and HTTP 429 do not trigger this retry.
+
+A successful same-key response still needs the normal receipt and shipment
+verification. A negative replay response alone cannot rule out a write on the
+first attempt. An unresolved outcome stays in review. After a restart or
+later turn, the sandbox recovery path uses shipment GETs for previously
+marked actions. Immediate identical-key replay was verified on a fresh sandbox
+fixture on 24 December 2026 (`same_key_and_body: true`, `acknowledged: true`,
+`schedule_delta: 0`). Long-term idempotency-key retention and action-specific
+correlation fields in timeline events remain unverified.
+
+### Bounded re-attempt recovery
 
 Use the configured application database after applying 006.
 
@@ -248,9 +258,8 @@ npm run --silent tms:reattempt-recover
 The manual pass inspects up to ten marked actions within a 22-second budget.
 It moves expired marked leases to uncertain and uses the original unexpired
 grant for shipment GETs. Output is aggregate counts. It never sends a POST.
-Default live reads leave unresolved actions in the ops queue. An unmarked lease
-can be reclaimed by a later authorized turn. A verified replay path preserves
-the original bytes and key and requires a fresh attempt authorization.
+Unresolved actions stay in the ops queue. A later authorized turn can reclaim
+an unmarked lease.
 
 ### Operator evaluator verification
 
@@ -273,27 +282,49 @@ The second command produces this successful summary on stdout.
 {"ok":true,"http":{"start":200,"isolation_a":404,"isolation_b":404,"isolation_start":200,"proposal":200,"confirm":200,"repeat":200},"fixture_created":true,"unreachable_verified":true,"clean_baseline":true,"tenant_isolation_verified":true,"proposal_verified":true,"unchanged_before_confirmation":true,"reply_verified":true,"booking_delta":1,"repeated_reply_verified":true,"bookings_after_repeat":1}
 ```
 
-The regular mode targets `http://127.0.0.1:3000` by default. It takes the
-sandbox credential from `TMS_API_KEY` and the separate optional isolation
-credential from `EVAL_VERIFY_SECOND_TMS_API_KEY`. The command requires
-`--allow-write` before fixture creation or evaluator calls. It makes one
-bounded request per step, stops on HTTP 429, and rejects redirects. A non-loopback
-target requires an HTTPS origin and explicit matching approval through
-`--origin=https://your-evaluator.example` and
-`--trusted-origin=https://your-evaluator.example`. Use only a deployment you
-trust to handle the sandbox credential and suppress sensitive access logs.
+Start the application with `EVAL_ENABLED` set to `true` and migrations
+through 006. The verifier targets `http://127.0.0.1:3000` by default and uses
+the same shared quota configuration as the application. Set `TMS_API_KEY`
+for the verification command. Set `EVAL_VERIFY_SECOND_TMS_API_KEY` only for
+the optional two-credential test. Each invocation creates its own fixture.
+Use credentials authorized to create and schedule a synthetic sandbox shipment.
 
 ```bash
 npm run --silent eval:verify -- --allow-write
+npm run --silent eval:verify -- --allow-write --check-isolation
 ```
 
-The regular command currently returns
-`{"ok":false,"failure":"sandbox_contract_unavailable"}` before making any request.
-The repository has no verified provider operation for creating a dedicated
-fixture, and the observed shipment timeline cannot yet prove a particular
-booking. The verifier accepts no existing shipment identifier. Enable a live
-adapter only after the fixture creation and action-specific verification
-contracts are established. The synthetic success output is local test evidence.
+A hosted target requires HTTPS and explicit origin approval.
+
+```bash
+npm run --silent eval:verify -- --allow-write --check-isolation \
+  --origin=https://your-evaluator.example --trusted-origin=https://your-evaluator.example
+```
+
+A successful run requires an empty booking baseline, one verified appointment
+after confirmation, and one schedule event after repeating confirmation.
+The live verifier counts `reattempt_scheduled` events on the exact shipment
+and requires the evaluator's exact appointment reply. The synthetic verifier
+also checks stable identifiers and appointment fields from its mock provider. Isolation additionally requires two
+cross-credential 404 responses and a separate second-tenant conversation. The
+verifier stops on a rate limit, validates that the fixture is an exact open NDR,
+and rejects redirects. An inconclusive run can still have created a fixture or
+dispatched a re-attempt. Use the sanitized discovery command and provider
+documentation to establish field semantics before changing the evidence rules.
+
+For a previous failure, use the operator database connection configured
+through PostgreSQL client settings to run the read-only 24-hour summary.
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -f scripts/tms-reattempt-diagnostics.sql
+```
+
+It reports aggregate action states, dispatch markers, attempt counts, safe
+event types and active cooldown counts. A dispatch marker precedes the POST.
+`/api/health` always returns the preview label. The evaluator logs sanitized
+stage, outcome and upstream HTTP status where available. Share those categories
+and the aggregate SQL output for the failed run. Successful route availability
+and booking acceptance use the evaluator verifier.
 
 ### Manual ingestion
 
@@ -406,7 +437,7 @@ insertions and zero rejected records. Subsequent scans found existing
 records without duplicate insertions. Paced CLI execution is locally tested
 with synthetic responses. Hosted acceptance and full M2 remain open.
 
-### Manual shipment timeline inspection (Commit 8)
+### Manual shipment timeline inspection
 
 Run from the repository root with the configured demo `TMS_API_KEY` and
 the existing PostgreSQL quota settings on a database migrated through 004.
@@ -441,11 +472,132 @@ Optional flags: `--reason-code=CUSTOMER_NOT_REACHABLE` and `--language=en`.
 This executes one `POST /v1/sandbox/ndr`, baseline `GET /v1/shipments/{awb}`,
 `GET /v1/ndr?awb={awb}` reason verification, one
 `POST /v1/shipments/{awb}/reattempt` and an after `GET /v1/shipments/{awb}`
-using fresh `Idempotency-Key` values, fixed-origin redirect protection, 4-second
-request caps and 2 MiB bounded JSON parsing. It outputs only sanitized status
-codes, shapes, `timeline_delta` and allowlisted field paths matching the
-generated key/date/slot—never raw credentials, AWBs, customer names or values.
-It stops on HTTP 429 or redirects and never enables automatic replay.
+using shared PostgreSQL quota admission and cooldown for every request, fresh
+`Idempotency-Key` values for the two distinct POSTs, four-second request caps
+and 2 MiB bounded JSON parsing. The report contains sanitized response shapes,
+allowlisted enum labels and field paths where the expected date, slot and key
+match on the same event. `[unlisted]` marks a match under a field whose name
+is outside the output allowlist. The report omits raw field values and names
+outside the allowlist. A dropped or ambiguous re-attempt response can still
+produce a read-only after sample. The NDR lookup can retry transient HTTP 5xx within its read budget. HTTP 429 and redirects stop the procedure.
+Use the result to ask the provider which field names and status or event values
+prove a successful appointment, and how a timeline row links to a specific
+request after a lost response.
+
+### Verify identical-key replay on a fresh sandbox shipment
+
+With the configured sandbox credential and shared PostgreSQL settings, run
+one replay probe on a disposable fixture.
+
+```bash
+npm run --silent tms:shipment-inspect -- --discover-contract --allow-write --verify-replay
+```
+
+The command creates its own shipment and requires a clean baseline, a
+validated first receipt and exactly one schedule event before issuing the
+same serialized POST and key once more. A passing report shows `ok: true`,
+`same_key_and_body: true`, `acknowledged: true`, and `schedule_delta: 0` in
+the replay result. The final snapshot is sampled after a short visibility
+delay. This checks immediate duplicate prevention within that observation,
+and a usable replay receipt. It establishes no retention window or
+long-term guarantee. The probe does not accept an existing shipment ID.
+
+### Compare direct and evaluator sandbox writes
+
+Restart the updated application with the same evaluator and quota database
+configuration. Run the sequence on the same IST business date with the same
+authorized `TMS_API_KEY` in the operator shell. The first command reads the
+latest eligible uncertain shipment for that credential. It can update quota
+accounting and leaves the action and provider shipment untouched. The other
+two commands each create a new fixture and make their initial re-attempt once.
+
+```bash
+npm run --silent tms:reattempt-recover -- --inspect-latest
+npm run --silent tms:shipment-inspect -- --discover-contract --allow-write
+npm run --silent eval:verify -- --allow-write
+```
+
+Compare the direct `receipt` and `snapshot` output with the evaluator's receipt,
+baseline and reconciliation diagnostics and the verifier's
+`shipment_snapshots`. Confirm matching IST day offsets and valid slots.
+Compare total timeline rows, literal and normalized schedule counts,
+unrecognized events and the receipt's rejection or pending flags. A matching
+shipment identity restricts the comparison to the intended record. If the
+same-AWB response remains unchanged in both the after snapshot and the later
+read-only inspection, obtain the provider's interpretation of the sanitized
+receipt classification and its schedule visibility contract.
+
+## Pilot data and analysis boundaries
+
+The organizer-supplied pilot pack includes client requirements and briefing
+documents, a kickoff transcript, approximately 2,000 NDR events and
+approximately 300 sample customer conversations. Those source files are not
+redistributed in this repository and are not required to install, build or run
+the automated test suite.
+
+Contributors who hold the organizer-provided files locally can generate
+aggregate counts with the local profiling utility:
+
+```bash
+npm run pilot -- /path/to/extracted-pilot
+```
+
+`scripts/profile-pilot.mjs` reads `ndr_events.jsonl` and
+`sample_conversations.jsonl` locally and prints fixed-bucket aggregate JSON
+counts only (never message text, AWBs or customer identifiers):
+
+- Event count and distinct brand count.
+- NDR reason distributions (`CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`,
+  `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`, `other`).
+- Customer language preferences and missing-preference counts.
+- Conversation count, total customer message count and unique turn sequences.
+- Conversation language counts and expected outcome (`gold.action`) distributions.
+- PIN rejection test cases (`firstPinMustBeRejected`).
+
+Aggregate profiling is distinct from requirements interpretation, automated
+evaluation and runtime inference:
+
+1. **Dataset profiling:** local fixed-bucket counts over the supplied JSONL files.
+   It is not model training, fine-tuning, semantic evaluation or full
+   verification of all conversations.
+2. **Requirements interpretation:** translating briefing notes and operational
+   constraints into system design, rules and checklists.
+3. **Automated evaluation:** replaying the 300 sample conversations against
+   expected outcomes remains planned work (Phase 05); no accuracy figure is
+   claimed yet.
+4. **Runtime inference:** Gemini-based interpretation of customer messages is
+   planned for Phase 03 and is not active in the current application.
+
+The supplied pilot dataset is not assumed to represent live production traffic
+or to be suitable for unrestricted external processing.
+
+## Known limitations and verified provider boundaries
+
+Operator-run sandbox checks (24 December 2026) established ordinary re-attempt
+acknowledgement, one observed `reattempt_scheduled` event, repeat-confirmation
+deduplication, immediate identical-key replay deduplication and two-credential
+tenant isolation on fresh synthetic fixtures. They do **not** establish:
+
+- Long-term idempotency-key retention windows.
+- Independently returned appointment date and slot fields in observed provider
+  responses.
+- Action-specific correlation identifiers in observed timeline events.
+- Guaranteed reconciliation of ambiguous historical writes after a delayed
+  process restart.
+
+Lost successful responses were tested using synthetic transport and PostgreSQL
+integration tests, not a live dropped TCP response experiment. A scheduled
+re-attempt does not prove successful physical delivery.
+
+Current product scope limits:
+
+- Only the deterministic English `CUSTOMER_NOT_REACHABLE` flow is wired behind
+  the evaluator hooks; phone-number changes are not represented as a supported
+  TMS operation.
+- Customer web chat, operations console, external reminder delivery, Gemini
+  runtime AI and multilingual flows remain planned.
+- Hosted HTTPS deployment, reverse-proxy access-log redaction, persistent
+  backups and production retention scheduling remain pending.
 
 ## Engineering Documentation
 
@@ -457,28 +609,15 @@ It stops on HTTP 429 or redirects and never enables automatic replay.
 
 ## AI Usage Log
 
-AI-assisted development is used throughout this project.
-Contributions and verification activities are documented
-as development progresses.
+This repository used AI coding assistants during development, debugging,
+test generation, review and documentation preparation. Operator-run live
+sandbox checks are recorded in the status and phase documentation above
+rather than here, since they were executed manually. The runtime application
+does **not** yet use Gemini or any external LLM; runtime AI integration is
+planned for Phase 03.
 
-| Date | Tool | Usage |
-|---|---|---|
-| 21 Dec 2026 | ChatGPT / Codex | Requirements analysis, dataset exploration, architecture planning, project scaffolding, initial implementation and test generation |
-| 22 Dec 2026 | Codex | Read-only TMS schema inspector, synthetic privacy and request checks, local build and production smoke verification |
-| 22 Dec 2026 | Codex | Evaluated independent AWB reader findings, added synthetic regression tests, bounded request validation, verifier failure summaries and local verification (160 tests, typecheck, build and smoke) |
-| 22 Dec 2026 | Codex | Reconciled public documentation with source, tests and the developer-reported sandbox observation, and repeated local checks and production smoke |
-| 22 Dec 2026 | Codex | Reproduced read-only TMS review findings, bounded streamed JSON and manual deadlines, unified AWB checks and verified 189 synthetic/local tests, build and loopback smoke |
-| 23 Dec 2026 | Codex | Added 46 synthetic TMS reliability tests, shared rolling quotas, read retries, deadline and cancellation handling, and verified 235 tests, strict typecheck, build and loopback smoke |
-| 23 Dec 2026 | Codex | Reproduced external review findings, isolated late 429 cooldowns, corrected deadline handling and probe diagnostics, and added 17 synthetic cases. Verified 252 tests, strict typecheck, build and loopback smoke. |
-| 23 Dec 2026 | Codex | Implemented paginated demo reads, tracked migrations, atomic event and cursor persistence, replay and opt-in polling. Verified 264 offline tests, build, smoke and disposable PostgreSQL 17 integration checks. |
-| 23 Dec 2026 | Codex | Aligned test database environment loading, added bounded sync diagnostics and verified manual sync with polling disabled using synthetic inputs. All 271 offline tests, typecheck, build and loopback smoke passed. |
-| 23 Dec 2026 | Codex | Reproduced the reported open-list schema mismatch with 50 synthetic records, separated lookup and list validation, added aggregate diagnostics and verified 275 offline tests, typecheck, build and smoke. |
-| 23 Dec 2026 | Codex | Added source-aware rate-limit summaries, bounded opt-in CLI pacing, poller cooldown skipping and 22 synthetic regression cases. Verified 297 offline tests, typecheck, build, loopback smoke and the extended disposable PostgreSQL 17 suite twice. |
-| 23 Dec 2026 | Codex | Day 2, Commit 6. Added migrations 003–004, encrypted persistence, suppression, leases and shared quota coordination. Remediated confirmation, opt-out, PIN and cooldown handling. Verified 308 offline tests, typecheck, build, smoke and disposable PostgreSQL 17. |
-| 23 Dec 2026 | Codex | Day 2, Commit 7. Implemented both evaluator hooks and the deterministic conversation service. Reproduced and fixed three review findings covering deadline resource cleanup, confirmation parsing and rejected proposal saves. Added synthetic 429 and cancellation tests. Verified 30 focused tests, 319 offline tests, typecheck, build, loopback smoke and isolated PostgreSQL integration. |
-| 24 Dec 2026 | Codex | Commit 8 shipment inspection. Added a GET-only schema sample on shared quota coordination and 21 synthetic regressions for privacy, identity, deadlines, quota and path validation. Verified 340 offline tests, typecheck, build, loopback smoke and isolated PostgreSQL 17 integration. |
-| 24 Dec 2026 | Codex | Commit 8 re-attempt execution. Added migration 005, exact-action dispatch, verified receipts, and bounded recovery. Verified 209 focused tests, 355 offline tests, typecheck, build, loopback smoke and isolated PostgreSQL 17 integration. Live execution remains gated on documented evidence. |
-| 24 Dec 2026 | Codex | Prompt 10 acceptance audit. Expanded deterministic date, transport, restart, budget, authorization and privacy coverage. Verified 185 focused tests, 365 offline tests, typecheck, build, bundle sentinel scan, loopback smoke and isolated PostgreSQL 17 integration. |
-| 24 Dec 2026 | Codex | Added the operator evaluator verifier with a dedicated local synthetic fixture, trusted-origin and mutation gates, optional isolation and sanitized summaries. Verified 384 offline tests, typecheck, production build, loopback smoke and actual evaluator HTTP against isolated PostgreSQL 17. |
-| 24 Dec 2026 | Codex | Fixed the standalone verifier's ESM evaluation cycle by separating the CLI entry from the shared verifier. Verified both npm commands on Node 24 with disposable PostgreSQL and added subprocess checks for exit status, sanitized JSON, safety gates and schema cleanup. |
-| 24 Dec 2026 | Antigravity | Remediated Commit 8 findings M1, M2, M3, H3 and H6. Added migration 006 for distinct pre-dispatch deferral outcomes and events, explicit pre-dispatch lease release/blocking (and excluded blocked re-attempts from queue claims), recovery rotation for starvation, POST 429 metadata/cooldown preservation across deadlines and default discarding of unused HTTP 200 POST bodies with opt-in bounded `readBody`, plus gated `--discover-contract --allow-write` discovery in `tms:shipment-inspect`. Verified 65 focused tests, 391 offline tests, strict typecheck, build, loopback smoke, isolated PostgreSQL 17 integration and both synthetic `eval:verify` commands. |
+| Date | Tool | Engineering activity | Verification |
+|---|---|---|---|
+| 21 Dec 2026 | ChatGPT / Codex | Requirements interpretation, architecture planning, scaffolding, implementation assistance and local aggregate profiling utilities (`scripts/profile-pilot.mjs`). | Local unit tests, typecheck, build and loopback smoke. |
+| 22–23 Dec 2026 | Codex | TMS integration, bounded JSON parsing, shared rolling quota and ingestion with checkpoints, migrations `001`–`004`, encrypted persistence, evaluator workflow, implementation assistance, debugging and regression testing. | Offline tests, typecheck, build, smoke and isolated PostgreSQL 17 integration (synthetic TMS). |
+| 24 Dec 2026 | Codex / Antigravity | Live sandbox adapter development, contract discovery tooling, migrations `005`–`006`, idempotency and recovery improvements, independent engineering review of the unstaged working-tree implementation and documentation refinement. | Offline tests, typecheck, build, smoke, isolated PostgreSQL 17 integration, synthetic verifier modes, privacy scan and `git diff --check`. |

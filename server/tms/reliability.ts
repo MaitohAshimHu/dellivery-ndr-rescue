@@ -6,7 +6,7 @@ import type { CoordinationFailure } from './postgres-rate-limiter.ts'
 import { databaseFailure, postgresLimiter } from './postgres-rate-limiter.ts'
 import { createInProcessLimiter } from './rate-limiter.ts'
 import type { AttemptLimiter, RequestPriority, RateLimitSource } from './rate-limiter.ts'
-import { postReattemptJson, readTmsJson } from './read-json.ts'
+import { postFixtureJson, postReattemptJson, readTmsJson } from './read-json.ts'
 import type { ReadResult, ReadTarget, ReattemptWire } from './read-json.ts'
 import { isValidApiKey, isValidShipmentAwb } from './request-values.ts'
 
@@ -22,7 +22,7 @@ export interface OperationOptions {
   signal?: AbortSignal
 }
 
-type ReadOptions = OperationOptions & { maxAttempts?: 1 | 2 | 3; deferRateLimit?: boolean }
+type ReadOptions = OperationOptions & { maxAttempts?: 1 | 2 | 3; deferRateLimit?: boolean; stopOn429?: boolean }
 type ShipmentReadOptions = ReadOptions & { beforeRead?: () => Promise<boolean> }
 type Sleep = (ms: number, signal?: AbortSignal) => Promise<boolean>
 
@@ -46,6 +46,10 @@ export type ReattemptWriteOptions = OperationOptions & { readBody?: boolean }
 export interface ReattemptReliability extends ShipmentReliability {
   writeReattempt(request: typeof fetch, apiKey: string, authorize: () => Promise<ReattemptWire | null>,
     options: ReattemptWriteOptions): Promise<MutationResult>
+}
+export interface SandboxReliability extends ReattemptReliability {
+  createFixture(request: typeof fetch, apiKey: string, wire: Omit<ReattemptWire, 'awb'>,
+    options: OperationOptions): Promise<MutationResult>
 }
 
 export function sleepUntilReady(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -72,7 +76,7 @@ export function createTmsReliability(options: {
   sleep?: Sleep
   random?: () => number
   limiter?: AttemptLimiter | ReturnType<typeof postgresLimiter>
-} = {}): ReattemptReliability {
+} = {}): SandboxReliability {
   const now = options.now ?? (() => performance.now())
   const sleep = options.sleep ?? sleepUntilReady
   const random = options.random ?? Math.random
@@ -94,7 +98,7 @@ export function createTmsReliability(options: {
 
   async function readTarget(request: typeof fetch, apiKey: string, target: ReadTarget, {
     timeoutMs = maxAttemptTimeoutMs, deadlineMs, priority = 'interactive', signal, maxAttempts = 3, deferRateLimit = false,
-    beforeRead,
+    beforeRead, stopOn429 = false,
   }: ShipmentReadOptions = {}): Promise<ReliableReadResult> {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maxAttemptTimeoutMs
       || (deadlineMs !== undefined && !Number.isFinite(deadlineMs))) return { kind: 'invalid_input' }
@@ -160,7 +164,7 @@ export function createTmsReliability(options: {
       if (timeLeft <= 0) return { kind: 'timeout', ...observedRateLimit }
       if (result.kind === 'http_failure' && result.status === 429 && !result.redirected) {
         if (attempt >= maxAttempts || rateDelay >= timeLeft
-          || (deferRateLimit && result.retryAfterSeconds !== undefined)) {
+          || stopOn429 || (deferRateLimit && result.retryAfterSeconds !== undefined)) {
           return { ...result, rateLimitSource: 'upstream' }
         }
         // Every retry goes through admission again and observes shared cooldown.
@@ -173,6 +177,48 @@ export function createTmsReliability(options: {
     }
   }
 
+  async function mutate<Wire>(request: typeof fetch, apiKey: string, authorize: () => Promise<Wire | null>,
+    send: (request: typeof fetch, key: string, wire: Wire, timeout: number,
+      options: NonNullable<Parameters<typeof postReattemptJson>[4]>) => Promise<MutationResult>,
+    { deadlineMs, signal, readBody }: ReattemptWriteOptions): Promise<MutationResult> {
+    if (!isValidApiKey(apiKey) || deadlineMs === undefined || !Number.isFinite(deadlineMs)) return { kind: 'invalid_input' }
+    const deadline = now() + (deadlineMs - Date.now())
+    const remaining = () => Math.floor(deadline - now())
+    if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
+    const id = fingerprint(apiKey)
+    let admission
+    try {
+      const pending = admit(id, 'interactive', remaining(), signal)
+      admission = pending instanceof Promise ? await pending : pending
+    } catch (error) {
+      if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
+      return { kind: 'fingerprint' in limiter ? databaseFailure(error) : 'unavailable' }
+    }
+    if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
+    if (admission.kind === 'deferred') return { kind: 'rate_limit', rateLimitSource: admission.source ?? 'unknown',
+      retryAfterSeconds: admission.delayKnown === false ? undefined : Math.ceil(admission.delayMs / 1000) }
+    const wire = await authorize()
+    if (!wire || signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
+    let observedRateLimit: { rateLimitSource: 'upstream'; retryAfterSeconds?: number } | undefined
+    const result = await send(request, apiKey, wire, Math.min(maxAttemptTimeoutMs, remaining()), {
+      signal,
+      readBody: readBody === true,
+      onResponseSettled: 'trackResponse' in limiter ? limiter.trackResponse?.(id) : undefined,
+      onRateLimit(seconds) {
+        observedRateLimit = { rateLimitSource: 'upstream', ...(seconds === undefined ? {} : { retryAfterSeconds: seconds }) }
+        return limiter.imposeCooldown(id, seconds === undefined ? backoff(1) : seconds * 1000)
+      },
+    })
+    if (observedRateLimit && (result.kind === 'timeout' || result.kind === 'cancelled')) {
+      return { kind: 'http_failure', status: 429, redirected: false, ...observedRateLimit,
+        cooldownError: 'quota_coordination_unavailable' }
+    }
+    if (result.kind === 'http_failure' && result.status === 429 && !result.redirected) {
+      return { ...result, rateLimitSource: 'upstream' }
+    }
+    return result
+  }
+
   return {
     read(request, apiKey, params, options) {
       return readTarget(request, apiKey, { params }, options)
@@ -181,44 +227,13 @@ export function createTmsReliability(options: {
       if (!isValidApiKey(apiKey) || !isValidShipmentAwb(awb)) return { kind: 'invalid_input' }
       return readTarget(request, apiKey, { shipmentAwb: awb }, options)
     },
-    async writeReattempt(request, apiKey, authorize, { deadlineMs, signal, readBody }) {
-      if (!isValidApiKey(apiKey) || deadlineMs === undefined || !Number.isFinite(deadlineMs)) return { kind: 'invalid_input' }
-      const deadline = now() + (deadlineMs - Date.now())
-      const remaining = () => Math.floor(deadline - now())
-      if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
-      const id = fingerprint(apiKey)
-      let admission
-      try {
-        const pending = admit(id, 'interactive', remaining(), signal)
-        admission = pending instanceof Promise ? await pending : pending
-      } catch (error) {
-        if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
-        return { kind: 'fingerprint' in limiter ? databaseFailure(error) : 'unavailable' }
-      }
-      if (signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
-      if (admission.kind === 'deferred') return { kind: 'rate_limit', rateLimitSource: admission.source ?? 'unknown',
-        retryAfterSeconds: admission.delayKnown === false ? undefined : Math.ceil(admission.delayMs / 1000) }
-      const wire = await authorize()
-      if (!wire || signal?.aborted || remaining() < 1) return { kind: 'not_dispatched' }
-      if (!isValidShipmentAwb(wire.awb)) return { kind: 'invalid_input' }
-      let observedRateLimit: { rateLimitSource: 'upstream'; retryAfterSeconds?: number } | undefined
-      const result = await postReattemptJson(request, apiKey, wire, Math.min(maxAttemptTimeoutMs, remaining()), {
-        signal,
-        readBody: readBody === true,
-        onResponseSettled: 'trackResponse' in limiter ? limiter.trackResponse?.(id) : undefined,
-        onRateLimit(seconds) {
-          observedRateLimit = { rateLimitSource: 'upstream', ...(seconds === undefined ? {} : { retryAfterSeconds: seconds }) }
-          return limiter.imposeCooldown(id, seconds === undefined ? backoff(1) : seconds * 1000)
-        },
-      })
-      if (observedRateLimit && (result.kind === 'timeout' || result.kind === 'cancelled')) {
-        return { kind: 'http_failure', status: 429, redirected: false, ...observedRateLimit,
-          cooldownError: 'quota_coordination_unavailable' }
-      }
-      if (result.kind === 'http_failure' && result.status === 429 && !result.redirected) {
-        return { ...result, rateLimitSource: 'upstream' }
-      }
-      return result
+    writeReattempt(request, apiKey, authorize, options) {
+      return mutate(request, apiKey, authorize, (fetch, key, wire, timeout, attempt) =>
+        isValidShipmentAwb(wire.awb) ? postReattemptJson(fetch, key, wire, timeout, attempt)
+          : Promise.resolve({ kind: 'invalid_input' as const }), options)
+    },
+    createFixture(request, apiKey, wire, options) {
+      return mutate(request, apiKey, async () => wire, postFixtureJson, options)
     },
   }
 }
@@ -237,8 +252,8 @@ async function boundedAdmission<T>(reservation: Promise<T>, remaining: number, s
 }
 
 // Separate bounded capacity: no checkout depends on releasing a scan's session lock.
-let coordinated: ReattemptReliability | undefined
-async function coordinatedRead<T extends MutationResult>(run: (reliability: ReattemptReliability) => Promise<T>):
+let coordinated: SandboxReliability | undefined
+async function coordinatedRead<T extends MutationResult>(run: (reliability: SandboxReliability) => Promise<T>):
   Promise<T | Extract<ReliableReadResult, { kind: CoordinationFailure }>> {
   try {
     if (!coordinated) {
@@ -259,7 +274,7 @@ async function coordinatedRead<T extends MutationResult>(run: (reliability: Reat
   }
 }
 
-export const sharedTmsReliability: ReattemptReliability = {
+export const sharedTmsReliability: SandboxReliability = {
   read(...args) {
     return coordinatedRead(reliability => reliability.read(...args))
   },
@@ -268,5 +283,8 @@ export const sharedTmsReliability: ReattemptReliability = {
   },
   writeReattempt(...args) {
     return coordinatedRead(reliability => reliability.writeReattempt(...args))
+  },
+  createFixture(...args) {
+    return coordinatedRead(reliability => reliability.createFixture(...args))
   },
 }

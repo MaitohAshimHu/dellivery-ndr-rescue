@@ -14,6 +14,7 @@ interface ReadAttemptOptions {
   readBody?: boolean
   onResponseSettled?: () => void
   onRateLimit?: (seconds: number | undefined) => void | Promise<void>
+  acceptsStatus?: (status: number) => boolean
 }
 
 export type ReadTarget = { params: Record<string, string> } | { shipmentAwb: string }
@@ -25,9 +26,10 @@ async function consume(
   signal: AbortSignal,
   onRateLimit?: ReadAttemptOptions['onRateLimit'],
   readBody = true,
+  acceptsStatus: (status: number) => boolean = status => status === 200,
 ): Promise<ReadResult> {
   const { status, redirected } = response
-  if (signal.aborted || status !== 200 || redirected) {
+  if (signal.aborted || !acceptsStatus(status) || redirected) {
     void response.body?.cancel().catch(() => {})
     const seconds = status === 429 && !redirected ? retryAfterSeconds(response.headers.get('Retry-After')) : undefined
     if (status === 429 && !redirected) {
@@ -105,7 +107,7 @@ async function requestJson(
     try {
       const response = await request(url, { ...init, redirect: 'error', signal: controller.signal })
       status = response.status
-      return consume(response, controller.signal, options.onRateLimit, options.readBody ?? true)
+      return consume(response, controller.signal, options.onRateLimit, options.readBody ?? true, options.acceptsStatus)
     } finally {
       // A timeout can win the race before fetch returns its headers.
       options.onResponseSettled?.()
@@ -133,8 +135,20 @@ export function readTmsJson(request: typeof fetch, apiKey: string, target: ReadT
 
 export function postReattemptJson(request: typeof fetch, apiKey: string, wire: ReattemptWire, timeoutMs: number,
   options: ReadAttemptOptions = {}) {
-  const url = new URL('/v1/shipments/' + encodeURIComponent(wire.awb) + '/reattempt', sandboxOrigin)
-  return requestJson(request, url, { method: 'POST', body: wire.body, headers: {
+  return postSandboxJson(request, apiKey, '/v1/shipments/' + encodeURIComponent(wire.awb) + '/reattempt', wire, timeoutMs,
+    { ...options, readBody: options.readBody === true,
+      ...(options.readBody ? { acceptsStatus: (status: number) => status >= 200 && status < 300 } : {}) })
+}
+
+export function postFixtureJson(request: typeof fetch, apiKey: string, wire: Omit<ReattemptWire, 'awb'>, timeoutMs: number,
+  options: ReadAttemptOptions) {
+  return postSandboxJson(request, apiKey, '/v1/sandbox/ndr', wire, timeoutMs,
+    { ...options, readBody: true, acceptsStatus: status => status >= 200 && status < 300 })
+}
+
+function postSandboxJson(request: typeof fetch, apiKey: string, path: string, wire: Omit<ReattemptWire, 'awb'>,
+  timeoutMs: number, options: ReadAttemptOptions) {
+  return requestJson(request, new URL(path, sandboxOrigin), { method: 'POST', body: wire.body, headers: {
     Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json', 'Idempotency-Key': wire.idempotencyKey,
-  } }, timeoutMs, { ...options, readBody: options.readBody === true })
+  } }, timeoutMs, options)
 }

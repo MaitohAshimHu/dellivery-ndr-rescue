@@ -15,6 +15,41 @@ The preview accepts only a date and an allowed slot. The following controls must
 
 Use tests T1–T14 in [PLAN.md](PLAN.md). Keep public reports free of private data and unresolved reproduction details.
 
+## Implemented protections (through Phase 02)
+
+- **Tenant isolation:** tenant-scoped database bindings, keyed continuation lookups, `evaluatorTenant()` scope separation and live two-credential rejection (`404`/`404` observed 24 December 2026).
+- **Server-side credential handling:** `IDENTITY_HMAC_KEY`, `DATA_ENCRYPTION_KEY`, `DATABASE_URL` and `TMS_API_KEY` remain server-only with lazy configuration validation and no client-bundle exposure.
+- **Encrypted credential and payload persistence:** AES-256-GCM v1 envelopes protect credentials, messages, proposals and immutable action bodies with purpose- and record-bound AAD.
+- **Protected customer identity references:** HMAC-SHA256 digests with explicit `+91` 10-digit Indian mobile normalization; missing, masked or ambiguous identifiers block proactive automation.
+- **Sanitized structured diagnostics:** fixed HTTP error codes, allowlisted `timeline_events`, and `tms:shipment-inspect` / receipt / shipment diagnostics emit field types, enum classes, counts and match booleans without raw values, AWBs, keys or customer PII.
+- **Fixed-origin TMS requests:** reads and writes target the fixed sandbox origin and reject redirects so credentials are never forwarded.
+- **Explicit business-action confirmation:** versioned proposals require a fresh matching date and slot after an earlier presentation before creating an action.
+- **Idempotent action dispatch:** immutable serialized request bytes and UUID `Idempotency-Key` are committed with a durable dispatch marker before POST; immediate same-key replay deduplication was verified on a fresh sandbox fixture on 24 December 2026.
+- **STOP suppression and human ownership:** explicit STOP suppresses outreach atomically across matching shipments under the tenant lock and pauses automation; human takeover pauses automated replies.
+- **Separation of synthetic and live paths:** `--synthetic` uses an in-process fixture provider and disposable `rescue_test` schema; live mutations require `--allow-write` and explicit `--trusted-origin` HTTPS approval for non-loopback targets.
+
+Phone-number changes are not currently represented as a supported TMS operation
+and remain outside automated write scope unless a provider endpoint is documented.
+
+## Planned runtime AI privacy boundaries (Phase 03 — not yet implemented)
+
+The current application does not call Gemini or any external LLM. When runtime
+AI integration is added in Phase 03, it is planned to enforce these boundaries:
+
+- Extract necessary phone numbers and addresses locally.
+- Keep raw sensitive customer details out of model prompts.
+- Send only minimized, sanitized model inputs.
+- Fall back to deterministic processing or human review when sanitization cannot
+  be established.
+- Validate structured model outputs against strict schemas in code.
+- Keep business authorization in application code; never permit the model to
+  directly authorize a shipment mutation.
+- Never promise refunds, discounts or unsupported benefits.
+
+These Phase 03 controls are planned design requirements, not yet implemented
+or verified. Automated evaluation across the 300 sample conversations also
+remains planned work (Phase 05).
+
 ## Persistence boundary · Day 2, Commit 6
 
 Keep `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` in server-only configuration.
@@ -82,8 +117,7 @@ Synthetic tests cover rejected requests and sensitive sentinels in response
 errors and application logs. Timeout and caller cancellation propagate to the
 reader and transaction boundaries. Completed responses release deadline resources.
 
-Default evaluator confirmation leaves the proposal presented and reports booking
-unavailable pending live provider evidence. The synthetic execution path binds
+When enabled, the sandbox evaluator binds
 immutable request bytes and an attempt history to the originating tenant,
 conversation and grant. Pre-dispatch credential expiry, revocation or integrity
 failure blocks the undispatched action as `authorization_required` and releases
@@ -96,8 +130,14 @@ protection and single-attempt transport. Upstream HTTP 429 attribution,
 and cancellations. The gated `tms:shipment-inspect --discover-contract --allow-write`
 mode projects only allowlisted field names, types, enum classifications, counts
 and boolean key/date/slot match paths—never raw credentials, AWBs, customer
-names, idempotency keys or response values. The result path returns the linked encrypted message only
+names, idempotency keys or response values. Unlisted paths are redacted before
+reporting exact-match hints within scheduled events. Both discovery POSTs use the
+shared quota coordinator and send once. The result path returns the linked encrypted message only
 while the original continuation, grant and message remain valid and outreach
 is permitted. Receipts use allowlisted events and omit provider bodies, notes
-and credentials. Hosting and proxy access-log redaction, real sandbox tenant
-isolation, provider opt-out and re-attempt execution remain pending verification.
+and credentials. Hosting and proxy access-log redaction, encrypted backups, production
+retention scheduling, long-term idempotency-key retention and provider opt-out
+endpoint semantics remain pending verification. On 24 December 2026,
+operator-run live sandbox checks verified re-attempt acknowledgement,
+immediate identical-key replay deduplication, repeat-confirmation deduplication
+and two-tenant isolation on fresh synthetic fixtures.

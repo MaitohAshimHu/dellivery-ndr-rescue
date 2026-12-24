@@ -4,7 +4,7 @@ import { ndrEnvelope } from './contracts.ts'
 import type { NdrRecord } from './contracts.ts'
 import { isValidApiKey, isValidAwb } from './request-values.ts'
 import { maxAttemptTimeoutMs, sharedTmsReliability } from './reliability.ts'
-import type { OperationOptions, TmsReliability } from './reliability.ts'
+import type { OperationOptions, ReliableReadResult, TmsReliability } from './reliability.ts'
 
 export type LookupResult =
   | { kind: CoordinationFailure }
@@ -51,6 +51,8 @@ export function createTmsClient(options: {
   fetch?: typeof fetch
   reliability?: TmsReliability
   maxAttempts?: 1 | 2 | 3
+  deferRateLimit?: boolean
+  reportFailure?: (kind: ReliableReadResult['kind'], status?: number) => void
 } = {}): TmsClient {
   const request = options.fetch ?? fetch
   const reliability = options.reliability ?? sharedTmsReliability
@@ -68,6 +70,7 @@ export function createTmsClient(options: {
 
       const response = await reliability.read(request, apiKey, { awb }, {
         timeoutMs, deadlineMs, priority, signal, maxAttempts: options.maxAttempts,
+        deferRateLimit: options.deferRateLimit, stopOn429: options.deferRateLimit,
       })
       if (response.kind === 'ok') {
         const result = classifyLookup(response.body, awb)
@@ -76,6 +79,7 @@ export function createTmsClient(options: {
         }
         return result
       }
+      options.reportFailure?.(response.kind, response.status)
       if (response.kind === 'rate_limit') {
         return response.retryAfterSeconds === undefined
           ? { kind: 'rate_limit' } : { kind: 'rate_limit', retryAfterSeconds: response.retryAfterSeconds }

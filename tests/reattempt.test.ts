@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { classifyShipment, createReattemptClient, decodeReattempt, freezeReattempt } from '../server/tms/reattempt.ts'
+import { describeSandboxReceipt, describeSandboxShipment, sandboxEvidence, scheduleCount } from '../server/tms/sandbox.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
 
 const awb = '000148'
@@ -7,6 +8,73 @@ const key = 'SYNTHETIC_REATTEMPT_KEY'
 const idempotencyKey = 'b36bd05a-e176-408d-9569-68ff8e320cf0'
 const target = { ...decodeReattempt(freezeReattempt(awb, '2026-12-25', 'morning')), idempotencyKey }
 const deadline = () => ({ deadlineMs: Date.now() + 5000 })
+
+it('accepts the observed synchronous HTTP 200 shape but needs a fresh schedule event on the same AWB', async () => {
+  const request = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ awb, status: 'SYNTHETIC_UNRECOGNIZED_STATUS' }))
+    .mockResolvedValueOnce(Response.json({ awb, status: 'scheduled', timeline: [{ event: 'ndr' }, { event: 'reattempt_scheduled' }] }))
+  const client = createReattemptClient({ fetch: request, reliability: createTmsReliability(), evidence: sandboxEvidence })
+  const receipt = await client.write(key, async () => target, deadline())
+  expect(client.confirmsWrite(receipt, target)).toBe(true)
+  expect(await client.read(key, target, deadline(), undefined, 0)).toEqual({ kind: 'confirmed' })
+  expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET'])
+})
+
+it('counts the same normalized schedule event as discovery without accepting other event names', () => {
+  const timeline = [{ event: ' Reattempt-Scheduled ' }, { event: 're_attempt_scheduled' }, { event: 'SYNTHETIC_UNKNOWN' }]
+  const body = { awb, status: 'fixture', timeline }
+  expect(scheduleCount(timeline)).toBe(1)
+  expect(classifyShipment(body, target, sandboxEvidence, 0)).toEqual({ kind: 'confirmed' })
+  expect(classifyShipment(body, target, sandboxEvidence)).toEqual({ kind: 'unknown' })
+  const details = describeSandboxShipment(body, target)
+  expect(details).toMatchObject({ identity_match: true, timeline_count: 3, schedule_event_count: 1,
+    literal_schedule_event_count: 0, unrecognized_event_count: 1 })
+  expect(JSON.stringify(details)).not.toContain('SYNTHETIC_UNKNOWN')
+})
+
+it.each([
+  { status: 'Rejected' }, { outcome: 'not applied' }, { status: 'pending' },
+  { ok: false }, { data: { accepted: false } }, { error: 'SYNTHETIC_PROVIDER_ERROR' },
+])('does not treat a same-AWB HTTP 200 with %j as a corroboration candidate', async body => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(Response.json({ awb, ...body }))
+  const client = createReattemptClient({ fetch, reliability: createTmsReliability(), evidence: sandboxEvidence })
+  expect(client.confirmsWrite(await client.write(key, async () => target, deadline()), target)).toBe(false)
+  const details = describeSandboxReceipt({ awb, ...body }, target)
+  expect(details.identity_match).toBe(true)
+  expect(details.semantic_rejection || details.pending).toBe(true)
+  expect(JSON.stringify(details)).not.toContain('SYNTHETIC_PROVIDER_ERROR')
+})
+it('requires one matching key, date and slot on the scheduled event after loss', () => {
+  const event = { event: 'reattempt_scheduled', idempotency_key: idempotencyKey, date: target.date, slot: target.slot }
+  const shipment = (timeline: unknown[], shipmentAwb = awb) => ({ awb: shipmentAwb, status: 'any', timeline })
+  expect(classifyShipment(shipment([event]), target, sandboxEvidence)).toEqual({ kind: 'confirmed' })
+  for (const body of [
+    shipment([event], '000000'),
+    shipment([event, event]),
+    shipment([{ ...event, slot: 'evening' }]),
+    shipment([{ ...event, idempotency_key: '60000000-0000-4000-8000-100000000000' }]),
+    shipment([{ event: 'reattempt_scheduled', idempotency_key: idempotencyKey }, { ...event, idempotency_key: undefined }]),
+  ]) expect(classifyShipment(body, target, sandboxEvidence)).toEqual({ kind: 'unknown' })
+})
+
+it('requires acknowledgement and a clean baseline before accepting an unkeyed schedule', async () => {
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+    awb, status: 'reattempt_scheduled', date: target.date, slot: target.slot,
+  }))
+  const client = createReattemptClient({ fetch: request, reliability: createTmsReliability(), evidence: sandboxEvidence })
+  const receipt = await client.write(key, async () => target, deadline())
+  expect(client.confirmsWrite(receipt, target)).toBe(true)
+  expect(client.confirmsWrite({ kind: 'ok', status: 202, body: { awb, status: 'reattempt_scheduled',
+    date: target.date, slot: target.slot } }, target)).toBe(false)
+  expect(client.confirmsWrite(receipt, { ...target, awb: '000000' })).toBe(false)
+  const body = { awb, status: 'scheduled', timeline: [{ event: 'reattempt_scheduled', date: target.date, slot: target.slot }] }
+  expect(classifyShipment(body, target, sandboxEvidence)).toEqual({ kind: 'unknown' })
+  expect(classifyShipment(body, target, sandboxEvidence, 0)).toEqual({ kind: 'confirmed' })
+  expect(classifyShipment(body, target, sandboxEvidence, 1)).toEqual({ kind: 'unknown' })
+  expect(classifyShipment({ ...body, timeline: [] }, target, sandboxEvidence, 0)).toEqual({ kind: 'unknown' })
+  expect(classifyShipment({ ...body, timeline: [...body.timeline, ...body.timeline] }, target, sandboxEvidence, 0))
+    .toEqual({ kind: 'unknown' })
+})
 
 it('accepts no booking evidence from the observed live shape by default', async () => {
   const body = { awb, status: 'unknown', timeline: [{ event: 'unknown' }, { event: 'booked' }] }

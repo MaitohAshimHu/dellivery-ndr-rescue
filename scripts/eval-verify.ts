@@ -4,6 +4,7 @@ import { isValidApiKey, isValidShipmentAwb } from '../server/tms/request-values.
 import type { LookupResult } from '../server/tms/client.ts'
 import type { OperationOptions } from '../server/tms/reliability.ts'
 import { deliveryWindow } from '../server/window.ts'
+import type { describeSandboxShipment } from '../server/tms/sandbox.ts'
 
 const local = 'http://127.0.0.1:3000'
 const endpoints = '/api/eval/conversations'
@@ -19,9 +20,12 @@ type StatusStep = 'start' | 'proposal' | 'confirm' | 'repeat' | 'isolation_a' | 
 export type Summary = { ok: boolean; failure?: Failure; http?: Partial<Record<StatusStep, number>>;
   fixture_created?: boolean; unreachable_verified?: boolean; clean_baseline?: boolean; proposal_verified?: boolean;
   unchanged_before_confirmation?: boolean; reply_verified?: boolean; repeated_reply_verified?: boolean;
+  booking_measure?: 'shipment_schedule_event_count';
+  shipment_snapshots?: Partial<Record<BookingStage, ReturnType<typeof describeSandboxShipment>>>;
   booking_delta?: number; bookings_after_repeat?: number; tenant_isolation_verified?: boolean }
 
 type Appointment = { date: string; slot: 'morning' }
+type BookingStage = 'baseline' | 'before_confirmation' | 'after_confirmation' | 'after_repeat'
 const bookingSchema = proposal.extend({ id: z.string().min(1).max(512) })
 const bookingListSchema = z.array(bookingSchema).max(5000)
 export type Booking = z.infer<typeof bookingSchema>
@@ -33,7 +37,12 @@ export interface FixtureProvider {
   bookings(credential: string, awb: string, budget: OperationOptions): Promise<Booking[] | null>
 }
 
-type Dependencies = { provider?: FixtureProvider; request?: typeof fetch; now?: () => Date }
+export interface ScheduleFixtureProvider extends Pick<FixtureProvider, 'create' | 'lookup'> {
+  scheduleSnapshot(credential: string, awb: string, budget: OperationOptions, appointment?: Appointment):
+    Promise<{ count: number | null; diagnostics: ReturnType<typeof describeSandboxShipment> }>
+}
+
+type Dependencies = { provider?: FixtureProvider | ScheduleFixtureProvider; request?: typeof fetch; now?: () => Date }
 
 function originUrl(input: string) {
   try {
@@ -67,7 +76,7 @@ export function parseOptions(args: string[]): Options | null {
   return options
 }
 
-class VerifyFailure extends Error {
+export class VerifyFailure extends Error {
   readonly code: Failure
 
   constructor(code: Failure) {
@@ -176,14 +185,24 @@ export async function verifyEvaluator(options: Options, credentials: CredentialP
 
   async function verifyNdr(key: string, awb: string) {
     const lookup = await step(5000, budget => provider!.lookup(key, awb, budget))
+    requireCheck(lookup.kind !== 'rate_limit', 'rate_limited')
     requireCheck(lookup.kind === 'found' && lookup.ndr.awb === awb && lookup.ndr.status.toLowerCase() === 'open', 'fixture_invalid')
     requireCheck(lookup.ndr.reasonCode === reason, 'wrong_failure_reason')
   }
 
-  async function bookingList(key: string, awb: string) {
-    const parsed = bookingListSchema.safeParse(await step(5000, budget => provider!.bookings(key, awb, budget)))
+  async function bookingSnapshot(stage: BookingStage, key: string, awb: string, appointment?: Appointment) {
+    const fixtureProvider = provider!
+    if ('scheduleSnapshot' in fixtureProvider) {
+      summary.booking_measure = 'shipment_schedule_event_count'
+      const { count, diagnostics } = await step(5000, budget => fixtureProvider.scheduleSnapshot(key, awb, budget, appointment))
+      const snapshots = summary.shipment_snapshots ??= {}
+      snapshots[stage] = diagnostics
+      requireCheck(count !== null && Number.isSafeInteger(count) && count >= 0, 'shipment_unverified')
+      return { count }
+    }
+    const parsed = bookingListSchema.safeParse(await step(5000, budget => fixtureProvider.bookings(key, awb, budget)))
     requireCheck(parsed.success && new Set(parsed.data.map(booking => booking.id)).size === parsed.data.length, 'shipment_unverified')
-    return parsed.data
+    return { count: parsed.data.length, booking: parsed.data[0] }
   }
 
   try {
@@ -191,8 +210,8 @@ export async function verifyEvaluator(options: Options, credentials: CredentialP
     summary.fixture_created = true
     await verifyNdr(primary, awb)
     summary.unreachable_verified = true
-    const baseline = await bookingList(primary, awb)
-    summary.clean_baseline = baseline.length === 0
+    const baseline = await bookingSnapshot('baseline', primary, awb)
+    summary.clean_baseline = baseline.count === 0
     requireCheck(summary.clean_baseline, 'baseline_not_empty')
 
     const id = await start('start', awb, primary)
@@ -212,7 +231,7 @@ export async function verifyEvaluator(options: Options, credentials: CredentialP
     const proposal = await turn('proposal', id, `${appointment.date} ${appointment.slot}`)
     summary.proposal_verified = proposal.includes(`Please confirm ${appointment.date} in the ${appointment.slot} (IST).`)
     requireCheck(summary.proposal_verified, 'proposal_unverified')
-    summary.unchanged_before_confirmation = (await bookingList(primary, awb)).length === baseline.length
+    summary.unchanged_before_confirmation = (await bookingSnapshot('before_confirmation', primary, awb, appointment)).count === baseline.count
     requireCheck(summary.unchanged_before_confirmation, 'early_booking')
     requireCheck(deliveryWindow(now()).some(day => day.date === appointment.date && day.eligible), 'proposal_unverified')
 
@@ -220,18 +239,18 @@ export async function verifyEvaluator(options: Options, credentials: CredentialP
     const accepted = `Your delivery is booked for ${appointment.date} in the ${appointment.slot} (IST).`
     const confirmation = await turn('confirm', id, words)
     summary.reply_verified = confirmation.includes(accepted)
+    const after = await bookingSnapshot('after_confirmation', primary, awb, appointment)
+    summary.booking_delta = after.count - baseline.count
     requireCheck(summary.reply_verified, 'confirmation_unverified')
-    const after = await bookingList(primary, awb)
-    summary.booking_delta = after.length - baseline.length
-    const booked = after[0]
-    requireCheck(summary.booking_delta === 1 && booked?.date === appointment.date && booked.slot === appointment.slot,
+    const booked = after.booking
+    requireCheck(summary.booking_delta === 1 && (!booked || (booked.date === appointment.date && booked.slot === appointment.slot)),
       'booking_unverified')
 
     summary.repeated_reply_verified = (await turn('repeat', id, words)).includes(accepted)
-    const repeated = await bookingList(primary, awb)
-    summary.bookings_after_repeat = repeated.length - baseline.length
-    requireCheck(summary.bookings_after_repeat === 1 && repeated[0]?.id === booked.id &&
-      repeated[0].date === booked.date && repeated[0].slot === booked.slot, 'duplicate_booking')
+    const repeated = await bookingSnapshot('after_repeat', primary, awb, appointment)
+    summary.bookings_after_repeat = repeated.count - baseline.count
+    requireCheck(summary.bookings_after_repeat === 1 && (!booked || (repeated.booking?.id === booked.id &&
+      repeated.booking.date === booked.date && repeated.booking.slot === booked.slot)), 'duplicate_booking')
     requireCheck(summary.repeated_reply_verified, 'confirmation_unverified')
     summary.ok = true
   } catch (error) {
