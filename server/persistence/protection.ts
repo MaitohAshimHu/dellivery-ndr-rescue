@@ -3,6 +3,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:
 type Environment = Record<string, string | undefined>
 type Purpose = 'credential' | 'message' | 'proposal' | 'action'
 type Identity = 'tenant' | 'quota' | 'customer' | 'shipment' | 'ndr' | 'continuation' | 'lookup'
+  | 'browser-operator' | 'browser-customer' | 'browser-grant' | 'browser-login'
 
 export class ConfigurationError extends Error {
   readonly variables: string[]

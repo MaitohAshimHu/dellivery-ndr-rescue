@@ -31,6 +31,16 @@ Use tests T1–T14 in [PLAN.md](PLAN.md). Keep public reports free of private da
 Phone-number changes are not currently represented as a supported TMS operation
 and remain outside automated write scope unless a provider endpoint is documented.
 
+## Browser authentication · Phase 04
+
+Operator accounts belong to an enabled, bound demo tenant. Provision them with the local administration CLI on a verified database. PostgreSQL stores a per-account random salt and a scrypt verifier (N=32,768, r=8, p=3). The login path applies the same derivation to unknown accounts and uses a generic credential error. A shared PostgreSQL window admits up to 30 attempts per minute globally and five per five minutes per keyed username bucket. The fixed 256-bucket set limits storage and can collide across usernames. Each auth runtime admits two simultaneous verifications. Proxy-level traffic limits and monitoring are still required for hosted use.
+
+Operator sessions last eight hours. Customer grants last five minutes and customer sessions last two hours. The browser sends the grant once in a JSON body, and the database atomically consumes it and saves the new session. Session resolution checks expiry, revocation and the relevant account, tenant or conversation. Logout revokes the presented session before clearing its cookie. The internal `customerAuth(...).revokeGrant(token)` revokes an unredeemed grant. To withdraw a redeemed session, revoke the appropriate session or conversation in the trusted database. To offboard an operator, set `browser_operators.disabled_at` and revoke the matching `browser_operator_sessions` by tenant and operator UUID. Revoke surviving sessions and grants before re-enabling a tenant if the suspension must be permanent for those records.
+
+Set `BROWSER_AUTH_ORIGIN` to the exact browser-facing origin and keep both server keys stable. All browser mutations require that `Origin` and JSON within a 4 KiB limit. Client-controlled forwarding headers play no part in this decision. Hosted mode uses separate `__Host-` cookies with `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/` and `Max-Age`, with no `Domain` attribute. Use a dedicated HTTPS origin and restrict the backend to the reverse proxy. Local HTTP requires explicit loopback configuration and uses separate names. Configure the proxy to preserve browser `Origin`, enforce HTTPS, limit traffic and request size, and redact cookies, bodies, `Set-Cookie` and evaluator continuation paths. Hosted behavior and logging are pending verification.
+
+The trusted grant issuer must verify the recipient through the intended delivery channel before handing over a grant. Deliver it outside URLs and avoid browser storage, logs and diagnostics. Use the browser cookie for the resulting session. The customer endpoint takes the conversation from that session and accepts only a recognized STOP phrase. It commits local suppression and cancellation before returning. Demo provider dispatch and all other customer writes remain outside these routes. UI, XSS hardening of future content, and independent hosted browser acceptance remain open.
+
 ## Runtime Gemini privacy boundary
 
 Optional Gemini inference receives one JSON object with a language category,

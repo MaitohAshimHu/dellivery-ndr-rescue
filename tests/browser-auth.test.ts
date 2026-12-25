@@ -1,0 +1,149 @@
+import { randomBytes } from 'node:crypto'
+import { describe, expect, it, vi } from 'vitest'
+import type { Pool } from 'pg'
+import { createApp } from '../server/app.ts'
+import { browserOrigin, configuredBrowserAuth } from '../server/browser-auth.ts'
+import { persistenceConfig } from '../server/persistence/protection.ts'
+
+const publicOrigin = 'https://demo.example.invalid'
+const local = {
+  BROWSER_AUTH_ORIGIN: 'http://127.0.0.1:5173', BROWSER_AUTH_ALLOW_LOOPBACK_HTTP: 'true', HOST: '127.0.0.1',
+}
+const passwords = {
+  IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
+  DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
+}
+
+function fixture(secure = true) {
+  const query = vi.fn(async () => { throw Error('SYNTHETIC-PRIVATE-DATABASE-SENTINEL') })
+  const pool = { query } as unknown as Pool
+  const loginPath = '/api/ops/auth/login'
+  const origin = secure ? publicOrigin : local.BROWSER_AUTH_ORIGIN
+  const evaluator = {
+    start: vi.fn(async () => ({ conversation_id: 'A'.repeat(43), messages: [] })),
+    message: vi.fn(async () => ({ messages: [] })),
+  }
+  const app = createApp(undefined, { enabled: true, service: evaluator },
+    { secure, origin, store: { pool, config: persistenceConfig(passwords) } })
+  function send(path: string, value: unknown, headers: HeadersInit = {}) {
+    const merged = new Headers({ 'Content-Type': 'application/json', Origin: origin })
+    new Headers(headers).forEach((value, name) => merged.set(name, value))
+    return app.request(path, { method: 'POST', headers: merged, body: JSON.stringify(value) })
+  }
+  return { app, send, loginPath, origin, query, evaluator }
+}
+
+describe('browser authentication HTTP boundaries', () => {
+  it('requires an exact HTTPS origin or explicit numeric-loopback HTTP and loopback bind', () => {
+    expect(browserOrigin({ BROWSER_AUTH_ORIGIN: publicOrigin })).toEqual({ origin: publicOrigin, secure: true })
+    for (const value of [publicOrigin + '/', publicOrigin + '/path', publicOrigin + '?q=1',
+      'https://user@demo.example.invalid', 'http://demo.example.invalid', 'file:///site', 'null']) {
+      expect(browserOrigin({ ...local, BROWSER_AUTH_ORIGIN: value })).toBeNull()
+    }
+    expect(browserOrigin(local)).toEqual({ origin: local.BROWSER_AUTH_ORIGIN, secure: false })
+    expect(browserOrigin({ ...local, HOST: '0.0.0.0' })).toBeNull()
+    expect(browserOrigin({ ...local, BROWSER_AUTH_ALLOW_LOOPBACK_HTTP: undefined })).toBeNull()
+    expect(browserOrigin({ ...local, BROWSER_AUTH_ORIGIN: 'http://localhost:5173' })).toBeNull()
+  })
+
+  it('leaves preview and evaluator-disabled behavior available when browser configuration is absent or incomplete', async () => {
+    for (const env of [{}, { BROWSER_AUTH_ORIGIN: publicOrigin },
+      { BROWSER_AUTH_ORIGIN: publicOrigin, DATABASE_URL: 'postgresql://synthetic@127.0.0.1/rescue_test' },
+      { ...passwords, BROWSER_AUTH_ORIGIN: publicOrigin, DATABASE_URL: 'not-a-database' }]) {
+      const browser = configuredBrowserAuth(env)
+      expect(browser).toBeNull()
+      const app = createApp(undefined, { enabled: false }, browser)
+      expect((await app.request('/api/health')).status).toBe(200)
+      expect((await app.request('/api/window')).status).toBe(200)
+      expect((await app.request('/api/ops/auth/session')).status).toBe(404)
+      expect((await app.request('/api/eval/conversations', { method: 'POST' })).status).toBe(404)
+    }
+  })
+
+  it('requires the exact origin even at a trusted proxy, and ignores forwarded origin and IP headers', async () => {
+    const { app, send, loginPath, query } = fixture()
+    const login = { username: 'synthetic.user', password: 'synthetic-test-password' }
+    const noOrigin = await app.request(loginPath, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-Host': 'demo.example.invalid',
+        'X-Forwarded-Proto': 'https', 'X-Forwarded-For': '127.0.0.1' }, body: JSON.stringify(login),
+    })
+    expect(noOrigin.status).toBe(403)
+    for (const path of [loginPath, '/api/ops/auth/logout', '/api/customer/auth/exchange',
+      '/api/customer/auth/logout', '/api/customer/stop']) {
+      for (const Origin of ['null', 'http://demo.example.invalid', publicOrigin + '.other.invalid']) {
+        const denied = await send(path, login, { Origin })
+        expect(denied.status).toBe(403)
+        expect(await denied.json()).toEqual({ error: 'origin_denied' })
+        expect(denied.headers.get('cache-control')).toBe('no-store')
+      }
+    }
+    expect(query).not.toHaveBeenCalled()
+  })
+
+  it('rejects unsafe types, invalid JSON, bad UTF-8, and oversized declared and streamed bodies', async () => {
+    const { app, send, loginPath, origin, query } = fixture()
+    const body = { username: 'synthetic.user', password: 'synthetic-test-password' }
+    for (const type of ['text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data']) {
+      expect((await send(loginPath, body, { 'Content-Type': type })).status).toBe(415)
+    }
+    expect((await send(loginPath, body, { 'Content-Encoding': 'gzip' })).status).toBe(415)
+    const headers = { Origin: origin, 'Content-Type': 'application/json' }
+    const request = (value: BodyInit) => app.request(loginPath, { method: 'POST', headers, body: value })
+    expect((await request('{invalid')).status).toBe(400)
+    expect((await request(new Uint8Array([0x22, 0xff, 0x22]))).status).toBe(400)
+    expect((await send(loginPath, body, { 'Content-Length': '4097' })).status).toBe(413)
+    expect((await send(loginPath, body, { 'Content-Length': '-1' })).status).toBe(400)
+    const streamed = new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(new Uint8Array(2048))
+      controller.enqueue(new Uint8Array(2049))
+      controller.close()
+    } })
+    expect((await app.request(new Request(origin + loginPath, {
+      method: 'POST', headers: { ...headers, 'Content-Length': '1' }, body: streamed, duplex: 'half',
+    } as RequestInit))).status).toBe(413)
+    expect(query).not.toHaveBeenCalled()
+  })
+
+  it('rejects caller-selected roles, tenants and identities before touching storage', async () => {
+    const { send, loginPath, query } = fixture()
+    const body = { username: 'synthetic.user', password: 'synthetic-test-password' }
+    for (const extra of [{ tenant_id: 'elsewhere' }, { operator_id: 'other' }, { role: 'operator' }]) {
+      expect((await send(loginPath, { ...body, ...extra })).status).toBe(400)
+    }
+    const path = '/api/customer/auth/exchange'
+    for (const extra of [{ tenant_id: 'elsewhere' }, { conversation_id: 'other' }, { awb: 'A' }, { role: 'operator' }]) {
+      expect((await send(path, { grant: 'A'.repeat(43), ...extra })).status).toBe(400)
+    }
+    expect((await send(path, { awb: 'A' })).status).toBe(400)
+    expect(query).not.toHaveBeenCalled()
+  })
+
+  it('uses a separate loopback cookie and sanitizes backend errors', async () => {
+    const { send, app } = fixture(false)
+    const result = await send('/api/ops/auth/logout', {})
+    expect(result.status).toBe(204)
+    expect(result.headers.get('set-cookie')).toMatch(/^ndr_operator=;.*Max-Age=0/)
+    expect(result.headers.get('set-cookie')).not.toMatch(/; Secure/)
+    const failure = await app.request('/api/ops/auth/session', {
+      headers: { Cookie: 'ndr_operator=' + 'A'.repeat(43) },
+    })
+    expect(failure.status).toBe(503)
+    expect(failure.headers.get('cache-control')).toBe('no-store')
+    expect(await failure.json()).toEqual({ error: 'unavailable' })
+  })
+
+  it('keeps the exact evaluator routes accessible without a browser origin or browser session', async () => {
+    const { app, evaluator, query } = fixture()
+    const headers = { 'Content-Type': 'application/json', Cookie: '__Host-ndr_operator=unrelated' }
+    const start = await app.request('/api/eval/conversations', {
+      method: 'POST', headers, body: JSON.stringify({ awb: 'synthetic-awb', tms_api_key: 'synthetic-key' }),
+    })
+    expect(await start.json()).toEqual({ conversation_id: 'A'.repeat(43), messages: [] })
+    const message = await app.request('/api/eval/conversations/' + 'A'.repeat(43) + '/messages', {
+      method: 'POST', headers, body: JSON.stringify({ text: 'STOP' }),
+    })
+    expect(await message.json()).toEqual({ messages: [] })
+    expect(evaluator.message).toHaveBeenCalledWith('A'.repeat(43), 'STOP', expect.any(Object))
+    expect(query).not.toHaveBeenCalled()
+  })
+})

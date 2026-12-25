@@ -330,3 +330,9 @@ contradictions without widening positive matchers, require actual booleans for
 present `payment_link_sent`, and reject `un_serviceable` against
 `serviceable: true`. Revisit once fresh authorized tenants run live
 post-15F acceptance.
+
+### Commit 17 · Separate PostgreSQL browser authentication
+
+Use CLI-provisioned demo operator accounts with salted scrypt and stable UUIDs. Use distinct cookie names, digest domains and persistence tables for operator and customer authentication. Fixed login buckets keep admission shared and bounded without trusting proxy-supplied client IPs. Review global limits and add edge controls before hosting.
+
+Issue customer grants from trusted server code after recipient verification. Exchange consumes the grant and creates a conversation-bound session in one tenant-locked transaction. Use the same lock order to recheck a live session for STOP and apply the established local suppression policy. Keep browser origin checks scoped to browser mutations. The evaluator continues to use its current transport authorization and request contract.

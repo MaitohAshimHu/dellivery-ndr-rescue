@@ -1,6 +1,6 @@
 # Dellivery NDR Rescue architecture
 
-**Phase 03 · 25 December 2026** · [Setup and sandbox results](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md)
+**Phase 04 · 25 December 2026** · [Setup and sandbox results](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md)
 
 The first design question came from the TMS team. If the courier system accepts a booking and the response goes missing, what should a second confirmation do? The service saves the exact request before dispatch, checks the shipment for evidence and keeps uncertain outcomes available for review. This lets the desk distinguish a request that never left the application from one that may already have reached the courier.
 
@@ -120,7 +120,7 @@ Each runtime PIN check allows up to three total GET attempts for transport error
 
 ## PostgreSQL persistence
 
-Use [the migration runner](scripts/db-init.ts) on a verified application database. It serializes installation with an advisory lock and records each applied filename in `schema_migrations`. Keep applied files immutable. Fresh installation through `010`, upgrade from `009` and repeat execution passed against isolated PostgreSQL 17.
+Use [the migration runner](scripts/db-init.ts) on a verified application database. It serializes installation with an advisory lock and records each applied filename in `schema_migrations`. Keep applied files immutable. Fresh installation through `011`, upgrades preserving prior ledger rows, concurrent migration and repeat execution passed against isolated PostgreSQL 17.
 
 | Records | Responsibility |
 | --- | --- |
@@ -129,8 +129,15 @@ Use [the migration runner](scripts/db-init.ts) on a verified application databas
 | Actions and timeline events | Preserve the request body, idempotency key, lease, dispatch marker, outcome evidence and ordered operational history. |
 | Suppressions and scheduled jobs | Block outreach across linked shipments, cancel reminders and record handoff decisions. |
 | TMS rate limits | Coordinate admission and cooldown across CLI processes, pollers and evaluator requests. |
+| Browser operators, sessions, grants and login limits | Bind provisioned operators to demo tenants and customers to one demo conversation. Store password verifiers and bearer digests, and coordinate login admission across processes. |
 
 Credentials, messages, proposals and action bodies use AES-256-GCM. HMAC-SHA256 protects lookup and customer references. Deployments sharing a database need stable, distinct identity and encryption keys. Key rotation requires a coordinated migration.
+
+### Browser authentication
+
+Hono mounts operator endpoints under `/api/ops` and customer endpoints under `/api/customer`. An operator authenticates against a provisioned account and takes its UUID and tenant from PostgreSQL. A customer exchanges a short-lived grant for a fixed conversation reference. Exchange locks the demo tenant, rechecks the conversation, consumes the grant, and inserts the session in one transaction. The cookie names, digest domains and PostgreSQL tables for the two browser roles are independent. Evaluator routes keep their own authentication and deadlines.
+
+The customer STOP endpoint rechecks the session after acquiring the tenant lock and holds the session row through the shared suppression transaction. An otherwise valid customer session can record STOP after closure or human takeover. Active customer session lookup requires an open, unsuppressed conversation. Browser STOP records local suppression and pending opt-out work. Demo TMS dispatch is deferred.
 
 ### STOP and background work
 

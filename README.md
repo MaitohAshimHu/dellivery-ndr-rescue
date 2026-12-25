@@ -2,7 +2,7 @@
 
 When a delivery fails, the customer may want another slot, a corrected address or a way to pay online. Dellivery NDR Rescue records that choice in the transport management system (TMS) so the courier gets one clear instruction for the next run.
 
-**Phase 04 · Atomic demo opening** — The internal persistence operation opens an eligible, already-ingested demo NDR and saves one encrypted, localized assistant message, two timeline events and one pending reminder in a single PostgreSQL transaction. Replay preserves the original reminder due time. The browser app is a scheduling preview. Customer chat, the operations console, takeover UI, reminder delivery, handoff scanning and the 300-conversation evaluation remain pending. AWS deployment is deferred. Hosted HTTPS verification, proxy log redaction, retention scheduling and backups remain open.
+**Phase 04 · Browser authentication** — Operators can sign in to a demo tenant, and a customer can exchange a single-use grant for a session restricted to one demo conversation. The atomic opening still saves the encrypted opening and one pending reminder. The browser app remains a scheduling preview. Customer chat, the operations console, takeover UI, reminder delivery, handoff scanning and the 300-conversation evaluation remain pending. AWS deployment is deferred. Hosted HTTPS verification, proxy log redaction, retention scheduling and backups remain open.
 
 [Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Pilot brief and metrics](docs/discovery.md) · [AI usage log](#ai-usage-log)
 
@@ -69,6 +69,16 @@ Open [the preview](http://127.0.0.1:5173). The API defaults to port 3000. The he
 
 **GitHub Verify run 15** passed 1,058 tests across 18 files at `c6aef01` after the 15G changes. Commit 16 passed the same 1,058 tests, strict type checking, the production build and smoke locally. Its new integration checks passed on disposable PostgreSQL 17. See the [Phase 04 checklist](docs/phases/04-operations.md).
 
+**Commit 17 local verification** passed 1,065 tests across 19 files, strict type checking, the production build and smoke. Disposable PostgreSQL 17.12 covered the browser authentication lifecycle, concurrent grant redemption, migration `010` to `011`, and the existing atomic demo opening. All five synthetic evaluator CLI modes verified tenant isolation with HTTP 404 in both directions.
+
+## Set up browser authentication
+
+1. Supply `DATABASE_URL`, `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` through the trusted server environment. Use the intended application database and apply migrations through `011` with `node scripts/db-init.ts`. A demo tenant must already exist, be enabled and have its normal credential fingerprint bound.
+2. Set `BROWSER_AUTH_ORIGIN` to one exact HTTPS public origin without a trailing slash. For local Vite testing only, use `BROWSER_AUTH_ORIGIN=http://127.0.0.1:5173`, `BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true` and `HOST=127.0.0.1`. To test a local built server, use its port in the origin. Keep the loopback HTTP option off for hosted environments. With an empty origin or incomplete server settings the browser auth routes are disabled.
+3. In a trusted interactive terminal with the target database configured, run `node scripts/browser-auth-admin.ts provision DEMO_TENANT OPERATOR_NAME`, replacing the two public identifiers. Enter a unique password from a password manager at the hidden prompts. Use 16–128 characters. Sign-in names are ASCII, case-insensitive and unique across the installation. Each provisioned UUID is stable. There is no public registration. Run `node scripts/browser-auth-admin.ts prune` for a bounded cleanup pass on the verified database.
+
+The browser API expects same-origin JSON on POSTs and sets independent HttpOnly cookies. Provisioning and the internal customer grant function are server-only. The future delivery channel must verify the recipient and hand over the grant privately for JSON exchange. The browser STOP endpoint records local suppression through the shared persistence policy. See the [browser security and revocation notes](docs/SECURITY.md#browser-authentication--phase-04).
+
 ## Verify the evaluator
 
 ### Local simulation
@@ -97,7 +107,7 @@ STOP suppresses matching customers across the tenant, and newly created sandbox 
 
 To inspect uncertain `opt_out` actions in the tenant derived from `TMS_API_KEY` without changing state or sending mutation POSTs, run `npm run --silent tms:optout-inspect` (local read-only by default) or add `-- --sandbox-get` for bounded read-only sandbox GETs under shared quota. Observed `opted_out: true` alone never proves that a historical uncertain action caused suppression and never settles the action.
 
-After checking the database target, apply migrations through `010` and start the local server. Run the build first if you skipped the earlier checks.
+After checking the database target, apply migrations through `011` and start the local server. Run the build first if you skipped the earlier checks.
 
 ```bash
 npm run db:init
@@ -148,5 +158,6 @@ Both routes default to disabled. Each message is an object with a `text` field. 
 | 24 Dec 2026 | ChatGPT, Codex, Antigravity | Re-attempt integration, migrations `005`–`008`, multilingual routing, address and PIN workflow, diagnostics, reviews and docs. |
 | 25 Dec 2026 | ChatGPT, Codex, Antigravity | Prepaid, RTO and opt-out completion, Gemini scheduling hints, discovery and phone/PIN/evidence hardening, migration `010`, verifier credential separation, suppressed-start observability, read-only opt-out inspector, verification and docs; Copilot added supplementary static review and doc edits. |
 | 25 Dec 2026 | Codex | Implemented the atomic demo opening, added synthetic PostgreSQL regression coverage and updated Phase 04 documentation. |
+| 25 Dec 2026 | Codex | Implemented browser authentication, operator provisioning, restricted customer sessions and STOP, and added synthetic HTTP and PostgreSQL verification. |
 
  Raw pilot conversations, phone numbers and addresses were not sent to external AI providers. Live TMS sandbox evaluator and Gemini probes were run separately by the operator.

@@ -4,8 +4,10 @@ import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { proposal } from '../shared/contracts.ts'
 import { deliveryWindow } from './window.ts'
+import { browserAuthRoutes, configuredBrowserAuth } from './browser-auth.ts'
 
-export function createApp(now = () => new Date(), evaluator: EvalOptions = { enabled: process.env.EVAL_ENABLED === 'true' }) {
+export function createApp(now = () => new Date(), evaluator: EvalOptions = { enabled: process.env.EVAL_ENABLED === 'true' },
+  browser = configuredBrowserAuth()) {
   const app = new Hono()
   app.onError((_error, c) => c.json({ error: 'Request failed' }, 500))
   app.use('/api/*', async (c, next) => {
@@ -27,6 +29,7 @@ export function createApp(now = () => new Date(), evaluator: EvalOptions = { ena
     return c.json({ date, slot, kind: 'preview' })
   })
   if (evaluator.enabled) registerEvaluator(app, evaluator)
+  if (browser) app.route('/api', browserAuthRoutes(browser))
   app.all('/api/*', c => c.json({ error: 'Unknown API route' }, 404))
   return app
 }
