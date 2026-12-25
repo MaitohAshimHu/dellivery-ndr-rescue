@@ -2,7 +2,7 @@
 
 When a delivery fails, the customer may want another slot, a corrected address or a way to pay online. Dellivery NDR Rescue records that choice in the transport management system (TMS) so the courier gets one clear instruction for the next run.
 
-**Phase 03 · 25 December 2026** — Local implementation and historical live synthetic sandbox checks (prior to Commit 15E/15F hardening) are recorded for all five evaluator write-back modes. Commit 15E/15F hardening is locally verified on synthetic fixtures and isolated PostgreSQL only; fresh live acceptance is pending. The browser app is a scheduling preview. Customer chat, operations console and takeover UI, external reminder delivery and handoff scanning, full 300-conversation evaluation, hosted AWS deployment and HTTPS verification, proxy access-log redaction, retention scheduling and backups remain pending.
+**Phase 04 · Atomic demo opening** — The internal persistence operation opens an eligible, already-ingested demo NDR and saves one encrypted, localized assistant message, two timeline events and one pending reminder in a single PostgreSQL transaction. Replay preserves the original reminder due time. The browser app is a scheduling preview. Customer chat, the operations console, takeover UI, reminder delivery, handoff scanning and the 300-conversation evaluation remain pending. AWS deployment is deferred. Hosted HTTPS verification, proxy log redaction, retention scheduling and backups remain open.
 
 [Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Pilot brief and metrics](docs/discovery.md) · [AI usage log](#ai-usage-log)
 
@@ -32,7 +32,7 @@ A non-delivery report (NDR) supplies the reason for the failed attempt. The serv
 
 ## What the sandbox verified
 
-On 25 December 2026, operator-run checks exercised the two evaluator endpoints locally against fresh synthetic shipments with two independent sandbox credentials. Every case rejected cross-tenant access in both directions with HTTP 404 and started an independent second-tenant session. The four actions requiring confirmation left the shipment unchanged until confirmation.
+On 25 December 2026, operator-run checks exercised the two evaluator endpoints locally against fresh synthetic shipments with two independent sandbox credentials. Every case rejected cross-tenant access in both directions with HTTP 404 and started an independent second-tenant session. The four actions requiring confirmation left the shipment unchanged until confirmation. These results predate the 15E–15G hardening. Fresh live sandbox verification is pending.
 
 | Action | After confirmation or STOP | After repeating the request |
 | --- | --- | --- |
@@ -65,7 +65,9 @@ npm run dev
 
 Open [the preview](http://127.0.0.1:5173). The API defaults to port 3000. The health endpoint reports preview mode even when the evaluator is enabled. Stop the development server before starting a second server on that port.
 
-**Local verification** used Node 24.24.0 and PostgreSQL 17.12. It passed 1,044 automated tests across 17 files, strict TypeScript, production build, smoke, isolated PostgreSQL integration, fresh migrations through `010` plus `009` upgrade and repeat migration, all five synthetic evaluator modes with bidirectional isolation, four offline action probes, offline Gemini verification, operator-run 2/2 live synthetic Gemini verification and an independent static Copilot PIN review.
+**Earlier Phase 03 verification** used Node 24.24.0 and PostgreSQL 17.12. It passed 1,044 automated tests across 17 files, strict TypeScript, production build, smoke, isolated PostgreSQL integration, fresh migrations through `010` plus `009` upgrade and repeat migration, all five synthetic evaluator modes with bidirectional isolation, four offline action probes and offline Gemini verification. The operator separately verified 2/2 live synthetic Gemini cases, and Copilot provided a static PIN review.
+
+**GitHub Verify run 15** passed 1,058 tests across 18 files at `c6aef01` after the 15G changes. Commit 16 passed the same 1,058 tests, strict type checking, the production build and smoke locally. Its new integration checks passed on disposable PostgreSQL 17. See the [Phase 04 checklist](docs/phases/04-operations.md).
 
 ## Verify the evaluator
 
@@ -145,5 +147,6 @@ Both routes default to disabled. Each message is an object with a `text` field. 
 | 23 Dec 2026 | Codex, Antigravity | Shared quota, paginated ingestion, migrations `001`–`004`, encrypted persistence, evaluator routes, tests and independent reviews. |
 | 24 Dec 2026 | ChatGPT, Codex, Antigravity | Re-attempt integration, migrations `005`–`008`, multilingual routing, address and PIN workflow, diagnostics, reviews and docs. |
 | 25 Dec 2026 | ChatGPT, Codex, Antigravity | Prepaid, RTO and opt-out completion, Gemini scheduling hints, discovery and phone/PIN/evidence hardening, migration `010`, verifier credential separation, suppressed-start observability, read-only opt-out inspector, verification and docs; Copilot added supplementary static review and doc edits. |
+| 25 Dec 2026 | Codex | Implemented the atomic demo opening, added synthetic PostgreSQL regression coverage and updated Phase 04 documentation. |
 
  Raw pilot conversations, phone numbers and addresses were not sent to external AI providers. Live TMS sandbox evaluator and Gemini probes were run separately by the operator.

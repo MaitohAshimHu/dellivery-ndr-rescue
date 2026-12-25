@@ -50,7 +50,7 @@ export async function recoverCredential(ref: Ref, db: Pool | PoolClient, config:
   return value
 }
 
-async function openingMessage(client: PoolClient, config: Config, row: Conversation, text: string, preserveSaved: boolean) {
+export async function openingMessage(client: PoolClient, config: Config, row: Conversation, text: string, preserveSaved: boolean) {
   if (!eligible(row) || !row.identified || row.hasInbound || row.state !== 'open') return
   if (row.sequence === '1') {
     await append(client, config, row, 'assistant', text)

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { Pool } from 'pg'
 import { persistenceChecks } from './persistence.integration.ts'
+import { demoOpeningChecks } from './demo-opening.integration.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import { conversations } from '../server/persistence/conversations.ts'
 import { confirmProposal, saveProposal } from '../server/persistence/proposals.ts'
@@ -502,6 +503,7 @@ async function testDatabase() {
       await reattemptChecks(pool, second, config, name => { stage = name })
       stage = 'operator_eval_verify_http'
       await checkEvaluatorCli(pool, input)
+      await demoOpeningChecks(pool, second, name => { stage = name })
       stage = 'cleanup'
       assert.equal(pool.waitingCount + second.waitingCount, 0)
       assert.equal(pool.totalCount, pool.idleCount)
