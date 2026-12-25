@@ -232,6 +232,41 @@ export type OpsConversationSummary = {
   version: string
 }
 
+const count = z.int().nonnegative()
+const rate = z.strictObject({
+  numerator: count,
+  denominator: count,
+  percentage: z.number().min(0).max(100).nullable(),
+})
+
+function validRate(value: z.infer<typeof rate>) {
+  return value.numerator <= value.denominator && (value.denominator === 0) === (value.percentage === null)
+}
+
+export const opsMetricsResponseSchema = z.strictObject({
+  cohort: z.literal('demo_all_time'),
+  as_of: z.iso.datetime(),
+  total_cases: count,
+  contacted_cases: count,
+  resolved_cases: count,
+  provisionally_rescued_cases: count,
+  confirmed_rto_cases: count,
+  pending_cases: count,
+  provisional_rescue_rate: rate.refine(validRate),
+  median_resolution: z.strictObject({
+    seconds: z.number().nonnegative().nullable(),
+    sample_size: count,
+  }).refine(value => (value.sample_size === 0) === (value.seconds === null)),
+  outreach_30m: rate.extend({
+    eligible_cases: count,
+    within_window_unopened_cases: count,
+  }).refine(value => validRate(value) && value.denominator + value.within_window_unopened_cases === value.eligible_cases),
+}).refine(value => value.provisional_rescue_rate.denominator === value.contacted_cases &&
+  value.provisional_rescue_rate.numerator <= value.provisionally_rescued_cases &&
+  value.median_resolution.sample_size <= value.resolved_cases)
+
+export type OpsMetricsResponse = z.infer<typeof opsMetricsResponseSchema>
+
 export type OpsQueueCounts = Record<OpsQueue, number>
 
 export type OpsListResponse = {

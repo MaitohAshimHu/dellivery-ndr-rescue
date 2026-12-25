@@ -23,7 +23,6 @@ export function ConversationPanel({
   sending,
   draft,
   onChangeDraft,
-  onBackToList,
   onOpenContext,
   onRetry,
   onLoadOlder,
@@ -42,7 +41,6 @@ export function ConversationPanel({
   sending: boolean
   draft: string
   onChangeDraft: (text: string) => void
-  onBackToList: () => void
   onOpenContext: () => void
   onRetry: () => void
   onLoadOlder: () => void
@@ -101,6 +99,17 @@ export function ConversationPanel({
     if (tailAdded) setNewBelow(true)
   }, [conversation?.conversation_id, messages.length, messages[0]?.sequence, messages.at(-1)?.sequence])
 
+  // Follow the tail when a hidden pane returns or the composer resizes.
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const observer = new ResizeObserver(() => {
+      if (el.clientHeight && stickBottomRef.current) el.scrollTop = el.scrollHeight
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [conversation?.conversation_id])
+
   function handleLoadOlderClick() {
     const el = scrollRef.current
     if (el) prependAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop }
@@ -109,7 +118,7 @@ export function ConversationPanel({
 
   function handleScroll() {
     const el = scrollRef.current
-    if (!el) return
+    if (!el?.clientHeight) return
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
     stickBottomRef.current = nearBottom
     if (nearBottom) setNewBelow(false)
@@ -157,9 +166,6 @@ export function ConversationPanel({
     <section className="chat-pane" aria-label="Selected conversation">
       <header className="chat-header">
         <div className="chat-header-main">
-          <button type="button" className="btn btn-secondary btn-xs mobile-only" onClick={onBackToList}>
-            Back
-          </button>
           <div>
             <div className="chat-title-line">
               <h2 className="chat-awb">{conversation.awb}</h2>
@@ -268,7 +274,8 @@ export function ConversationPanel({
       <footer className="composer">
         {conversation.permissions.can_reply ? (
           <>
-            <div className="quick-replies">
+            <details className="quick-replies">
+              <summary>Quick replies</summary>
               <div className="quick-replies-head">
                 <span className="quick-replies-label">Reviewed quick replies</span>
                 <label className="lang-picker">
@@ -301,14 +308,14 @@ export function ConversationPanel({
                   </button>
                 ))}
               </div>
-            </div>
+            </details>
             <form className="composer-form" onSubmit={submitDraft}>
               <label htmlFor="ops-reply-input" className="sr-only">Operator message</label>
               <textarea
                 id="ops-reply-input"
                 rows={2}
                 maxLength={2000}
-                placeholder="Write a reply (no discounts, refunds, external links or unverified outcomes)…"
+                placeholder="Write a reply…"
                 value={draft}
                 disabled={sending}
                 onChange={e => onChangeDraft(e.target.value)}

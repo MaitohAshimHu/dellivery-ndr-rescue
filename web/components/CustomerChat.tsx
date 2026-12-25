@@ -1,3 +1,4 @@
+import { Mark } from './Identity.tsx'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import {
   customerGrantPattern,
@@ -1102,7 +1103,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
         <header className="customer-access-header">
           <div className="customer-access-header-inner">
             <div className="brand-lockup">
-              <span className="brand-mark" aria-hidden="true">D</span>
+              <Mark />
               <span className="brand-title">{copy.brandName}</span>
               <span className="brand-divider">{copy.supportSubtitle}</span>
             </div>
@@ -1173,7 +1174,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
         <header className="customer-chat-header">
           <div className="customer-chat-header-top">
             <div className="customer-brand">
-              <span className="brand-mark brand-mark-sm" aria-hidden="true">D</span>
+              <Mark />
               <div className="customer-brand-text">
                 <h1 className="customer-title">{copy.brandName} {copy.supportSubtitle}</h1>
                 {timeline.awb && (
@@ -1216,11 +1217,9 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
               )}
               {supportLabel && (
                 <span className={`badge ${
-                  timeline.support === 'human'
-                    ? 'badge-danger'
-                    : timeline.support === 'automated'
-                      ? 'badge-positive'
-                      : 'badge-warning'
+                  timeline.support === 'human' || timeline.support === 'automated'
+                    ? 'badge-neutral'
+                    : 'badge-warning'
                 }`}>
                   {supportLabel}
                 </span>

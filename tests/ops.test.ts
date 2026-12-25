@@ -3,10 +3,10 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'pg'
 import { createApp } from '../server/app.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
-import { isSpaRoute, opsMessagesQuerySchema } from '../shared/ops.ts'
+import { isSpaRoute, opsMessagesQuerySchema, opsMetricsResponseSchema } from '../shared/ops.ts'
 import { checkOperatorMessagePolicy, operatorTemplates } from '../shared/ops-templates.ts'
 import { timelineEventSummary } from '../server/ops-timeline.ts'
-import { decodeCursor } from '../server/persistence/ops.ts'
+import { decodeCursor, opsStore } from '../server/persistence/ops.ts'
 import { conversationStatusBadge } from '../web/format.ts'
 import { compareBigIntStrings, mergeInboxPage } from '../web/inbox-state.ts'
 
@@ -56,6 +56,7 @@ describe('operations console HTTP and policy boundaries', () => {
   it('rejects unauthenticated access to every operations route', async () => {
     const { send, query } = fixture()
     for (const [method, path, body] of [
+      ['GET', '/api/ops/metrics'],
       ['GET', '/api/ops/conversations'],
       ['GET', `/api/ops/conversations/${conversationId}`],
       ['GET', `/api/ops/conversations/${conversationId}/messages`],
@@ -70,6 +71,58 @@ describe('operations console HTTP and policy boundaries', () => {
       expect(await res.json()).toEqual({ error: 'unauthorized' })
     }
     expect(query).not.toHaveBeenCalled()
+  })
+
+  it('rejects metrics overrides and fails closed on unavailable storage without calling the evaluator', async () => {
+    const { send, evaluator } = fixture(async () => ({ rows: [{ operatorId, tenant: 'demo-a' }] }))
+    const path = '/api/ops/metrics'
+    const cookie = { Cookie: `__Host-ndr_operator=${opToken}` }
+    for (const query of ['tenant_id=other', 'scope=evaluator', 'date=today', 'limit=1&limit=2']) {
+      const res = await send('GET', path + '?' + query, undefined, cookie)
+      expect(res.status).toBe(400)
+      expect(await res.json()).toEqual({ error: 'invalid_input' })
+    }
+    const customer = await send('GET', path, undefined, { Cookie: `__Host-ndr_customer=${custToken}` })
+    expect(customer.status).toBe(401)
+    const failure = await send('GET', path, undefined, cookie)
+    expect(failure.status).toBe(503)
+    expect(failure.headers.get('cache-control')).toBe('no-store')
+    expect(await failure.json()).toEqual({ error: 'unavailable' })
+    expect(evaluator.start).not.toHaveBeenCalled()
+    expect(evaluator.message).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the operator in a read-only transaction before the metrics query', async () => {
+    const query = vi.fn(async (_sql: string) => ({ rows: [] }))
+    const client = { query, release: vi.fn() }
+    const pool = { connect: async () => client } as unknown as Pool
+    const resolve = vi.fn(async () => null)
+    const ops = opsStore({ pool, config: persistenceConfig(passwords) }, resolve)
+    expect(await ops.metrics(opToken)).toBeNull()
+    expect(resolve).toHaveBeenCalledWith(client, opToken, false)
+    expect(query.mock.calls.map(([sql]) => sql)).toEqual(['BEGIN', 'SET TRANSACTION READ ONLY', 'COMMIT'])
+    expect(client.release).toHaveBeenCalledOnce()
+  })
+
+  it('validates the aggregate allowlist and rejects fabricated rates or sample durations', () => {
+    const rate = { numerator: 0, denominator: 0, percentage: null }
+    const data = {
+      as_of: '2026-12-25T18:30:00.000Z', cohort: 'demo_all_time', total_cases: 0, contacted_cases: 0,
+      resolved_cases: 0, confirmed_rto_cases: 0, provisionally_rescued_cases: 0, pending_cases: 0,
+      provisional_rescue_rate: rate, median_resolution: { seconds: null, sample_size: 0 },
+      outreach_30m: { ...rate, eligible_cases: 0, within_window_unopened_cases: 0 },
+    }
+    expect(opsMetricsResponseSchema.parse(data)).toEqual(data)
+    for (const bad of [
+      { tenant_id: 'private' }, { pending_cases: -1 },
+      { provisional_rescue_rate: { ...rate, percentage: 0 } },
+      { provisional_rescue_rate: { ...rate, numerator: 1 } },
+      { outreach_30m: { ...data.outreach_30m, percentage: Infinity } },
+      { outreach_30m: { ...data.outreach_30m, awb: 'private' } },
+      { median_resolution: { seconds: 0, sample_size: 0 } },
+    ]) {
+      expect(opsMetricsResponseSchema.safeParse({ ...data, ...bad }).success).toBe(false)
+    }
   })
 
   it('rejects customer cookies on operator routes', async () => {

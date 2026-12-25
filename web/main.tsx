@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { uuidPattern, type OpsSessionInfo } from '../shared/ops.ts'
-import { ApiError, getSession } from './api.ts'
+import { ApiError, watchOperatorSession } from './api.ts'
 import { CustomerChat } from './components/CustomerChat.tsx'
 import { OpsConsole } from './components/OpsConsole.tsx'
 import { OpsLogin } from './components/OpsLogin.tsx'
@@ -29,20 +29,21 @@ function parseRoute(pathname: string): Route {
 }
 
 function App() {
-  const [pathname, setPathname] = useState(() => window.location.pathname)
+  const [location, setLocation] = useState(() => window.location.pathname + window.location.hash)
+  const [pathname = '/', hash] = location.split('#')
   const [session, setSession] = useState<OpsSessionInfo | null>(null)
-  const [checkingSession, setCheckingSession] = useState(() => parseRoute(window.location.pathname).kind === 'ops')
+  const [sessionGeneration, setSessionGeneration] = useState(0)
   const [loginNotice, setLoginNotice] = useState<string | null>(null)
 
   const navigate = useCallback((nextPath: string, replace = false) => {
-    if (window.location.pathname === nextPath) return
+    if (window.location.pathname + window.location.hash === nextPath) return
     if (replace) window.history.replaceState(null, '', nextPath)
     else window.history.pushState(null, '', nextPath)
-    setPathname(nextPath)
+    setLocation(nextPath)
   }, [])
 
   useEffect(() => {
-    const onPop = () => setPathname(window.location.pathname)
+    const onPop = () => setLocation(window.location.pathname + window.location.hash)
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
@@ -56,28 +57,27 @@ function App() {
   }, [route.kind])
 
   useEffect(() => {
-    if (route.kind !== 'ops' || session) return
-    const controller = new AbortController()
-    setCheckingSession(true)
-    getSession(controller.signal)
-      .then(info => {
-        if (controller.signal.aborted) return
+    if (route.kind !== 'ops') return
+    // Keep one watcher for the entire desk, including conversation navigation.
+    return watchOperatorSession({
+      checkImmediately: !session,
+      invalidate() {
+        setSession(null)
+        // Remount even if a fast recheck returns the same identity in one render.
+        setSessionGeneration(value => value + 1)
+      },
+      success(info) {
         setSession(info)
         setLoginNotice(null)
-      })
-      .catch(err => {
-        if (controller.signal.aborted) return
-        if (err instanceof ApiError && err.kind === 'aborted') return
-        if (err instanceof ApiError && err.kind === 'unavailable') {
+      },
+      reject(error) {
+        if (error instanceof ApiError && error.kind === 'unavailable') {
           setLoginNotice('Authentication service is temporarily unavailable.')
         }
         navigate('/ops/login', true)
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setCheckingSession(false)
-      })
-    return () => controller.abort()
-  }, [route.kind, session, navigate])
+      },
+    })
+  }, [route.kind, navigate])
 
   const handleSignedIn = useCallback((info: OpsSessionInfo) => {
     setSession(info)
@@ -97,14 +97,14 @@ function App() {
     navigate('/ops/login', true)
   }, [navigate])
 
-  if (route.kind === 'home') return <PublicEntry onNavigate={navigate} />
+  if (route.kind === 'home') return <PublicEntry />
   if (route.kind === 'chat') return <CustomerChat onNavigate={navigate} />
-  if (route.kind === 'preview') return <SchedulingPreview onNavigate={navigate} />
+  if (route.kind === 'preview') return <SchedulingPreview />
   if (route.kind === 'login') {
-    return <OpsLogin initialNotice={loginNotice} onSignedIn={handleSignedIn} onNavigate={navigate} />
+    return <OpsLogin initialNotice={loginNotice} onSignedIn={handleSignedIn} />
   }
   if (route.kind === 'ops') {
-    if (!session || checkingSession) {
+    if (!session) {
       return (
         <div className="public-shell">
           <main className="login-main">
@@ -115,6 +115,8 @@ function App() {
     }
     return (
       <OpsConsole
+        key={JSON.stringify([sessionGeneration, session.tenant_id, session.operator_id])}
+        overview={hash === 'overview'}
         session={session}
         routeConversationId={route.conversationId}
         onNavigate={navigate}

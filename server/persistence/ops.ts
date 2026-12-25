@@ -33,6 +33,7 @@ import {
 } from '../../shared/ops.ts'
 import type { OperatorSession } from './browser-operators.ts'
 import { conversations, takeOver } from './conversations.ts'
+import { readOpsMetrics } from './ops-metrics.ts'
 import { policy } from './protection.ts'
 import { inTransaction, lockTenant, readConversation, type Store } from './records.ts'
 
@@ -444,6 +445,11 @@ export function opsStore(
     })
   }
 
+  async function metrics(token: string | undefined) {
+    const result = await withReadSession(token, readOpsMetrics)
+    return result.authenticated ? result.value : null
+  }
+
   async function list(token: string | undefined, input: OpsListInput): Promise<OpsListResponse | null> {
     const result = await withReadSession(token, async (client, session) => {
       const limit = input.limit ?? defaultOpsPageSize
@@ -813,5 +819,5 @@ export function opsStore(
     }, { kind: 'unauthorized' })
   }
 
-  return { list, detail, messages, timeline, takeover, reply }
+  return { metrics, list, detail, messages, timeline, takeover, reply }
 }

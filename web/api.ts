@@ -1,3 +1,4 @@
+import { opsMetricsResponseSchema, type OpsMetricsResponse } from '../shared/ops.ts'
 import type {
   OpsConversationDetail,
   OpsLanguage,
@@ -99,20 +100,89 @@ export function getSession(signal?: AbortSignal) {
   return requestJson<OpsSessionInfo>('/api/ops/auth/session', { signal })
 }
 
-export function loginOperator(username: string, password: string) {
-  return requestJson<OpsSessionInfo>('/api/ops/auth/login', {
+// Channel access is optional, including in contexts that expose the API but
+// deny individual operations. Only server responses determine authentication.
+function optionalChannelOperation<T>(operation: () => T): T | undefined {
+  try {
+    return operation()
+  } catch {
+    return undefined
+  }
+}
+
+function openSessionChannel() {
+  return optionalChannelOperation(() => typeof BroadcastChannel === 'undefined'
+    ? undefined
+    : new BroadcastChannel('ops-session'))
+}
+
+function notifySessionChange() {
+  const channel = openSessionChannel()
+  if (!channel) return
+  optionalChannelOperation(() => channel.postMessage('changed'))
+  optionalChannelOperation(() => channel.close())
+}
+
+export function watchOperatorSession({
+  invalidate, success, reject, checkImmediately = true,
+}: {
+  invalidate: () => void
+  success: (session: OpsSessionInfo) => void
+  reject: (error: unknown) => void
+  checkImmediately?: boolean
+}) {
+  let active: AbortController | undefined
+  let stopped = false
+
+  function check() {
+    const controller = new AbortController()
+    active = controller
+    void getSession(controller.signal).then(
+      info => { if (!controller.signal.aborted) success(info) },
+      error => { if (!controller.signal.aborted) reject(error) },
+    )
+  }
+
+  // Restart immediately, even when React's session state is already null.
+  function reset() {
+    if (stopped) return
+    active?.abort()
+    invalidate()
+    check()
+  }
+
+  const onShow = (event: PageTransitionEvent) => { if (event.persisted) reset() }
+  const channel = openSessionChannel()
+  optionalChannelOperation(() => channel?.addEventListener('message', reset))
+  window.addEventListener('pageshow', onShow)
+  if (checkImmediately) check()
+
+  return () => {
+    stopped = true
+    active?.abort()
+    window.removeEventListener('pageshow', onShow)
+    optionalChannelOperation(() => channel?.removeEventListener('message', reset))
+    optionalChannelOperation(() => channel?.close())
+  }
+}
+
+export async function loginOperator(username: string, password: string) {
+  const session = await requestJson<OpsSessionInfo>('/api/ops/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password }),
   })
+  notifySessionChange()
+  return session
 }
 
-export function logoutOperator() {
-  return requestJson<void>('/api/ops/auth/logout', {
+export async function logoutOperator() {
+  await requestJson<void>('/api/ops/auth/logout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
   })
+  notifySessionChange()
 }
 
 export type ListFilters = {
@@ -217,4 +287,8 @@ export function sendTextReply(id: string, expectedVersion: string, text: string)
       }),
     },
   )
+}
+
+export async function getMetrics(signal: AbortSignal): Promise<OpsMetricsResponse> {
+  return opsMetricsResponseSchema.parse(await requestJson<unknown>('/api/ops/metrics', { signal }))
 }

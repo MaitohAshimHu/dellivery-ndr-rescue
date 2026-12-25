@@ -7,7 +7,7 @@ The preview accepts only a date and an allowed slot. The following controls must
 | Leaked credentials or PII | No raw phone, address, name, AWB, key or message in model inputs, logs, exception pages, analytics, traces or CI uploads. Capture a synthetic sentinel test before enabling a provider. |
 | Tenant confusion | Separate demo from evaluator traffic. Check every lookup and write against a tenant. Use opaque conversation IDs, expiring protected key references, a fixed sandbox host and no forwarded credentials across redirects. |
 | Untrusted input | Validate body types and size, use parameterized SQL, render chat as text and restrict model output to recognized intents. Require authorization on ops actions and protect browser sessions. |
-| Wrong business action | Confirm the latest exact proposal. Apply PIN, IST, ownership, brand and suppression checks in code. Replay duplicate and delayed writes with one saved key. |
+| Wrong business action | Confirm the latest exact proposal. Apply PIN, IST, ownership, brand and suppression checks in code. Fence duplicate sends. Only an eligible re-attempt may replay once in the same turn with identical bytes and key. |
 | Unwanted contact | Enforce STOP on customer, ops, reminder and delayed reply paths. Cancel queued outreach immediately. |
 | Provider or DB failure | Keep remote certificate checks on. Handle deadlines and unknown writes without false success. Escalate if safe processing fails. |
 | Dependency risk | Commit the lockfile. Review npm audit and dependency alerts for the versions actually installed. Retest after patches. |
@@ -23,7 +23,7 @@ Use tests T1–T14 in [PLAN.md](PLAN.md). Keep public reports free of private da
 - **Protected customer identity references:** HMAC-SHA256 digests with strict `+91` validation. Only the trusted Indian TMS `customer.phone` extraction also qualifies exact ten-digit ASCII mobiles starting with 6–9. It rejects masked, malformed and repeated-digit placeholders and ignores alternative fields. The raw field stays out of event storage, evaluator responses, Gemini prompts and diagnostics. Identity matching does not confer mutation authority.
 - **Sanitized structured diagnostics:** fixed HTTP error codes, allowlisted `timeline_events`, and `tms:shipment-inspect` / receipt / shipment diagnostics emit field types, enum classes, counts and match booleans without raw values, AWBs, keys or customer PII.
 - **Fixed-origin TMS requests:** reads and writes target the fixed sandbox origin and reject redirects so credentials are never forwarded.
-- **Explicit business-action confirmation:** versioned proposals require a fresh matching date and slot after an earlier presentation before creating an action.
+- **Explicit business-action confirmation:** confirm the latest presented proposal and revalidate its action-specific details before creating a write. STOP takes effect immediately.
 - **Idempotent action dispatch:** immutable serialized request bytes and UUID `Idempotency-Key` are committed with a durable dispatch marker before POST; immediate same-key replay deduplication was verified on a fresh sandbox fixture on 24 December 2026.
 - **STOP suppression and human ownership:** explicit STOP suppresses outreach atomically across matching shipments under the tenant lock and pauses automation; human takeover pauses automated replies.
 - **Separation of synthetic and live paths:** `--synthetic` uses an in-process fixture provider and disposable `rescue_test` schema; live mutations require `--allow-write` and explicit `--trusted-origin` HTTPS approval for non-loopback targets.
@@ -33,20 +33,40 @@ and remain outside automated write scope unless a provider endpoint is documente
 
 ## Browser authentication · Phase 04
 
+```mermaid
+flowchart TD
+  C["Single-use customer grant"] --> X["Atomic exchange"]
+  X --> K["Customer cookie"]
+  K --> U["One bound demo conversation"]
+  O["Operator credentials"] --> L["Rate-limited login"]
+  L --> B["Operator cookie"]
+  B --> D["Session-bound demo tenant"]
+  D --> A["Inbox, takeover and replies"]
+  D --> M["Aggregate metrics only"]
+  E["Evaluator start with supplied TMS key"] --> T["Separate evaluator tenant"]
+  T --> G["Expiring conversation grant"]
+  R["Opaque continuation token"] --> G
+  G --> V["Evaluator conversation only"]
+```
+
 Operator accounts belong to an enabled, bound demo tenant. Provision them with the local administration CLI on a verified database. PostgreSQL stores a per-account random salt and a scrypt verifier (N=32,768, r=8, p=3). The login path applies the same derivation to unknown accounts and uses a generic credential error. A shared PostgreSQL window admits up to 30 attempts per minute globally and five per five minutes per keyed username bucket. The fixed 256-bucket set limits storage and can collide across usernames. Each auth runtime admits two simultaneous verifications. Proxy-level traffic limits and monitoring are still required for hosted use.
 
 Operator sessions last eight hours. Customer grants last five minutes and customer sessions last two hours. The browser sends the grant once in a JSON body, and the database atomically consumes it and saves the new session. Session resolution checks expiry, revocation and the relevant account, tenant or conversation. Logout revokes the presented session before clearing its cookie. The internal `customerAuth(...).revokeGrant(token)` revokes an unredeemed grant. To withdraw a redeemed session, revoke the appropriate session or conversation in the trusted database. To offboard an operator, set `browser_operators.disabled_at` and revoke the matching `browser_operator_sessions` by tenant and operator UUID. Revoke surviving sessions and grants before re-enabling a tenant if the suspension must be permanent for those records.
 
 Set `BROWSER_AUTH_ORIGIN` to the exact browser-facing origin and keep both server keys stable. All browser mutations require that `Origin` and JSON within a 4 KiB limit. Client-controlled forwarding headers play no part in this decision. Hosted mode uses separate `__Host-` cookies with `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/` and `Max-Age`, with no `Domain` attribute. Use a dedicated HTTPS origin and restrict the backend to the reverse proxy. Local HTTP requires explicit loopback configuration and uses separate names. Configure the proxy to preserve browser `Origin`, enforce HTTPS, limit traffic and request size, and redact cookies, bodies, `Set-Cookie` and evaluator continuation paths. Hosted behavior and logging are pending verification.
 
-The trusted grant issuer must verify the recipient through the intended delivery channel before handing over a grant. Deliver it outside URLs and avoid browser storage, logs and diagnostics. Use the browser cookie for the resulting session. The customer endpoint takes the conversation from that session and accepts only a recognized STOP phrase. It commits local suppression and cancellation before returning. Demo provider dispatch and all other customer writes remain outside these routes. UI, XSS hardening of future content, and independent hosted browser acceptance remain open.
+The trusted grant issuer must verify the recipient through the intended delivery channel before handing over a grant. Deliver it outside URLs and avoid browser storage, logs and diagnostics. Use the browser cookie for the resulting session. The session fixes the conversation. Bound requests use `X-Customer-Conversation` to detect a replaced cookie. The customer UI keeps the transcript in memory and renders messages as text. Explicit STOP commits suppression and cancellation locally before any remote opt-out. See the [customer API](customer-api.md) for terminal history and permitted writes.
 
 ## Operations Console · Phase 04 Commit 18
 
-Every `/api/ops/conversations*` route derives `operator_id` and `tenant_id` exclusively from the authenticated PostgreSQL operator session and ignores caller-supplied `tenant_id`, `operator_id`, `role` or `owner` values. Cross-tenant IDs and evaluator-scoped conversations return HTTP 404 without revealing existence. Inbox list queries, queue counts and brand lookups run parameterized SQL without decrypting messages, proposals or actions and exclude phone numbers, raw street addresses, customer digests, ciphertexts, idempotency keys, session tokens and provider payloads. Address proposal summaries expose field-presence booleans and PIN only. Timeline responses project only the 38 allowlisted `event_type` values from `db/010.sql` with static summaries.
+The desk treats `BroadcastChannel` as optional. A `changed` signal or restoration from the browser’s back-forward cache clears the workspace and starts a fresh server session check. Aborted checks cannot restore old state. Channel failure can delay detection in another tab. The server checks authorization on each request. A 401 clears the desk and requires sign-in.
+
+`GET /api/ops/metrics` accepts no query parameters. It rechecks the operator session in a read-only transaction and returns only [allowlisted demo aggregates](ops-metrics.md) with `Cache-Control: no-store`. It does not open conversations, run jobs or call providers. No tenant selector is exposed.
+
+Every `/api/ops/conversations*` route derives operator and tenant identity from the authenticated PostgreSQL session. The owner filter only narrows the inbox. Cross-tenant IDs and evaluator-scoped conversations return HTTP 404 without revealing existence. Inbox list queries, queue counts and brand lookups run parameterized SQL without decrypting messages, proposals or actions and exclude phone numbers, raw street addresses, customer digests, ciphertexts, idempotency keys, session tokens and provider payloads. Address proposal summaries expose field-presence booleans and PIN only. Timeline responses project only the 38 allowlisted `event_type` values from `db/010.sql` with static summaries.
 
 URL and logging boundaries differ by layer:
-- **Browser address-bar navigation:** contains only static route paths (`/`, `/ops`, `/ops/login`, `/preview`) or an opaque conversation UUID (`/ops/conversations/:uuid`) — no AWB search terms, message bodies, passwords or session tokens.
+- **Browser address-bar navigation:** contains only static route paths (`/`, `/chat`, `/ops`, `/ops/login`, `/preview`) or an opaque conversation UUID (`/ops/conversations/:uuid`), optionally with the desk’s `#overview` fragment — no AWB search terms, message bodies, passwords or session tokens.
 - **HTTP API query strings:** `GET /api/ops/conversations?awb=...` currently places exact AWB search values and filter parameters in the API request query string. Message bodies, passwords, cookies and session tokens never enter query strings.
 - **Application logging:** does not emit AWB search terms, message bodies, passwords, cookies, session tokens or customer contact details.
 - **Reverse-proxy access logging:** redacting query strings (including `/api/ops/conversations?awb=...`), cookies, `Set-Cookie`, request bodies and evaluator continuation paths remains an **outstanding hosted deployment requirement** and has not yet been verified.

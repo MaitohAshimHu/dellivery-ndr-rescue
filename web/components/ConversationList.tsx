@@ -1,3 +1,4 @@
+import { Icon } from './Identity.tsx'
 import { useState, type FormEvent } from 'react'
 import {
   opsLanguageFilters,
@@ -72,10 +73,12 @@ export function ConversationList({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
+            aria-label={filtersOpen ? 'Hide filters' : hasActiveFilter ? 'Filters (active)' : 'Filters'}
             aria-expanded={filtersOpen}
             onClick={() => setFiltersOpen(open => !open)}
           >
-            {filtersOpen ? 'Hide filters' : hasActiveFilter ? 'Filters (active)' : 'Filters'}
+            <Icon name="filters" />
+            {filtersOpen ? 'Hide' : hasActiveFilter ? 'Filtered' : 'Filters'}
           </button>
         </div>
 
@@ -93,7 +96,7 @@ export function ConversationList({
           <button type="submit" className="btn btn-secondary btn-xs">Find</button>
         </form>
 
-        {(filtersOpen || hasActiveFilter) && (
+        {filtersOpen && (
           <div className="filter-grid">
             <label className="filter-field">
               <span>Brand</span>
@@ -173,7 +176,7 @@ export function ConversationList({
         </div>
       )}
 
-      <div className="list-scroll" role="list">
+      <div className="list-scroll">
         {loading && items.length === 0 ? (
           <div className="empty-state" role="status">Loading conversations…</div>
         ) : items.length === 0 ? (
@@ -195,7 +198,6 @@ export function ConversationList({
               <button
                 key={item.conversation_id}
                 type="button"
-                role="listitem"
                 className={`conv-row ${active ? 'is-selected' : ''}`}
                 aria-current={active ? 'true' : undefined}
                 onClick={() => onSelectConversation(item.conversation_id)}

@@ -1,6 +1,6 @@
 # Dellivery NDR Rescue architecture
 
-**Phase 04 · 26 December 2026** · [Setup and sandbox results](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md)
+**Phase 04 · 26 December 2026** · [Setup and verification](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md)
 
 The first design question came from the TMS team. If the courier system accepts a booking and the response goes missing, what should a second confirmation do? The service saves the exact request before dispatch, checks the shipment for evidence and keeps uncertain outcomes available for review. This lets the desk distinguish a request that never left the application from one that may already have reached the courier.
 
@@ -11,23 +11,29 @@ One Node.js 24 process serves a Hono API and the built React application. Vite s
 ```mermaid
 flowchart TD
   E["Evaluator client"] --> H["Hono evaluator routes"]
-  H --> C["Conversation service"]
-  C --> V["Local policy and confirmation"]
-  C -. "Optional scheduling hint" .-> G["Gemini"]
-  G -. "Date, slot or abstain" .-> C
-  V --> P[("PostgreSQL")]
-  V --> D["Authorized dispatch"]
+  H -.->|Optional clarification| G["Gemini scheduling hint"]
+  H --> C["Conversation service and deterministic policy"]
+  U["React and Vite customer chat"] --> B["Hono browser authentication"]
+  O["React and Vite operations console"] --> B
+  B -->|Bound customer turn| C
+  B --> A["Demo inbox, takeover and replies"]
+  B --> M["Read-only demo metrics"]
+  C -->|Confirmed proposal| D["Guarded action dispatch"]
+  C -->|NDR and PIN reads| R["TMS client and shared quota"]
+  C --> P[("PostgreSQL 17")]
+  A --> P
+  M --> P
   W["Opt-out worker"] --> D
   D <--> P
-  D --> R["TMS client and shared quota"]
-  C -->|"NDR and PIN reads"| R
+  D --> R
   I["Demo poller"] --> R
   I --> P
+  J["Demo opening and durable job worker"] <--> P
   R <--> P
   R <--> T["Sandbox TMS"]
 ```
 
-The browser serves a public entry at `/`, the customer delivery chat at `/chat`, operator login at `/ops/login`, the authenticated Operations Console at `/ops` and `/ops/conversations/:uuid`, and keeps the standalone scheduling preview at `/preview`. The live sandbox checks used the evaluator API. Demo polling stores NDRs under a separate scope. The customer browser API supports opt-in deterministic chat and history, and the `/chat` React interface with atomic bound logout is implemented and verified locally with synthetic fixtures, disposable PostgreSQL 17 and headless Chromium CDP. Live demo provider acceptance, hosted HTTPS/proxy redaction and external reminder delivery remain pending.
+The landing page links to customer chat at `/chat`, operator sign-in at `/ops/login` and a standalone scheduling preview at `/preview`. The desk supports `/ops`, `/ops#overview` and conversation links at `/ops/conversations/:uuid`. Browser sessions are restricted to demo data. Evaluator credentials establish a separate scope. See [authentication boundaries](docs/SECURITY.md#browser-authentication--phase-04).
 
 ## Implemented evaluator lifecycle
 
@@ -56,6 +62,23 @@ Set `EVAL_ENABLED=true` to register the hooks. Disabled routes return 404. Send 
 ```
 
 A 200 response can contain an empty `messages` array. For example, STOP deliberately returns silence. Only action-specific evidence permits a success message.
+
+### Conversation and explicit confirmation
+
+```mermaid
+flowchart TD
+  T["Authenticated turn"] --> S{"Explicit STOP?"}
+  S -->|Yes| X["Suppress and cancel outreach"]
+  S -->|No| O{"Current owner"}
+  O -->|Human| H["Keep inbound for support"]
+  O -->|Bot| V{"Valid actionable details?"}
+  V -->|Incomplete| Q["Clarify without writing to TMS"]
+  V -->|Yes| P["Present versioned proposal"]
+  P -->|Correction| V
+  P -->|Explicit confirmation| R{"Current proposal and policy valid?"}
+  R -->|No| F["Reject or ask again"]
+  R -->|Yes| A["Consume proposal and save one immutable action"]
+```
 
 1. **Start.** Use the supplied credential for an exact air waybill (AWB) lookup. Require one matching open NDR with a supported reason. The demo credential is never a fallback. Repeated verified starts reuse the active grant and its original expiry.
 2. **Identify.** The trusted Indian TMS field `customer.phone` may contain exactly ten ASCII digits beginning with 6–9. Qualify that form with `+91` and run the same strict validator as for international input. Masked or invalid values cannot establish identity. The tenant-specific HMAC lets ingestion and evaluator lookup apply the same suppression policy.
@@ -100,6 +123,22 @@ Each runtime PIN check allows up to three total GET attempts for transport error
 
 [Action persistence](server/persistence/actions.ts) · [Transport reliability](server/tms/reliability.ts) · [Quota coordination](server/tms/postgres-rate-limiter.ts)
 
+```mermaid
+flowchart TD
+  A["Claim saved action and read baseline"] --> G{"Quota and dispatch guards pass?"}
+  G -->|No| B["Defer or block before send"]
+  G -->|Yes| M["Commit dispatch marker"]
+  M --> P["POST saved bytes and key"]
+  P --> E{"Action-specific evidence"}
+  E -->|Verified| C["Save outcome and eligible receipt"]
+  E -->|Definitive rejection| F["Record failure"]
+  E -->|Inconclusive| R["Preserve uncertainty and check read-back"]
+  R -->|Verified| C
+  R -->|Eligible reattempt only| Y["One guarded same-turn replay with identical key and bytes"]
+  Y --> E
+  R -->|Still unclear| U["Review or later read-only reconciliation"]
+```
+
 | Failure point | Durable decision |
 | --- | --- |
 | Before the dispatch marker | No authorized attempt yet. Defer a transient failure, or block a permanent identity or authorization conflict. Revalidate before retrying. |
@@ -135,7 +174,23 @@ Credentials, messages, proposals and action bodies use AES-256-GCM. HMAC-SHA256 
 
 ### Browser authentication and operations console
 
-Hono mounts operator auth and operations routes under `/api/ops` and customer routes under `/api/customer`. An operator authenticates against a provisioned account and takes its UUID and tenant from PostgreSQL. Operations endpoints cover `GET /api/ops/conversations` (combined filters, single-query queue counts and microsecond keyset cursor pagination), `GET /api/ops/conversations/:id`, sequence-cursor `GET /api/ops/conversations/:id/messages` (honoring retention/purge), allowlisted `GET /api/ops/conversations/:id/timeline`, `POST /api/ops/conversations/:id/takeover` and `POST /api/ops/conversations/:id/messages` (server-resolved localized templates or policy-checked text). All reads verify the active session inside the same read-only snapshot; mutations acquire the demo tenant lock, re-verify the operator session `FOR SHARE OF o, s`, and lock `(ndr_events, conversations)`. Takeover rejects suppressed, closed, revoked and already-assigned human conversations (even with a fresh version) and reuses `takeOver()`; replies reuse `conversations.reply()`. The UI polls only PostgreSQL-backed read APIs (3 s while visible/active, 10 s when idle, exponential backoff on errors, paused when hidden) and never triggers TMS calls.
+Hono mounts operator routes under `/api/ops` and customer routes under `/api/customer`. PostgreSQL supplies the operator UUID and tenant from the session. Each desk read verifies that session in a read-only transaction.
+
+| Route under `/api/ops` | Purpose |
+| --- | --- |
+| `GET /conversations` | Combined filters, single-query queue counts and a microsecond keyset cursor |
+| `GET /conversations/:id` | Case details and ownership |
+| `GET /conversations/:id/messages` | Sequence-based transcript pages subject to retention and purge |
+| `GET /conversations/:id/timeline` | Allowlisted shipment events |
+| `POST /conversations/:id/takeover` | Claim an eligible conversation through `takeOver()` |
+| `POST /conversations/:id/messages` | Send a localized template or policy-checked text through `conversations.reply()` |
+| `GET /metrics` | All-time demo aggregates for the session tenant |
+
+Mutations acquire the demo tenant lock, verify the session again with `FOR SHARE OF o, s`, then lock the NDR and conversation. Takeover rejects suppressed, closed, revoked and already-assigned human conversations even with a fresh version.
+
+The workspace polls PostgreSQL-backed reads every three seconds while active and every ten seconds when idle. It backs off on errors and pauses when hidden. Refreshes consume no TMS quota.
+
+Overview fetches `GET /api/ops/metrics` separately at sign-in and every 60 seconds while visible. One aggregate statement counts distinct demo NDR cases as of the query time. The rescue rate uses contacted rescues over contacted cases. Confirmed RTO takes precedence. The median includes only valid attempt-to-resolution intervals. The console validates both rates and the sample size, marks the last valid snapshot stale on transient failure and clears session data on expiry. See [metric definitions and exclusions](docs/ops-metrics.md).
 
 A customer exchanges a short-lived grant for a fixed conversation reference. Exchange locks the demo tenant, rechecks the conversation, consumes the grant, and inserts the session in one transaction. The cookie names, digest domains and PostgreSQL tables for the two browser roles are independent. Evaluator routes keep their own authentication and deadlines.
 
@@ -144,6 +199,19 @@ The customer STOP endpoint rechecks the session after acquiring the tenant lock 
 `GET /api/customer/messages` resolves the customer session, suppression, current state and bounded visible page in one PostgreSQL statement snapshot. It serves retained transcript entries to still-authorized sessions after ordinary closure, including verified receipts already saved by settlement. Only customer, assistant and human messages enter the page. The existing sequence indexes support forward and backward keyset scans, and ownership changes (including `waiting` unassigned handoff vs `human` assigned support, without exposing operator identities) appear even when a poll returns an empty page. The conversation UUID acts as a consistency header for bound history, send and STOP requests. Bound ordinary sends require an open conversation and use the existing locked turn and pre-dispatch checks. See the [customer API and local synthetic access guide](docs/customer-api.md).
 
 ### STOP and background work
+
+```mermaid
+flowchart TD
+  N["Eligible stored demo NDR"] --> O["Save opening and schedule reminder"]
+  O -->|Still silent and eligible| R["Save one reminder and schedule handoff"]
+  R -->|Still silent and eligible| W["Unassigned human queue"]
+  W --> H["Operator claims conversation"]
+  O -->|Reply or takeover| C["Cancel pending outreach jobs"]
+  R -->|Reply or takeover| C
+  S["STOP under any owner"] --> X["Suppress locally and close matching chats"]
+  X --> C
+  X --> A["Record opt-out work for separate dispatch"]
+```
 
 The STOP transaction closes matching conversations, cancels outreach and records opt-out work before contacting the TMS. An unidentified STOP blocks its NDR immediately. A later trusted match extends suppression to the customer’s other shipments within that tenant. A failed remote request never reverses local suppression. When a suppressed start commits and returns HTTP 404 (`{"error":"missing"}`), the evaluator emits only the post-commit allowlisted diagnostic `{"evaluator":"start","result":"customer_suppressed"}`.
 
@@ -155,7 +223,7 @@ The demo opening transaction schedules one reminder using `REMINDER_DELAY_MS` (d
 
 The customer and operator history APIs can read the persisted reminder. A scheduled job is pending work, and a persisted message establishes availability in chat without establishing a read or acknowledgement. Reply, STOP and takeover cancel outstanding jobs. If the customer remains silent, handoff execution uses the existing takeover path with an unassigned human owner. Customer polls can report `waiting` without a new message, and the desk can claim the case. The existing lease recovery policy sends a job to review after three expired claims.
 
-Commit 21B adds the opt-in, PostgreSQL-only background worker (`server/demo-automation.ts`), wired into both `server/index.ts` and `scripts/dev.mjs` with chained non-overlapping `setTimeout` ticks (`DEMO_AUTOMATION_INTERVAL_MS`, default `15000`, bounded `1000..300000`), a dedicated `max: 3` connection pool, exponential outage backoff (capped at `max(intervalMs, 60000)`), and idempotent `SIGINT`/`SIGTERM` shutdown (also clearing `startPolling()` and calling `stopOptOutWorkers()`). Each tick enforces a 12-second budget with fixed non-starving sub-batches: expired leased jobs (max `2`, using `jobs_expired`), due pending jobs (max `4`, using `jobs_due`), and durable opening catch-up (max `4`, using `ndr_events_open_eligible` from `db/014.sql` with a rolling microsecond `(received_at, ndr_id)` keyset cursor wrapping to `NULL` after reaching the tail). Actual opening reuses `openDemoConversation()` unchanged; `server/tms/ingestion.ts` stays untouched so checkpoints, advisory locks, dry-run and replay semantics are preserved. While disabled (`DEMO_AUTOMATION_ENABLED=false` or `DEMO_CHAT_ENABLED=false`), pending jobs stay untouched and resume under current guards after re-enablement; expired leases wait for natural recovery. External notification transport remains pending.
+The opt-in PostgreSQL-only background worker (`server/demo-automation.ts`) is wired into both `server/index.ts` and `scripts/dev.mjs` with chained non-overlapping `setTimeout` ticks (`DEMO_AUTOMATION_INTERVAL_MS`, default `15000`, bounded `1000..300000`), a dedicated `max: 3` connection pool, exponential outage backoff (capped at `max(intervalMs, 60000)`), and idempotent `SIGINT`/`SIGTERM` shutdown (also clearing `startPolling()` and calling `stopOptOutWorkers()`). Each tick enforces a 12-second budget with fixed non-starving sub-batches: expired leased jobs (max `2`, using `jobs_expired`), due pending jobs (max `4`, using `jobs_due`), and durable opening catch-up (max `4`, using `ndr_events_open_eligible` from `db/014.sql` with a rolling microsecond `(received_at, ndr_id)` keyset cursor wrapping to `NULL` after reaching the tail). Actual opening reuses `openDemoConversation()` unchanged; `server/tms/ingestion.ts` stays untouched so checkpoints, advisory locks, dry-run and replay semantics are preserved. While disabled (`DEMO_AUTOMATION_ENABLED=false` or `DEMO_CHAT_ENABLED=false`), pending jobs stay untouched and resume under current guards after re-enablement; expired leases wait for natural recovery. External notification transport remains pending.
 
 ### Configuration and retention
 
@@ -174,7 +242,7 @@ Commit 21B adds the opt-in, PostgreSQL-only background worker (`server/demo-auto
 
 ## AI and business logic
 
-The service first interprets each turn locally. With Gemini enabled, a fully recognized but ambiguous scheduling phrase can qualify in a bot-owned unreachable or future-delivery conversation without an active proposal. The following example shows every dynamic field in a request.
+The service first interprets each turn locally. In the evaluator flow with Gemini enabled, a fully recognized but ambiguous scheduling phrase can qualify in a bot-owned unreachable or future-delivery conversation without an active proposal. The following example shows every dynamic field in a request.
 
 ```json
 {"language":"en","cue":"alternatives","relativeDays":[1],"slots":["morning","evening"]}
@@ -220,4 +288,4 @@ The probe scripts describe the provider’s behavior. Runtime authorization and 
 
 ## Remaining deployment work
 
-Complete live demo provider acceptance and hosted browser acceptance for `/chat` and the operations console. Add external notification transport (WhatsApp/SMS delivery and read/acknowledgement tracking), operator desk KPIs, run the full 300-conversation evaluation with measured accuracy, deploy to AWS with HTTPS verification, redact continuation paths and query strings in reverse-proxy access logs, schedule production retention (`purgeExpired()`) and validate backups. Long-term provider guarantees remain unverified: payment settlement, physical return and refund, named opt-out event, independent re-attempt date/slot/key read-back and idempotency-key retention. Measure recovery and cost per rescued shipment using actual delivery outcomes.
+Remaining work includes fresh sandbox checks, external notification transport, the 300-conversation evaluation, cost reporting, brand configuration and [release checks](docs/phases/06-release.md). Hosted acceptance requires HTTPS, proxy log redaction, scheduled retention and validated backups. Provider evidence still leaves gaps around payment settlement, physical return and refund, named opt-out events, independent re-attempt date/slot/key read-back and key retention. Measuring actual recovery requires delivery outcomes.

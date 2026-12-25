@@ -1,3 +1,4 @@
+import { Mark } from './Identity.tsx'
 import { useEffect, useState, type FormEvent } from 'react'
 import { getCustomerCopy, type CustomerUiLanguage } from '../customer-i18n.ts'
 
@@ -56,7 +57,7 @@ export function CustomerAccess({
       <header className="customer-access-header">
         <div className="customer-access-header-inner">
           <div className="brand-lockup">
-            <span className="brand-mark" aria-hidden="true">D</span>
+            <Mark />
             <a
               href="/"
               className="brand-title"
@@ -80,13 +81,6 @@ export function CustomerAccess({
                 <option value="ta">தமிழ்</option>
               </select>
             </label>
-            <a
-              href="/"
-              className="btn btn-secondary btn-sm"
-              onClick={e => { e.preventDefault(); onNavigateHome() }}
-            >
-              {copy.backHome}
-            </a>
           </div>
         </div>
       </header>

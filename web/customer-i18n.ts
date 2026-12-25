@@ -433,7 +433,7 @@ const ta: CustomerCopy = {
   retentionExpired: 'பாதுகாப்புக் கொள்கையின்படி இந்தச் செய்தி இனி கிடைக்காது.',
   retentionUnavailable: 'செய்தியின் உள்ளடக்கம் கிடைக்கவில்லை.',
   composerLabel: 'உங்கள் செய்தி',
-  composerPlaceholder: 'உங்கள் டெலிவரி குறித்து செய்தி எழுதுங்கள்…',
+  composerPlaceholder: 'செய்தி எழுதுங்கள்…',
   composerHelp: 'அனுப்ப Enter · புதிய வரிக்கு Shift+Enter',
   sendButton: 'அனுப்பு',
   sendingButton: 'அனுப்பப்படுகிறது…',

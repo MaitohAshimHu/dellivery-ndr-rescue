@@ -16,6 +16,7 @@ import { persistenceConfig } from '../server/persistence/protection.ts'
 import { lockTenant, type Ref, type Store } from '../server/persistence/records.ts'
 import { postgresLimiter } from '../server/tms/postgres-rate-limiter.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
+import { opsMetricsResponseSchema } from '../shared/ops.ts'
 import { deliveryWindow } from '../server/window.ts'
 
 const origin = 'https://demo-parity.example.invalid'
@@ -567,6 +568,21 @@ export async function demoParityChecks(pool: Pool, second: Pool, stage: (name: s
     assert.equal(shipmentOf(secretA, rtoAwb).rtoPosts, 1)
     const rtoConv = (await pool.query('SELECT close_reason FROM conversations WHERE conversation_id=$1', [rtoRef.id])).rows[0]
     assert.equal(rtoConv.close_reason, 'rto')
+
+    stage('metrics_after_demo_dispatch')
+    const callsBeforeMetrics = providerCalls
+    const response = await getJson(primary.app, '/api/ops/metrics', opCookie)
+    assert.equal(response.status, 200)
+    const metrics = opsMetricsResponseSchema.parse(await response.json())
+    assert.equal(metrics.total_cases, 4)
+    assert.equal(metrics.contacted_cases, 4)
+    assert.equal(metrics.resolved_cases, 3)
+    assert.equal(metrics.confirmed_rto_cases, 1)
+    assert.equal(metrics.provisionally_rescued_cases, 2)
+    assert.equal(metrics.pending_cases, 0)
+    assert.equal(metrics.median_resolution.sample_size, 3)
+    assert.deepEqual(metrics.provisional_rescue_rate, { numerator: 2, denominator: 4, percentage: 50 })
+    assert.equal(providerCalls, callsBeforeMetrics)
 
     // 8. Wrong tenant with identical AWB + 9. evaluator/demo credential separation.
     stage('demo_19b_isolation_and_credentials')

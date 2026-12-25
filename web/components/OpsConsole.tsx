@@ -33,6 +33,8 @@ import {
 import { ContextPanel } from './ContextPanel.tsx'
 import { ConversationList } from './ConversationList.tsx'
 import { ConversationPanel } from './ConversationPanel.tsx'
+import { OpsOverview } from './OpsOverview.tsx'
+import { startMetricsPolling, type MetricsState } from '../metrics.ts'
 import { QueueSidebar } from './QueueSidebar.tsx'
 
 const emptyCounts: OpsQueueCounts = {
@@ -54,12 +56,14 @@ type MobilePane = 'list' | 'chat' | 'context'
 
 export function OpsConsole({
   session,
+  overview,
   routeConversationId,
   onNavigate,
   onSessionExpired,
   onLoggedOut,
 }: {
   session: OpsSessionInfo
+  overview: boolean
   routeConversationId: string | null
   onNavigate: (path: string) => void
   onSessionExpired: () => void
@@ -98,6 +102,10 @@ export function OpsConsole({
   const [mobilePane, setMobilePane] = useState<MobilePane>(routeConversationId ? 'chat' : 'list')
   const [contextOpenTablet, setContextOpenTablet] = useState(false)
 
+  const [metrics, setMetrics] = useState<MetricsState>({ status: 'loading', snapshot: null })
+  const polling = useRef<ReturnType<typeof startMetricsPolling> | null>(null)
+  const deskPath = routeConversationId ? `/ops/conversations/${routeConversationId}` : '/ops'
+
   const filtersRef = useRef(filters)
   const selectedIdRef = useRef(selectedId)
   const newestSeqRef = useRef(newestSeq)
@@ -118,6 +126,8 @@ export function OpsConsole({
   newestEventIdRef.current = newestEventId
 
   const clearSensitiveState = useCallback(() => {
+    polling.current?.stop()
+    setMetrics({ status: 'loading', snapshot: null })
     listAbortRef.current?.abort()
     detailAbortRef.current?.abort()
     listEpochRef.current++
@@ -154,6 +164,7 @@ export function OpsConsole({
   }, [])
 
   useEffect(() => {
+    setContextOpenTablet(false)
     setSelectedId(routeConversationId)
     if (routeConversationId) setMobilePane('chat')
     else setMobilePane('list')
@@ -163,6 +174,12 @@ export function OpsConsole({
     clearSensitiveState()
     onSessionExpired()
   }, [clearSensitiveState, onSessionExpired])
+
+  useEffect(() => {
+    const poll = startMetricsPolling(setMetrics, handleUnauthorized)
+    polling.current = poll
+    return () => poll.stop()
+  }, [session, handleUnauthorized])
 
   const fetchList = useCallback(async (opts: { reset?: boolean; silent?: boolean } = {}): Promise<boolean> => {
     if (listInFlightRef.current && opts.silent) return true
@@ -432,6 +449,8 @@ export function OpsConsole({
   }, [fetchList, fetchSelected])
 
   const handleSelectQueue = (queue: OpsQueue) => {
+    if (overview) onNavigate(deskPath)
+    setContextOpenTablet(false)
     setFilters(prev => ({ ...prev, queue, cursor: undefined }))
     setMobilePane('list')
   }
@@ -445,6 +464,7 @@ export function OpsConsole({
   }
 
   const handleSelectConversation = (id: string) => {
+    setContextOpenTablet(false)
     setSelectedId(id)
     setMobilePane('chat')
     onNavigate(`/ops/conversations/${id}`)
@@ -544,6 +564,8 @@ export function OpsConsole({
 
   const handleLogout = async () => {
     if (loggingOut) return
+    polling.current?.stop()
+    setMetrics({ status: 'loading', snapshot: null })
     setLoggingOut(true)
     try {
       await logoutOperator()
@@ -557,8 +579,10 @@ export function OpsConsole({
   }
 
   return (
-    <div className={`ops-shell pane-${mobilePane} ${contextOpenTablet ? 'tablet-context-open' : ''}`}>
+    <div className={`ops-shell ${overview ? 'show-overview' : ''} pane-${mobilePane} ${contextOpenTablet ? 'tablet-context-open' : ''}`}>
       <QueueSidebar
+        overview={overview}
+        onOverview={() => onNavigate(overview ? deskPath : deskPath + '#overview')}
         activeQueue={filters.queue}
         counts={counts}
         session={session}
@@ -568,19 +592,21 @@ export function OpsConsole({
         loggingOut={loggingOut}
       />
 
-      <div className="mobile-tabs" role="tablist" aria-label="Workspace view">
+      {overview && (
+        <OpsOverview state={metrics} refresh={() => void polling.current?.refresh()} />
+      )}
+
+      <nav className="mobile-tabs" aria-label="Workspace view">
         <button
           type="button"
-          role="tab"
-          aria-selected={mobilePane === 'list'}
+          aria-pressed={mobilePane === 'list'}
           onClick={() => setMobilePane('list')}
         >
           Inbox
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={mobilePane === 'chat'}
+          aria-pressed={mobilePane === 'chat'}
           disabled={!selectedId}
           onClick={() => setMobilePane('chat')}
         >
@@ -588,14 +614,13 @@ export function OpsConsole({
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={mobilePane === 'context'}
+          aria-pressed={mobilePane === 'context'}
           disabled={!selectedId}
           onClick={() => setMobilePane('context')}
         >
           Context
         </button>
-      </div>
+      </nav>
 
       <ConversationList
         queue={filters.queue}
@@ -629,10 +654,8 @@ export function OpsConsole({
           if (!selectedId) return
           setDrafts(prev => ({ ...prev, [selectedId]: text }))
         }}
-        onBackToList={() => { setMobilePane('list'); onNavigate('/ops') }}
         onOpenContext={() => {
-          if (window.innerWidth < 768) setMobilePane('context')
-          else setContextOpenTablet(open => !open)
+          setContextOpenTablet(open => !open)
         }}
         onRetry={() => { if (selectedId) void fetchSelected(selectedId, { full: true }) }}
         onLoadOlder={() => void loadOlderMessages()}

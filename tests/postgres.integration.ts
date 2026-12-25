@@ -19,6 +19,7 @@ import { browserAuthChecks } from './browser-auth.integration.ts'
 import { demoAuthStopChecks, demoWorkerFairnessChecks } from './demo-auth-stop.integration.ts'
 import { customerHistoryChecks, customerReplacementChecks, syntheticGrantChecks } from './customer-history.integration.ts'
 import { demoParityChecks } from './demo-parity.integration.ts'
+import { opsMetricsChecks } from './ops-metrics.integration.ts'
 import { opsChecks } from './ops.integration.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import { conversations } from '../server/persistence/conversations.ts'
@@ -655,6 +656,7 @@ async function testDatabase() {
       }
       await reminderJobChecks(pool, second, name => { stage = name })
       await demoAutomationChecks(pool, second, name => { stage = name })
+      await opsMetricsChecks(pool, name => { stage = name })
       stage = 'cleanup'
       assert.equal(pool.waitingCount + second.waitingCount, 0)
       assert.equal(pool.totalCount, pool.idleCount)

@@ -1,3 +1,4 @@
+import { PublicHeader } from './Identity.tsx'
 import { useEffect, useState } from 'react'
 import { slots } from '../../shared/contracts.ts'
 
@@ -8,7 +9,7 @@ function format(date: string, options: Intl.DateTimeFormatOptions) {
   return new Date(date + 'T00:00:00Z').toLocaleDateString('en-IN', { ...options, timeZone: 'UTC' })
 }
 
-export function SchedulingPreview({ onNavigate }: { onNavigate: (path: string) => void }) {
+export function SchedulingPreview() {
   const [days, setDays] = useState<Day[]>([])
   const [date, setDate] = useState('')
   const [slot, setSlot] = useState<Slot>('evening')
@@ -54,23 +55,9 @@ export function SchedulingPreview({ onNavigate }: { onNavigate: (path: string) =
 
   return (
     <div className="public-shell">
-      <header className="site-header">
-        <div className="site-header-inner">
-          <div className="brand-lockup">
-            <span className="brand-mark" aria-hidden="true">D</span>
-            <a href="/" className="brand-title" onClick={e => { e.preventDefault(); onNavigate('/') }}>Dellivery NDR Rescue</a>
-            <span className="brand-divider">Scheduling preview</span>
-          </div>
-          <div className="header-links">
-            <span className="badge badge-warning">Preview only</span>
-            <a href="/ops/login" className="btn btn-secondary btn-sm" onClick={e => { e.preventDefault(); onNavigate('/ops/login') }}>
-              Operator sign in
-            </a>
-          </div>
-        </div>
-      </header>
+      <PublicHeader />
       <main className="preview-main">
-        <p className="eyebrow">Re-attempt scheduling</p>
+        <p className="eyebrow">Scheduling preview</p>
         <h1>Find a delivery slot</h1>
         <p className="lead">Check the next four calendar days in India (IST). Sundays are unavailable.</p>
         <section className="preview-sheet">

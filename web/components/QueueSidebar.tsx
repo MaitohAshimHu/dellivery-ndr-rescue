@@ -1,7 +1,10 @@
+import { Icon, Mark } from './Identity.tsx'
 import { opsQueues, type OpsQueue, type OpsQueueCounts, type OpsSessionInfo } from '../../shared/ops.ts'
 import { queueLabels } from '../format.ts'
 
 export function QueueSidebar({
+  overview,
+  onOverview,
   activeQueue,
   counts,
   session,
@@ -10,6 +13,8 @@ export function QueueSidebar({
   onLogout,
   loggingOut,
 }: {
+  overview: boolean
+  onOverview: () => void
   activeQueue: OpsQueue
   counts: OpsQueueCounts
   session: OpsSessionInfo
@@ -19,7 +24,7 @@ export function QueueSidebar({
   loggingOut: boolean
 }) {
   const statusLabel = connectionState === 'live'
-    ? 'Live polling'
+    ? 'Connected'
     : connectionState === 'paused'
       ? 'Paused (tab hidden)'
       : 'Reconnecting'
@@ -27,17 +32,24 @@ export function QueueSidebar({
   return (
     <aside className="queue-rail" aria-label="Operational queues">
       <div className="rail-brand">
-        <span className="brand-mark brand-mark-sm" aria-hidden="true">D</span>
+        <Mark />
         <div>
-          <div className="rail-title">Dellivery NDR Rescue</div>
-          <div className="rail-subtitle">Operations Console</div>
+          <div className="rail-title">Dellivery</div>
+          <div className="rail-subtitle">NDR Rescue</div>
         </div>
       </div>
 
-      <nav className="queue-nav">
+      <button className="overview-toggle" type="button" aria-expanded={overview} onClick={onOverview}>
+        <Icon name={overview ? 'inbox' : 'overview'} />{overview ? 'Workspace' : 'Overview'}
+      </button>
+      <select className="queue-picker" aria-label="Select conversation queue" value={activeQueue}
+        onChange={event => onSelectQueue(event.target.value as OpsQueue)}>
+        {opsQueues.map(queue => <option key={queue} value={queue}>{queueLabels[queue]} ({counts[queue]})</option>)}
+      </select>
+      <nav className="queue-nav" aria-label="Queues">
         <div className="rail-section-label">Queues</div>
         {opsQueues.map(queue => {
-          const active = activeQueue === queue
+          const active = !overview && activeQueue === queue
           return (
             <button
               key={queue}

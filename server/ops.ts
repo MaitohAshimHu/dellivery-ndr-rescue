@@ -53,6 +53,13 @@ export function opsRoutes(options: OpsRouteOptions) {
     return id && uuidPattern.test(id) ? id.toLowerCase() : null
   }
 
+  app.get('/metrics', auth, async c => {
+    if (!strictQuery(c, [])) throw options.invalidInputError()
+    const data = await ops.metrics(options.cookieToken(c, options.operatorCookie))
+    if (!data) return c.json({ error: 'unauthorized' }, 401)
+    return c.json(data)
+  })
+
   app.get('/conversations', auth, async c => {
     const rawQuery = strictQuery(c, listQueryKeys)
     if (!rawQuery) throw options.invalidInputError()
