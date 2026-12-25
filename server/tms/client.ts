@@ -34,7 +34,10 @@ export interface TmsClient {
 // Call only after validating the entire envelope. The public business projection omits the source field.
 export function extractCustomer(body: unknown, index: number, tenant: string, config: Config) {
   const envelope = body as { data: Array<{ customer?: { phone?: unknown } | null }> }
-  return config.customer(tenant, envelope.data[index]?.customer?.phone)
+  const phone = envelope.data[index]?.customer?.phone
+  // The trusted Indian TMS supplies domestic mobiles here. Keep generic identity validation strict.
+  return config.customer(tenant, typeof phone === 'string' && phone.length === 10 && /^[6-9][0-9]{9}$/.test(phone)
+    ? '+91' + phone : phone)
 }
 
 export function classifyLookup(body: unknown, awb: string): LookupResult {

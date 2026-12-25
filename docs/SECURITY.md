@@ -15,12 +15,12 @@ The preview accepts only a date and an allowed slot. The following controls must
 
 Use tests T1–T14 in [PLAN.md](PLAN.md). Keep public reports free of private data and unresolved reproduction details.
 
-## Implemented protections (through Phase 02)
+## Implemented protections
 
-- **Tenant isolation:** tenant-scoped database bindings, keyed continuation lookups, `evaluatorTenant()` scope separation and live two-credential rejection (`404`/`404` observed 24 December 2026).
+- **Tenant isolation:** tenant-scoped database bindings, keyed continuation lookups, `evaluatorTenant()` scope separation and live two-credential rejection (`404`/`404` observed 24 and 25 December 2026).
 - **Server-side credential handling:** `IDENTITY_HMAC_KEY`, `DATA_ENCRYPTION_KEY`, `DATABASE_URL` and `TMS_API_KEY` remain server-only with lazy configuration validation and no client-bundle exposure.
 - **Encrypted credential and payload persistence:** AES-256-GCM v1 envelopes protect credentials, messages, proposals and immutable action bodies with purpose- and record-bound AAD.
-- **Protected customer identity references:** HMAC-SHA256 digests with explicit `+91` 10-digit Indian mobile normalization; missing, masked or ambiguous identifiers block proactive automation.
+- **Protected customer identity references:** HMAC-SHA256 digests with strict `+91` validation. Only the trusted Indian TMS `customer.phone` extraction also qualifies exact ten-digit ASCII mobiles starting with 6–9. It rejects masked, malformed and repeated-digit placeholders and ignores alternative fields. The raw field stays out of event storage, evaluator responses, Gemini prompts and diagnostics. Identity matching does not confer mutation authority.
 - **Sanitized structured diagnostics:** fixed HTTP error codes, allowlisted `timeline_events`, and `tms:shipment-inspect` / receipt / shipment diagnostics emit field types, enum classes, counts and match booleans without raw values, AWBs, keys or customer PII.
 - **Fixed-origin TMS requests:** reads and writes target the fixed sandbox origin and reject redirects so credentials are never forwarded.
 - **Explicit business-action confirmation:** versioned proposals require a fresh matching date and slot after an earlier presentation before creating an action.
@@ -80,7 +80,7 @@ checks for Commit 10. All four competing COD action states blocked a second acti
 The synthetic isolation verifier returned 404 in both cross-tenant directions,
 200 for the second tenant and one booking after repeat. Hosted access-log
 verification remains pending. The phrase vocabulary can miss out-of-scope wording.
-Model privacy controls and the 300-conversation evaluation remain future work.
+Hosted tracing/log privacy and the 300-conversation evaluation remain future work; broader model privacy controls would be required before sending open-ended customer text to any external model.
 
 ## Persistence boundary · Day 2, Commit 6
 
@@ -168,8 +168,9 @@ shared quota coordinator and send once. The result path returns the linked encry
 while the original continuation, grant and message remain valid and outreach
 is permitted. Receipts use allowlisted events and omit provider bodies, notes
 and credentials. Hosting and proxy access-log redaction, encrypted backups, production
-retention scheduling, long-term idempotency-key retention and provider opt-out
-endpoint semantics remain pending verification. On 24 December 2026,
+retention scheduling, long-term idempotency-key retention and a named provider
+opt-out event remain pending verification (Commit 15 verified the `opted_out:
+false → true` state transition). On 24 December 2026,
 operator-run live sandbox checks verified re-attempt acknowledgement,
 immediate identical-key replay deduplication, repeat-confirmation deduplication
 and two-tenant isolation on fresh synthetic fixtures.
@@ -195,7 +196,7 @@ project only allowlisted paths under `data`, `result` and `address`. An unknown
 wrapper cannot establish serviceability or a verified receipt. Keep PIN paths, request
 bodies and provider responses out of access logs and tracing. A sandbox probe
 can create a fixture and mutate it. Its fixed arguments and synthetic data
-limit scope. `decodePinResponse()` validates the provider PIN object with a stripping Zod
+limit scope. The shared `inspectPinResponse()` validates the provider PIN object with a stripping Zod
 schema (no `z.any()`, `passthrough()`, coercion or unchecked assertions),
 requiring an exact matching string `pincode`, an actual boolean `serviceable`,
 and no explicit error or contradictory status flags (`pending: true`,
@@ -203,8 +204,31 @@ and no explicit error or contradictory status flags (`pending: true`,
 negative/pending `status`/`outcome`). Harmless unknown metadata is discarded so
 extra provider fields are never stored, forwarded or logged. Operator-run live
 PIN discovery verified this shape and the default evaluator uses it with the
-conversation's recovered credential and shared quota. The evaluator displays
-a checked preview. With no writer, confirmation cannot create an action.
+conversation's recovered credential and shared quota. In Commit 11 the evaluator
+displayed a checked preview without an address writer; Commit 15B subsequently
+wired `sandboxAddressEvidence` into `server/eval.ts`.
+
+PIN checks compare exact normalized `status` and `outcome` tokens.
+`unserviceable`, `not_serviceable`, `non_serviceable` and `nonserviceable`
+conflict with `serviceable: true`. The token `serviceable` conflicts with
+`serviceable: false`. A coherent false result requires a replacement PIN.
+Unknown metadata cannot establish serviceability.
+
+Runtime retries apply only to transient PIN GET failures, up to three
+attempts under the original turn deadline and shared quota. Authentication
+errors, recognized redirects, 429s, invalid data and conflicts end the
+check. Discovery permits one GET per candidate. After a retry, a correction,
+STOP or takeover invalidates the old authorization. An exhausted or
+contradictory recheck creates zero actions. Uncertain address writes stay
+fenced for review.
+
+For an unavailable PIN check, server warnings use the fixed stage
+`address_pin_proposal` or `address_pin_confirmation`, a bounded failure
+category, an optional HTTP status (100–599) and a `request_started` boolean.
+HTTP 429 failures add only `retry_after_present` and `cooldown_failed`
+booleans. The reporter receives no PIN, request path, identifier, response
+body, validation issue, configuration variable list or exception text.
+The public evaluator response keeps its existing message envelope.
 
 Two operator-run synthetic address probes observed the desired state in
 independent shipment GETs after HTTP 200 POST responses. Receipt correlation remained false
@@ -280,7 +304,8 @@ expected transitions for address (3-of-4 baseline, four-field match,
 (`cod` → `prepaid_pending`, `payment_link_sent`, link fields, completion
 unverified) and opt-out (`opted_out` `false` → `true`, one unrecognized
 event), plus an unrecognized RTO status/event transition; all four returned
-`ok: false` and remain discovery findings rather than runtime authorization.
+`ok: false` as discovery findings. Subsequent Commit 15B–15 work superseded the
+missing-adapter gap for the verified sandbox paths.
 
 A recognized appointment request supersedes an active address proposal under
 the same tenant and conversation lock. Its old confirmation cannot create a
@@ -288,3 +313,190 @@ write, and the address reason still forbids a re-attempt. Gemini HTTP 429
 cooldown is bounded to one day to keep an extreme header from disabling optional
 inference for the process lifetime. The deterministic reply remains available
 throughout the cooldown.
+
+### Commit 15B · Evidence-backed sandbox write-back boundary
+
+`server/tms/sandbox-delivery.ts` isolates the verified provider-specific
+completion rules from diagnostic scripts (zero imports from `scripts/`) and
+keeps `ndr` strictly a lifecycle status rather than a global success value.
+`createDeliveryClient()` still defaults to `evidence = undefined` (failing
+closed to `unconfirmed`), and `createAddressClient()` gates unkeyed
+`address_updated` confirmation behind explicit `{ evidence: sandboxAddressEvidence }`
+and a verified eligible 3-of-4 or 4-of-4 differing baseline read before
+marking. Nested AWB mismatches (`data`, `result`, `shipment`, depth ≤ 2),
+negative/error/pending/conflict flags, key mismatches, metadata-only or
+historical timeline entries, ambiguous/truncated timelines, and missing
+baselines all fail closed without replay.
+
+Forward migration `db/010.sql` (preserving `001`–`009` unchanged) records
+`actions.evidence_source` (`keyed_receipt`, `keyed_readback`,
+`sync_corroborated`), distinguishing unkeyed synchronous corroboration from
+exact request-ID correlation, and sets `conversations.close_reason =
+'payment_pending'` for prepaid initiation so payment-link initiation is never
+miscounted as paid or rescued. Already-suppressed remote opt-outs
+(`opted_out: true` baseline with no conflict) skip duplicate POSTs and record
+`action_already_suppressed`. Unkeyed synchronous corroboration is never
+generalized to lost responses or delayed restart reconciliation. Payment URLs
+are never emitted in replies, errors, diagnostics or logs.
+
+### Commit 15C · Independent review hardening
+
+Shared pure validators in `server/tms/envelope.ts` enforce consistency across
+root, `data`, `result` and `shipment` envelopes through depth 2 (`awb` and
+`awb_number`, `idempotency_key`, `address`, `rto_status`, `return_status` and
+return booleans). Opt-out dispatch with a baseline adapter now requires a
+positively eligible baseline before POST (blocking permanent conflicts,
+missing required `opted_out`, nested identity mismatches and HTTP 401/403 as
+`blocked/review` to prevent endless worker loops, while deferring transient
+429/`Retry-After`, 5xx, timeout and unavailable failures for revalidated
+recovery). Immediate silent local suppression commits before provider IO and
+survives every provider outcome. Keyed address receipts can no longer bypass
+nested identity, address, key, conflict or configured `AddressEvidence`
+checks. Unkeyed opt-out verification requires valid comparable non-shrinking
+object-entry timelines, validates new event outcome flags, `pending`, errors,
+identity, return state, discriminator normalization and negative event tokens,
+rejects mismatched or malformed event keys, and passes the actual event-key
+classification into `resolveEvidenceSource`. Return-status checks reject
+contradictory `rto_status`/`return_status` values across baseline, receipt and
+read-back using finite exact token sets (no substring matching). RTO
+initiation booleans (`rto`, `is_rto`, `rto_initiated`, `return_initiated`) are
+validated separately from physical completion booleans (`rto_completed`,
+`return_completed`, `returned`), allowing `rto_initiated: true` alongside
+`rto_completed: false` while still rejecting false initiation or true
+completion claims.
+
+The independent follow-up blocks an explicit shipment identity conflict before
+opt-out in both evaluator and worker dispatch, including with the legacy
+synthetic state adapter. A conflict leaves local suppression intact and the
+unmarked action in review. Address settlement checks the POST and GET for
+conflicting evidence across supported envelopes and sibling address updates.
+Timeline corroboration requires preservation of prior evidence. Metadata-only
+edits are tolerated, and nested event outcomes must agree with the requested
+action. A response keyed to a different attempt leaves the write uncertain
+even if the response reports rejection.
+
+### Commit 15 final acceptance evidence
+
+On 25 December 2026, the operator ran all five evaluator modes against the actual
+local HTTP endpoints with fresh synthetic shipments and two independent tenant
+credentials. All five returned `ok:true`; bidirectional cross-tenant isolation
+returned 404/404 with independent second-tenant starts, and all four
+confirmation-based actions left the shipment unchanged before confirmation.
+Address progressed four-field match `false → false → true → true` (events
+`0 → 0 → 1 → 1`); prepaid progressed `COD → COD → prepaid_pending →
+prepaid_pending` with payment link `absent → absent → present → present` (one
+event, settlement unverified); RTO confirmed the return instruction (`0 → 0 → 1 →
+1`, physical return and refund unverified); re-attempt recorded `0 → 0 → 1 → 1`
+(delta 1, repeat total 1, omitting date, slot and key read-back); opt-out
+progressed `opted_out: false → true → true` (STOP HTTP 200, repeat HTTP 404, no
+specific provider event name established). These five action checks do not cover
+every possible NDR conversation.
+
+Remaining risks and unverified boundaries: customer-facing chat, operations
+console and takeover UI, external reminder delivery and handoff scanning, full
+300-conversation evaluation and measured accuracy, hosted AWS deployment and
+HTTPS verification, reverse-proxy access-log redaction, production retention
+scheduling and backups, and long-term provider guarantees (including
+idempotency-key retention).
+
+### Commit 15E · Evidence and write-back safety hardening
+
+Following independent static review of Commit 15 (before any new live check),
+seven safety gaps were reproduced failing-first and corrected locally without
+changing migrations `001`–`010`, evaluator HTTP contracts, customer identity or
+STOP policy:
+
+- `splitContractTokenParts()` in `server/tms/envelope.ts` keeps
+  `normalizeContractToken()` strict (`[\s_-]+`) while allowing exact
+  camelCase/acronym and separator-consistent conflict checks for
+  `isRtoConfirmedToken()`, opt-out negative events (`optOutFailed`,
+  `opt-out.failed`, `opt_out:denied`, `rtoConfirmed`, `RTOConfirmed`,
+  `rto.cancelled`, `rto/completed`), and PIN serviceability contradictions
+  (`notServiceable`, `not.serviceable`, `not-serviceable`, `NOT  SERVICEABLE`,
+  `not_serviceable`, `nonServiceable`, `non-serviceable`, and `SERVICEABLE`
+  against `serviceable: false`).
+- `inspectPaymentLinkFields()` distinguishes absent optional link fields from
+  explicitly inactive, invalid or contradictory link fields across root, `data`,
+  `result` and `shipment` envelopes in both receipt and read-back.
+- Coherent already-applied baselines (`prepaid_pending`, `payment_link_sent`
+  with matching `prepaid`/`prepaid_pending` mode and no contradictory link
+  evidence; `opted_out`/`opt_out`/`suppressed` with `opted_out: true` and no
+  conflicting alias) block duplicate POSTs as `blocked/review` without claiming
+  the current action succeeded or settled; already-suppressed baselines record
+  `action_already_suppressed`. Status-only or contradictory baselines remain
+  `ineligible` with zero POSTs.
+- Keyed address receipts with HTTP `202` are rejected universally in both
+  `describeAddressReceipt()` and `createAddressClient.resolve()` (updating the
+  prior Commit 11 test expectation). POST bodies carrying incompatible
+  cross-action statuses (`rto_confirmed`, `rtoConfirmed`, `RTOConfirmed`,
+  `rto.cancelled`, `prepaid_pending`, `payment_link_sent`, `opted_out`,
+  `suppressed`) across envelopes or sibling `address_update` rows cannot be
+  overridden by keyed read-back.
+- `server/address-turn.ts` reuses `deliveryRateLimited()` so redirected HTTP
+  `429` responses emit `action_dispatch_deferred` rather than
+  `action_quota_deferred`.
+- `scripts/eval-verify-actions.ts` mirrors acronym splitting independently in
+  `countNormalizedEvent()` so `RTOConfirmed` counts accurately without relying
+  on the runtime settlement verdict.
+
+These Commit 15E corrections are locally verified on synthetic fixtures and
+isolated PostgreSQL only; they have **not** yet received live sandbox
+verification. The 25 December 2026 live sandbox evidence recorded above
+predates Commit 15E.
+
+### Commit 15F · Final safety hardening, verifier separation and STOP observability
+
+Building on Commit 15E without altering migrations `001`–`010`, evaluator HTTP
+contracts or customer-level STOP policy:
+
+- **Provider evidence hardening (`server/tms/envelope.ts`,
+  `server/tms/sandbox-delivery.ts`, `server/tms/address.ts`):** Added bounded
+  conflict-only punctuation/camelCase/acronym splitting
+  (`splitConflictTokenParts()`, leaving `normalizeContractToken()` and
+  `splitContractTokenParts()` strict so positive matchers never widen).
+  Opt-out timeline validation rejects explicit failure, reversal,
+  resubscription and incompatible lifecycle events (including
+  `opt_out_failed!`, `RTO_NOT_CONFIRMED`, `rtoInitiated`, `reSubscribed`) while
+  preserving legitimate unknown non-contradictory metadata (such as
+  `do_not_contact` and `un_subscribed`). Present `payment_link_sent` fields must
+  be actual booleans agreeing across supported envelopes, settlement and
+  already-applied baselines. PIN serviceability conflict checks reject
+  `un_serviceable` and equivalent negative forms against `serviceable: true`
+  in both `status` and `outcome`.
+- **Verification-only credential separation (`scripts/eval-verify-actions.ts`,
+  `scripts/eval-verify-cli.ts`, `scripts/eval-verify-local.ts`):** Live
+  `--case=opt-out` requires a valid server-side `EVAL_VERIFY_OPTOUT_TMS_API_KEY`
+  distinct from both `TMS_API_KEY` and `EVAL_VERIFY_SECOND_TMS_API_KEY`, fails
+  before fixture creation or network traffic when missing or conflicting, never
+  falls back to `TMS_API_KEY`, and never accepts keys as CLI arguments.
+  Synthetic verification generates isolated ephemeral credentials and requires
+  no real keys. Public evaluator routes continue using the request-supplied
+  `tms_api_key`.
+- **Post-commit suppressed-start diagnostic
+  (`server/persistence/conversations.ts`, `server/conversation.ts`):** Only
+  after a committed suppression outcome blocks conversation start does the
+  evaluator emit `{"evaluator":"start","result":"customer_suppressed"}` while
+  returning unchanged HTTP 404 `{"error":"missing"}`. Unknown AWBs, auth
+  failures, missing identity, ordinary closed conversations, provider failures
+  and rolled-back transactions do not emit it.
+- **Read-only uncertain opt-out inspector (`scripts/tms-optout-inspect.ts`,
+  `server/tms/sandbox-delivery.ts`):** Operator-only CLI defaults to local
+  read-only database inspection scoped to the tenant derived from
+  `TMS_API_KEY`. Explicit `--sandbox-get` performs bounded single-attempt GETs
+  at the fixed sandbox origin with validated AWB binding, shared quota
+  coordination, timeouts and redirect rejection. It never issues POSTs, retries
+  uncertain writes, modifies business state or settles actions from
+  `opted_out: true` alone (`causation_proven: false` always).
+
+Both Commit 15E and Commit 15F are locally verified on synthetic fixtures and
+disposable PostgreSQL 17 only; fresh live sandbox verification remains pending.
+The 25 December 2026 live sandbox evidence recorded above is historical
+evidence prior to Commits 15E–15F.
+
+Development assistance came from ChatGPT, OpenAI Codex and Google Antigravity
+as the three primary assistants, with supplementary static review and
+documentation assistance from GitHub Copilot on 25 December 2026 (Copilot did
+not execute tests or network calls). Operator-run live sandbox and Gemini checks
+were executed separately by the operator. Runtime Gemini is an optional
+server-side scheduling clarification feature using allowlisted categories only,
+not an implementation assistant or autonomous mutation authority.

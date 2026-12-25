@@ -1,5 +1,7 @@
 import { z } from 'zod'
 import { addressStatusCategory } from './address.ts'
+import { collectEnvelopeRows, hasErrorValue, hasInvalidReturnBoolean, matchEnvelopeAwb, ownField,
+  returnStatusCategory, returnStatusFields } from './envelope.ts'
 import type { ReattemptWire } from './read-json.ts'
 import { addressDispatchMarginMs, sharedTmsReliability, type MutationResult, type OperationOptions,
   type ReliableReadResult, type SandboxReliability } from './reliability.ts'
@@ -38,7 +40,6 @@ export function deliveryWire(kind: DeliveryAction, awb: string, idempotencyKey: 
 
 const fields = ['awb', 'status', 'outcome', 'ok', 'success', 'accepted', 'pending', 'error', 'errors',
   'idempotency_key', 'payment_mode', 'timeline', 'data', 'result', 'shipment'] as const
-const envelopes = ['data', 'result', 'shipment'] as const
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
@@ -53,35 +54,27 @@ function typeOf(value: unknown) {
 // Fixed field names only. Raw values and unknown keys never leave this adapter.
 export function describeDeliveryResponse(body: unknown, awb: string, key?: string) {
   const top = record(body)
-  const nested: { path: string; body: Record<string, unknown> }[] = []
-  for (const name of envelopes) {
-    const child = record(top?.[name])
-    if (!child) continue
-    nested.push({ path: name, body: child })
-    for (const nameInChild of envelopes) {
-      const entry = record(child[nameInChild])
-      if (entry) nested.push({ path: name + '.' + nameInChild, body: entry })
-    }
-  }
-  const rows = [...(top ? [top] : []), ...nested.map(entry => entry.body)]
-  const identities = rows.flatMap(row => Object.hasOwn(row, 'awb') ? [row.awb] : [])
+  const allRows = collectEnvelopeRows(body)
+  const nested = allRows.filter(entry => entry.path !== 'root').map(entry => ({ path: entry.path, body: entry.row }))
+  const rows = allRows.map(entry => entry.row)
   const keys = rows.flatMap(row => Object.hasOwn(row, 'idempotency_key') ? [row.idempotency_key] : [])
   const status = (value: unknown) => typeof value === 'string' && /^address[ _-]updated$/iu.test(value.trim()) ?
     'unrecognized' : addressStatusCategory(value)
   const statuses = rows.flatMap(row => [status(row.status), status(row.outcome)])
-  const error = (value: unknown) => Array.isArray(value) ? value.length > 0 :
-    value !== undefined && value !== null && value !== false && value !== ''
-  const negative = statuses.includes('negative') || rows.some(row =>
-    [row.ok, row.success, row.accepted].includes(false) || error(row.error) || error(row.errors))
-  const pending = statuses.includes('pending') || rows.some(row => row.pending === true)
+  const returnCategories = rows.flatMap(row => returnStatusFields.flatMap(field =>
+    Object.hasOwn(row, field) ? [returnStatusCategory(ownField(row, field))] : []))
+  const negative = statuses.includes('negative') || returnCategories.includes('negative') || rows.some(row =>
+    [row.ok, row.success, row.accepted].includes(false) || hasErrorValue(row.error) || hasErrorValue(row.errors))
+  const pending = statuses.includes('pending') || returnCategories.includes('pending') || rows.some(row => row.pending === true)
   const conflicting = statuses.some(category => ['unrecognized', 'invalid_type', 'empty'].includes(category)) ||
+    returnCategories.includes('active_or_unknown') || hasInvalidReturnBoolean(allRows) ||
     rows.some(row => [row.ok, row.success, row.accepted].some(value => value !== undefined && typeof value !== 'boolean') ||
       (row.pending !== undefined && typeof row.pending !== 'boolean'))
   const modes = rows.flatMap(row => Object.hasOwn(row, 'payment_mode') ? [row.payment_mode] : [])
   const modeCategories = new Set(modes.map(value => typeof value !== 'string' ? 'invalid' :
     value.trim().toLowerCase() === 'prepaid' ? 'prepaid' : value.trim().toLowerCase() === 'cod' ? 'cod' : 'other_string'))
   return {
-    awb_matches: identities.length ? identities.every(value => value === awb) : null,
+    awb_matches: matchEnvelopeAwb(allRows, awb),
     key_matches: keys.length && key !== undefined ? keys.every(value => value === key) : null,
     status: status(top?.status), outcome: status(top?.outcome),
     explicit_rejection: negative, pending, conflicting,
@@ -100,11 +93,17 @@ export function describeDeliveryResponse(body: unknown, awb: string, key?: strin
   }
 }
 
+export type DeliveryEvidenceSource = 'keyed_receipt' | 'keyed_readback' | 'sync_corroborated'
+export type BaselineEligibility = 'eligible' | 'already_applied' | 'ineligible'
+
 // The caller must supply semantics backed by the provider contract. The default
-// sandbox has documented request bodies but no verified completion semantics.
+// client has no verified completion semantics and fails closed to unconfirmed.
 export interface DeliveryEvidence {
   state?: (kind: DeliveryAction, shipment: unknown) => boolean | undefined
   receipt?: (kind: DeliveryAction, response: unknown, wire: ReattemptWire) => boolean
+  baseline?: (kind: DeliveryAction, shipment: unknown, awb: string) => BaselineEligibility
+  verify?: (kind: DeliveryAction, wire: ReattemptWire, result: MutationResult,
+    before: ReliableReadResult, after: ReliableReadResult) => DeliveryEvidenceSource | null
 }
 
 export function classifyDelivery(kind: DeliveryAction, wire: ReattemptWire, result: MutationResult,
@@ -115,19 +114,33 @@ export function classifyDelivery(kind: DeliveryAction, wire: ReattemptWire, resu
   const readBack = describeDeliveryResponse(after.kind === 'ok' ? after.body : null, wire.awb)
   const rejected = result.kind === 'http_failure' && !result.redirected && [400, 422].includes(result.status)
   const status = result.status ?? 0
-  const contradictory = receipt.awb_matches === false || receipt.key_matches === false || receipt.conflicting
+  const hasProviderVerifier = typeof evidence.verify === 'function'
+  const contradictory = receipt.awb_matches === false || receipt.key_matches === false ||
+    (!hasProviderVerifier && receipt.conflicting)
   const signalRejection = result.kind === 'ok' && receipt.awb_matches === true && receipt.explicit_rejection &&
-    !receipt.pending && !receipt.positive && !contradictory
+    !receipt.pending && !receipt.positive && !receipt.conflicting && !contradictory
   let classification: 'confirmed' | 'rejected' | 'unconfirmed' = 'unconfirmed'
+  let evidence_source: DeliveryEvidenceSource | null = null
   if (rejected || signalRejection) classification = 'rejected'
   else if (result.kind === 'ok' && status !== 202 && !receipt.explicit_rejection && !receipt.pending && !contradictory) {
-    if (receipt.awb_matches === true && evidence.receipt?.(kind, result.body, wire)) classification = 'confirmed'
-    else if (before.kind === 'ok' && after.kind === 'ok' && baseline.awb_matches === true && readBack.awb_matches === true &&
+    if (hasProviderVerifier) {
+      const verified = status === 200 ? evidence.verify!(kind, wire, result, before, after) : null
+      if (verified) {
+        classification = 'confirmed'
+        evidence_source = verified
+      }
+    } else if (receipt.awb_matches === true && evidence.receipt?.(kind, result.body, wire)) {
+      classification = 'confirmed'
+      evidence_source = receipt.key_matches === true ? 'keyed_receipt' : 'sync_corroborated'
+    } else if (before.kind === 'ok' && after.kind === 'ok' && baseline.awb_matches === true && readBack.awb_matches === true &&
       !baseline.explicit_rejection && !baseline.pending && !baseline.conflicting &&
       !readBack.explicit_rejection && !readBack.pending && !readBack.conflicting &&
-      evidence.state?.(kind, before.body) === false && evidence.state(kind, after.body) === true) classification = 'confirmed'
+      evidence.state?.(kind, before.body) === false && evidence.state(kind, after.body) === true) {
+      classification = 'confirmed'
+      evidence_source = readBack.key_matches === true ? 'keyed_readback' : 'sync_corroborated'
+    }
   }
-  return { classification, receipt, before: baseline, after: readBack,
+  return { classification, evidence_source, receipt, before: baseline, after: readBack,
     observable_state_change: kind === 'prepaid' && baseline.awb_matches === true && readBack.awb_matches === true &&
       baseline.prepaid_matches !== null && readBack.prepaid_matches !== null ?
       baseline.prepaid_matches !== readBack.prepaid_matches : null }

@@ -86,12 +86,9 @@ confirmation, correction and suppression rules.
 Migration 007 replaces the live reason predicates in `guard_action` and
 `reattempt_authorized`. Widening only one function would accept an action at one
 stage and reject it at another. The version-1 payload, history, replay proof
-and other guards are preserved. Offline tests assert exact predicate parity and
-exercise localized phrases.
-The COD competing-action check runs in application code under the tenant lock.
-It prevents confirmation while a non-opt-out action on the same NDR is pending,
-processing, uncertain or blocked. The isolated PostgreSQL 17 test
-`eval_cod_competing_action` verified all four denials and retained the presentation.
+and other guards are preserved. The COD competing-action check runs in
+application code under the tenant lock, blocking confirmation while a
+non-opt-out action on the same NDR is pending, processing, uncertain or blocked.
 
 ### Commit 11 · Exact address claims and receipts
 
@@ -104,34 +101,23 @@ a lost reply only with exact action evidence. This trades automatic retries
 for operator review when evidence is missing.
 
 Split draft and confirmation processing around the PIN GET. Extra transactions
-let STOP and corrections proceed during lookup. The isolated PostgreSQL tests
-`address_pin_correction`, `address_delayed_stop`, `address_edit_race` and
-`address_exact_claim` passed.
+let STOP and corrections proceed during lookup.
 
-Operator-run live read-only PIN discovery on 24 December 2026 confirmed that
-responses returned HTTP 200 with a matching string `pincode`, boolean
-`serviceable` and one additional field (`extra_field_count: 1`), including
-serviceable candidate `600010` (Chennai). Rejecting all unknown provider
-fields prevented PIN validation, so runtime and probe now share
-`decodePinResponse()` in `server/tms/address.ts`, using `z.object()` to strip
-harmless unknown metadata while still requiring exact string/boolean types and
-failing closed on missing, mismatched, wrapped or contradictory/error responses.
+Operator-run live read-only PIN discovery on 24 December 2026 returned HTTP 200
+with a matching string `pincode`, boolean `serviceable` and one harmless extra
+field (`extra_field_count: 1`). Rejecting all unknown provider fields blocked
+PIN validation, so runtime and probe share `decodePinResponse()` in
+`server/tms/address.ts`, using `z.object()` to strip unknown metadata while
+requiring exact string/boolean types and failing closed on missing, mismatched,
+wrapped or contradictory/error responses.
 
-Two operator-run synthetic address probes observed the expected AWB and
-address in independent shipment GETs after HTTP 200 POST responses. Both reported
-`shipment_matches: true`, `receipt_correlated: false` and `ok: false`.
-The second identified an unrecognized POST status and no keyed update in the
-shipment response. A matching after-state can predate the write. Until the
-provider documents a completion signal or supplies mutation-specific evidence,
-the evaluator injects only the verified PIN reader. Its checked preview
-offers no write and confirmation creates no action without a writer.
-
-Runtime and probe share receipt and snapshot validation. Synthetic write-back
-accepts a keyed confirmation or an explicit supported completion signal and
-independent matching read-back. HTTP 200 `accepted` remains pending. Unknown
-receipts and an observed matching state remain unconfirmed without replay.
-A future authenticated before-and-after comparison can help establish a
-state change. It cannot attribute that change when another writer can act.
+Runtime and probe share receipt and snapshot validation. Early unkeyed HTTP 200
+address responses could not be attributed by read-back alone, so Commit 11 kept
+the live writer gated behind `AddressEvidence` until Commit 14–15B established
+the verified baseline-plus-`address_updated` synchronous corroboration rule.
+HTTP 200 `accepted` remains pending, unknown receipts stay unconfirmed without
+replay, and unkeyed read-back alone cannot attribute a change when another
+writer could act.
 
 
 ### Commit 12 · Confirmed prepaid and return requests, remote opt-out
@@ -154,21 +140,15 @@ does not change. Only outstanding work without a dispatch marker can be sent
 after restart. Marked, inconclusive writes require reconciliation.
 
 
-#### Commit 12 acceptance corrections
+#### Dispatch window and opt-out recovery trade-offs
 
-Proposal expiry controls consumption. A separate 15-minute dispatch window
-starts at consumption. A marked request can settle under its original lease
-after proposal expiry. Required baseline failures defer before marking.
-Marked authentication and routing failures remain uncertain. The opt-out
-worker skips corrupt grants, gives each target its own deadline, and runs a
-separate recovery pass for expired marked actions.
-
-Only the operator ran the live probes. The prepaid and opt-out fixtures
-showed matching identity and one additional timeline row with no observed
-target state transition. The RTO probe stopped on a baseline HTTP 500 before
-dispatch. Keep the three receipt contracts unverified. Report the fixed
-payment-mode category, redirect flag and quota data in diagnostics, and skip
-read-back during upstream cooldown.
+Proposal expiry controls consumption, while a separate 15-minute dispatch window
+starts at consumption so an authorized in-flight request can settle after
+proposal expiry. Required baseline failures defer before marking; marked
+authentication and routing failures remain uncertain rather than replaying. The
+opt-out worker skips corrupt grants, gives each target its own deadline and runs
+a separate recovery pass for expired marked actions. Diagnostics report fixed
+payment-mode, redirect and quota categories and skip read-back during cooldown.
 
 ### Commit 13 · Allowlisted Gemini scheduling clarification
 
@@ -187,9 +167,9 @@ deterministic processing with the new date.
 
 Keep admission limits, cooldown and counters in memory across tenants of one
 evaluator process. A 2.5-second cap, one attempt and no queue protect the
-existing turn budget. Replicas and restarts have independent limits. Live
-synthetic verification passed 2/2 cases (AQ.-style API key compatibility, max
-1359 ms, 237 total tokens); revisit coverage and provider coordination when
+existing turn budget. Replicas and restarts have independent limits. The
+AQ.-style API key allowlist accepts `[A-Za-z0-9._-]{16,256}` without relaxing
+header-injection checks. Revisit coverage and provider coordination when
 measured real-world traffic and accuracy justify changes.
 
 ### Commit 14 · Discovery stays outside settlement
@@ -211,16 +191,142 @@ appointment request. The address reason still has no scheduling authority.
 Bound an extreme Gemini `Retry-After` at the existing one-day admission
 horizon so optional inference can recover in a long-lived process.
 
-Operator-run synthetic sandbox probes under Node 24.24.0 (following
-independent AGY discovery review: GO FOR SYNTHETIC SANDBOX DISCOVERY) observed:
-address HTTP 200 with a 3-of-4 baseline (lacking `landmark`), matching
-four-field receipt and GET, `ndr` status, one new `address_updated` event,
-`observed_address_transition: true` and no matching request identifier;
-prepaid `cod` → `prepaid_pending` with one `payment_link_sent` event and
-payment-link fields (initiation observed, completion unverified); RTO HTTP 200
-baseline/mutation/read-back with status `ndr` → unrecognized and one
-unrecognized event (semantics unverified); opt-out `opted_out` `false` → `true`
-with one unrecognized event. All four probes returned `ok: false`. Keep the
-runtime address writer and delivery-evidence adapters gated and Phase 03 open
-until completion semantics (especially RTO) are finalized and evaluator
-write-back adapters are explicitly wired and verified.
+Operator sandbox discovery kept completion rules gated until each provider
+contract was observed: address `3-of-4 → 4-of-4` with `address_updated`,
+prepaid `cod → prepaid_pending` with `payment_link_sent`, opt-out
+`opted_out: false → true` and RTO `["rto", "confirmed"]` (Commit 15A).
+
+### Commit 15B · Standalone runtime adapters and migration 010
+
+Following Commit 15A (`scripts/phase3-rto-evidence.ts`) and the operator-run
+live RTO probe observing ordered normalized tokens `["rto", "confirmed"]`
+across receipt status, changed GET status (from `ndr`) and one new timeline
+event (baseline `delivery_failed`, no request ID, no conflict), implement
+provider-specific runtime completion rules in `server/tms/sandbox-delivery.ts`
+without importing `scripts/` diagnostics or expanding generic status lists
+with `ndr`. Keep `createDeliveryClient()` failing closed without an explicit
+adapter and wire `sandboxAddressEvidence` and `sandboxDeliveryEvidence` only
+in `server/eval.ts`.
+
+Add forward migration `db/010.sql` (preserving `001`–`009`) to persist
+`actions.evidence_source` (`keyed_receipt`, `keyed_readback`,
+`sync_corroborated`), `conversations.close_reason = 'payment_pending'` for
+prepaid payment-link initiation (distinct from paid shipments and rescued
+deliveries) and timeline events `payment_link_initiated`,
+`action_evidence_keyed`, `action_evidence_corroborated` and
+`action_already_suppressed`. Treat already-`opted_out: true` baselines as
+`already_applied` without forging `dispatch_started_at` or sending duplicate
+POSTs (preserving `db/003.sql` invariants). Treat `["rto", "confirmed"]` strictly
+as a confirmed return instruction, never physical return completion. Keep
+unkeyed synchronous corroboration scoped strictly to HTTP 200 receipt +
+verified baseline + independent HTTP 200 GET, never delayed restart recovery.
+Revisit when operator-run live evaluator runs or provider docs reveal keyed
+event IDs, payment settlement webhooks or physical RTO completion states.
+
+### Commit 15C · Shared envelope checks and staged RTO booleans
+
+Extract pure bounded validators into `server/tms/envelope.ts` to eliminate
+divergent root-only vs nested envelope checks across `address.ts`,
+`delivery-actions.ts` and `sandbox-delivery.ts` without introducing circular
+imports or diagnostic-script dependencies. Gate `opt_out` dispatch under
+`transport.evidence.baseline` on a positively eligible baseline, using
+`block_reason = 'review'` for permanent conflicts and non-transient auth/HTTP
+failures so worker retries never spin indefinitely while preserving transient
+deferral and `Retry-After` recovery. Keep `!transport.evidence.baseline`
+compatible with the existing Commit 12 `delivery_stop_provider_rejection`
+contract test (`baseline: 'mismatch'` with `{ state, receipt }` only) while
+still blocking non-transient baseline HTTP errors and explicit rejections.
+Separate initiation booleans from physical completion booleans so staged
+`{ status: 'rto_confirmed', rto_initiated: true, rto_completed: false }`
+responses confirm as return instructions rather than failing closed, without
+ever claiming physical return completion. Require valid comparable timelines
+and per-event validation (including event-level `idempotency_key` matching)
+on opt-out verification so missing or malformed timelines cannot conceal
+contradictory events.
+
+### Commit 15D.1 · Normalize domestic mobile format at the Indian TMS boundary
+
+The operator diagnostic showed that the trusted TMS sends domestic Indian
+mobile strings. Qualify only exact ten-digit ASCII strings starting with 6–9
+from its `customer.phone` field before the existing `+91` validator and tenant
+digest. Evaluator lookup and ingestion share this boundary. The same number
+keeps its existing reference and suppression across representations. The
+generic validator still requires the explicit country code and rejects
+placeholders. Phone text supplied in chat and unverified provider fields
+cannot establish an identity or authorize a mutation.
+
+### Commit 15D.2 · Diagnose unavailable PIN rechecks before dispatch
+
+The operator's address evaluator reached a presented proposal and then
+recorded `pin_unavailable` with zero actions. That event covers admission,
+transport and response validation failures. A synthetic HTTP 503 reproduced
+the timeline, but the original upstream result is unknown. Report the
+failure at the PIN reader while it still has the category and HTTP status.
+Keep the existing single attempt per check and require fresh confirmation
+after an outage. Reusing the preview result could authorize an address
+whose serviceability has changed.
+
+### Commit 15D.3 · Bound runtime PIN retries and reject conflicting serviceability
+
+Synthetic tests reproduced a single failed GET ending a check even when
+the next response would succeed. Runtime PIN checks now opt into the shared
+reader's three-attempt limit for transient failures. HTTP 429 stops the
+check and shares the cooldown. The default stays at one attempt to keep
+discovery within six GETs. A fresh confirmation is still required after
+exhaustion. Mutation retries are outside this policy.
+
+The decoder previously accepted a positive boolean alongside an explicit
+unserviceable status. Compare both status fields against the boolean using
+exact serviceability tokens, including the equivalent English spelling
+“non-serviceable”. A generic successful lookup can report a coherent
+negative result. These synthetic reproductions leave the original live
+failure cause unresolved.
+
+### Commit 15E · Keep positive token normalization strict and reject HTTP 202 address receipts
+
+Add `splitContractTokenParts()` in `server/tms/envelope.ts` for exact
+camelCase/acronym and separator-consistent conflict checks (opt-out negative
+events, `isRtoConfirmedToken()`, PIN serviceability contradictions and
+incompatible address POST statuses) while leaving `normalizeContractToken()`
+restricted to `[\s_-]+`. Widening `normalizeContractToken()` globally would
+risk turning punctuation-separated or camelCase variants into recognized
+positive status or mode tokens.
+
+Reject HTTP `202` universally as independent address completion evidence in
+both `describeAddressReceipt()` and `createAddressClient.resolve()`, matching
+`delivery-actions.ts` and updating the historical Commit 11 test expectation
+from `[202, 'confirmed']` to `[202, 'unconfirmed']`. HTTP `202` means accepted
+for processing, not completed.
+
+Permit coherent already-applied baselines (`prepaid_pending`,
+`payment_link_sent` with `prepaid`/`prepaid_pending` mode and absent optional
+link fields; `opted_out`/`opt_out`/`suppressed` with `opted_out: true` and no
+conflicting alias) solely to block duplicate POSTs (`blocked/review`), never to
+claim the current action caused a link delivery, settlement or suppression.
+Contradictory `payment_link_sent: false`, inactive, invalid or conflicting
+link fields remain `ineligible` with zero POSTs. Keep Commit 15F (post-STOP
+verification fixture isolation) separate.
+
+### Commit 15F · Dedicated opt-out verifier key, suppressed-start diagnostic and read-only inspector
+
+Keep customer-wide STOP suppression unchanged in production and isolate
+repeatable live opt-out verification strictly in verification tooling via
+`EVAL_VERIFY_OPTOUT_TMS_API_KEY` (distinct from `TMS_API_KEY` and
+`EVAL_VERIFY_SECOND_TMS_API_KEY`, server-side only, failing closed before
+fixture creation). Do not add phone overrides to fixture creation or auto-create
+sandbox tenants.
+
+Emit `{"evaluator":"start","result":"customer_suppressed"}` strictly after a
+committed suppression outcome while keeping HTTP 404 `{"error":"missing"}`
+unchanged, avoiding transaction-internal logging that could mislead on
+rollback. Add `scripts/tms-optout-inspect.ts` as a read-only operator CLI
+(local by default; explicit `--sandbox-get` for bounded fixed-origin GETs) that
+distinguishes observed remote suppression from proof of historical causation
+without settling uncertain actions.
+
+Use a dedicated conflict-only tokenizer (`splitConflictTokenParts()`) in
+`server/tms/envelope.ts` to catch punctuated opt-out failures and PIN
+contradictions without widening positive matchers, require actual booleans for
+present `payment_link_sent`, and reject `un_serviceable` against
+`serviceable: true`. Revisit once fresh authorized tenants run live
+post-15F acceptance.

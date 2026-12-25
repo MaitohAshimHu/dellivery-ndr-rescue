@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { parseOptions, verifyEvaluator } from '../scripts/eval-verify.ts'
 import type { Booking, FixtureProvider } from '../scripts/eval-verify.ts'
+import { selectActionCredentials, verifyActionEvaluator, type ActionFixtureProvider } from '../scripts/eval-verify-actions.ts'
 
 const credentials = { primary: 'SYNTHETIC_FIRST_CREDENTIAL', secondary: 'SYNTHETIC_SECOND_CREDENTIAL' }
 const fixtureAwb = 'SYNTHETIC-SHIPMENT'
@@ -105,8 +106,91 @@ describe('operator checks', () => {
 
   it('accepts no AWB argument or custom origin in synthetic mode', () => {
     expect(parseOptions(['--allow-write', '--awb=anything'])).toBeNull()
+    expect(parseOptions(['--allow-write', '--optout-key=secret'])).toBeNull()
+    expect(parseOptions(['--allow-write', '--api-key=secret'])).toBeNull()
+    expect(parseOptions(['--allow-write', '--tms-api-key=secret'])).toBeNull()
     expect(parseOptions(['--synthetic', '--origin=http://127.0.0.1:3000'])).toBeNull()
     expect(parseOptions(['--allow-write', '--allow-write'])).toBeNull()
+  })
+
+  it('requires a dedicated distinct opt-out credential for live opt-out verification with zero traffic on error', async () => {
+    const optOut = 'SYNTHETIC_OPTOUT_CREDENTIAL'
+    const provider: ActionFixtureProvider = {
+      create: vi.fn(async () => fixtureAwb),
+      lookup: vi.fn<ActionFixtureProvider['lookup']>(async (key, awb) => ({
+        kind: 'found', ndr: { awb, ndrId: 'SYNTHETIC-NDR', brand: 'synthetic', status: 'open',
+          reasonCode: 'CUSTOMER_NOT_REACHABLE', attemptedAt: '2026-12-27T09:00:00Z', preferredLanguage: 'en' },
+      })),
+      snapshot: vi.fn<ActionFixtureProvider['snapshot']>(async (_kind, _key, _awb) => ({
+        awb_matches: true, http_status: 200, state_category: 'eligible', timeline_count: 0, matching_event_count: null, opted_out_value: false,
+      })),
+    }
+    const request = vi.fn<typeof fetch>()
+    const badConfigs = [
+      { primary: credentials.primary, secondary: credentials.secondary },
+      { primary: credentials.primary, secondary: credentials.secondary, optOut: '' },
+      { primary: credentials.primary, secondary: credentials.secondary, optOut: 'bad key' },
+      { primary: credentials.primary, secondary: credentials.secondary, optOut: 'key\nval' },
+      { primary: credentials.primary, secondary: credentials.secondary, optOut: credentials.primary },
+      { primary: credentials.primary, secondary: credentials.secondary, optOut: credentials.secondary },
+      { primary: credentials.primary, optOut },
+      { primary: credentials.primary, secondary: 'bad key', optOut },
+    ]
+    for (const creds of badConfigs) {
+      expect(selectActionCredentials('opt-out', creds, { isolation: true })).toBeNull()
+      const res = await verifyActionEvaluator('opt-out', { allowWrite: true, isolation: true }, creds, { provider, request })
+      expect(res).toEqual({ ok: false, failure: 'configuration_missing' })
+      expect(JSON.stringify(res)).not.toContain('SYNTHETIC_')
+    }
+    // Even without --check-isolation, equality with TMS_API_KEY or secondary is rejected.
+    expect(selectActionCredentials('opt-out', { primary: credentials.primary, optOut: credentials.primary }, {})).toBeNull()
+    expect(selectActionCredentials('opt-out', { secondary: credentials.secondary, optOut: credentials.secondary }, {})).toBeNull()
+    expect(provider.create).not.toHaveBeenCalled()
+    expect(request).not.toHaveBeenCalled()
+
+    // Other cases keep using primary/secondary without needing optOut.
+    expect(selectActionCredentials('address', credentials, { isolation: true })).toEqual(credentials)
+    expect(selectActionCredentials('prepaid', credentials, { isolation: true })).toEqual(credentials)
+    expect(selectActionCredentials('rto', credentials, { isolation: true })).toEqual(credentials)
+
+    // Valid dedicated opt-out credential preserves secondary for tenant isolation.
+    expect(selectActionCredentials('opt-out', { ...credentials, optOut }, { isolation: true }))
+      .toEqual({ primary: optOut, secondary: credentials.secondary })
+    const startKeys: string[] = []
+    const okProvider: ActionFixtureProvider = {
+      create: vi.fn(async (key: string) => key === optOut ? fixtureAwb : 'SYNTHETIC-OTHER-SHIPMENT'),
+      lookup: vi.fn<ActionFixtureProvider['lookup']>(async (key, awb) =>
+        (key === optOut && awb === fixtureAwb) || (key === credentials.secondary && awb === 'SYNTHETIC-OTHER-SHIPMENT')
+          ? { kind: 'found', ndr: { awb, ndrId: awb, brand: 'synthetic', status: 'open',
+            reasonCode: 'CUSTOMER_NOT_REACHABLE', attemptedAt: '2026-12-27T09:00:00Z', preferredLanguage: 'en' } }
+          : { kind: 'not_found' }),
+      snapshot: vi.fn<ActionFixtureProvider['snapshot']>(async () => ({
+        awb_matches: true, http_status: 200, state_category: 'eligible', timeline_count: 0, matching_event_count: null, opted_out_value: false,
+      })),
+    }
+    const okRequest = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input))
+      const data = JSON.parse(String(init?.body))
+      if (url.pathname === '/api/eval/conversations') {
+        startKeys.push(data.tms_api_key)
+        if ((data.awb === fixtureAwb && data.tms_api_key !== optOut) ||
+          (data.awb === 'SYNTHETIC-OTHER-SHIPMENT' && data.tms_api_key !== credentials.secondary))
+          return new Response(null, { status: 404 })
+        return Response.json({ conversation_id: data.awb === fixtureAwb ? id : 'B'.repeat(43), messages: [] })
+      }
+      if (data.text === 'Stop messaging me') {
+        vi.mocked(okProvider.snapshot).mockResolvedValue({
+          awb_matches: true, http_status: 200, state_category: 'already_applied', timeline_count: 1, matching_event_count: null, opted_out_value: true,
+        })
+        return Response.json({ messages: [] })
+      }
+      return new Response(null, { status: 404 })
+    })
+    const okResult = await verifyActionEvaluator('opt-out', { allowWrite: true, isolation: true },
+      { ...credentials, optOut }, { provider: okProvider, request: okRequest })
+    expect(okResult).toMatchObject({ ok: true, case: 'opt-out', tenant_isolation_verified: true })
+    expect(startKeys).toEqual([optOut, credentials.secondary, optOut, credentials.secondary])
+    expect(JSON.stringify(okResult)).not.toContain('SYNTHETIC_')
   })
 
   it('stops before start when the created fixture has the wrong reason', async () => {

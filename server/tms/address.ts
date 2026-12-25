@@ -1,10 +1,15 @@
 import { z } from 'zod'
 import { fields, pin } from '../address.ts'
 import { remainingMs, type DatabaseBudget } from '../db.ts'
-import type { MutationResult, SandboxReliability } from './reliability.ts'
+import type { MutationResult, ReliableReadResult, SandboxReliability } from './reliability.ts'
 import type { ReattemptWire } from './read-json.ts'
+import type { DeliveryEvidenceSource } from './delivery-actions.ts'
+import type { AddressEvidence } from './sandbox-delivery.ts'
 import { isValidShipmentAwb } from './request-values.ts'
 import { sandboxEnum } from './sandbox.ts'
+import { collectEnvelopeRows, envelopeKeyStatus, hasAnyReturnBooleanTrue, hasErrorValue,
+  hasInvalidReturnBoolean, matchEnvelopeAwb, returnStatusesInert, splitConflictTokenParts, splitContractTokenParts,
+  validateEnvelopeAddresses, type EnvelopeRow } from './envelope.ts'
 
 const shipment = z.string().refine(isValidShipmentAwb)
 const bodySchema = z.strictObject({ line1: fields.shape.line, landmark: fields.shape.landmark,
@@ -34,12 +39,25 @@ const positiveAddressStatuses = new Set([
   'ok', 'success', 'succeeded', 'applied', 'updated', 'confirmed', 'address_updated',
 ])
 const negativePinStatuses = new Set([...negativeStatuses, ...pendingStatuses])
+const unserviceableStatuses = new Set(['unserviceable', 'un_serviceable', 'not_serviceable', 'non_serviceable', 'nonserviceable'])
+const incompatibleAddressPostStatuses = new Set([
+  'rto_confirmed', 'rto_cancelled', 'rto_canceled', 'rto_failed', 'rto_rejected', 'rto_completed', 'rto_initiated', 'rto_pending',
+  'return_confirmed', 'return_cancelled', 'return_canceled', 'return_failed', 'return_rejected', 'return_completed',
+  'return_initiated', 'return_pending', 'returned_to_origin',
+  'prepaid_pending', 'payment_link_sent', 'opted_out', 'opt_out', 'suppressed',
+])
 const receiptFields = new Set(['awb', 'address', 'status', 'outcome', 'updated', 'idempotency_key'])
 const shipmentFields = new Set(['awb', 'address', 'status', 'outcome', 'updated', 'idempotency_key', 'address_update'])
 const receiptBase = z.object({ awb: shipment, address: bodySchema })
 const keyedReceipt = receiptBase.extend({ updated: z.literal(true), idempotency_key: z.uuid() })
 const shipmentEnvelope = z.object({ awb: shipment, address: bodySchema })
 export type PinResult = 'serviceable' | 'unserviceable' | 'unavailable'
+type PinResponseFailure = 'invalid_response' | 'invalid_pincode' | 'invalid_serviceability' |
+  'pincode_mismatch' | 'conflicting_response'
+type PinFailure = PinResponseFailure | Exclude<ReliableReadResult['kind'], 'ok'> |
+  'deadline_reserve' | 'local_rate_limit' | 'upstream_cooldown'
+type PinReporter = (stage: 'address_pin_proposal' | 'address_pin_confirmation', reason: PinFailure,
+  status: number | undefined, details: { request_started: boolean; retry_after_present?: boolean; cooldown_failed?: boolean }) => void
 export type AddressStatusCategory = 'missing' | 'invalid_type' | 'empty' | 'positive' | 'negative' | 'pending' | 'unrecognized'
 export type AddressReceiptKind = 'keyed_confirmed' | 'observed_positive' | 'unconfirmed'
 type Outcome = 'confirmed' | 'rejected' | 'unconfirmed' | 'deferred'
@@ -66,10 +84,6 @@ function matchesBody(actual: z.infer<typeof bodySchema>, expected: z.infer<typeo
     actual.city === expected.city && actual.pincode === expected.pincode
 }
 
-function hasErrorValue(value: unknown) {
-  return Array.isArray(value) ? value.length > 0 : value !== undefined && value !== null && value !== false && value !== ''
-}
-
 export function addressStatusCategory(value: unknown): AddressStatusCategory {
   if (value === undefined) return 'missing'
   if (typeof value !== 'string') return 'invalid_type'
@@ -81,39 +95,70 @@ export function addressStatusCategory(value: unknown): AddressStatusCategory {
   return 'unrecognized'
 }
 
-function hasPinConflict(body: object) {
+function hasPinConflict(body: object, serviceable: boolean) {
   if (own(body, 'pending') === true) return true
   if (['ok', 'success', 'accepted', 'updated'].some(field => own(body, field) === false)) return true
   if (['error', 'errors'].some(field => hasErrorValue(own(body, field)))) return true
   return ['status', 'outcome'].some(field => {
-    const status = sandboxEnum(own(body, field))
-    return status !== undefined && negativePinStatuses.has(status)
+    const parts = splitConflictTokenParts(own(body, field))
+    const status = parts ? parts.join('_') : sandboxEnum(own(body, field))?.replace(/[\s_]+/gu, '_')
+    if (!status) return false
+    if (negativePinStatuses.has(status)) return true
+    // A successful lookup can still report an unserviceable destination.
+    return serviceable ? unserviceableStatuses.has(status) : status === 'serviceable'
   })
 }
 
-function hasSignalConflict(body: object, rejectUnrecognizedStatus: boolean): boolean {
-  const pending = own(body, 'pending')
-  if (pending !== undefined && pending !== false) return true
-  if (['ok', 'success', 'accepted', 'updated'].some(field => {
-    const value = own(body, field)
-    return value !== undefined && value !== true
-  })) return true
-  if (['error', 'errors'].some(field => hasErrorValue(own(body, field)))) return true
-  if (['status', 'outcome'].some(field => {
-    const category = addressStatusCategory(own(body, field))
-    if (category === 'missing' || category === 'positive') return false
-    return rejectUnrecognizedStatus || category !== 'unrecognized'
-  })) return true
-  return ['data', 'result', 'address_update'].some(field => {
-    const nested = own(body, field)
-    return isObject(nested) && hasSignalConflict(nested, rejectUnrecognizedStatus)
-  })
+function hasIncompatibleAddressPostStatus(rows: EnvelopeRow[]): boolean {
+  return rows.some(({ row }) => ['status', 'outcome'].some(field => {
+    if (!Object.hasOwn(row, field)) return false
+    const parts = splitContractTokenParts(own(row, field))
+    return parts !== null && incompatibleAddressPostStatuses.has(parts.join('_'))
+  }))
 }
 
-function matchKey(body: object, expectedKey: string): boolean | null {
-  if (!Object.hasOwn(body, 'idempotency_key')) return null
-  const value = own(body, 'idempotency_key')
-  return typeof value === 'string' && z.uuid().safeParse(value).success && value === expectedKey
+function collectAddressRows(body: unknown): EnvelopeRow[] {
+  const rows = collectEnvelopeRows(body)
+  const extra: EnvelopeRow[] = []
+  for (const { path, row } of rows) {
+    const nested = own(row, 'address_update')
+    if (!isObject(nested)) continue
+    for (const entry of collectEnvelopeRows(nested)) {
+      extra.push({ path: `${path}.address_update.${entry.path}`, row: entry.row })
+    }
+  }
+  return [...rows, ...extra]
+}
+
+function hasSignalConflict(rows: EnvelopeRow[], rejectUnrecognizedStatus: boolean): boolean {
+  if (hasInvalidReturnBoolean(rows) || hasAnyReturnBooleanTrue(rows) || !returnStatusesInert(rows)) return true
+  for (const { row } of rows) {
+    const pending = own(row, 'pending')
+    if (pending !== undefined && pending !== false) return true
+    if (['ok', 'success', 'accepted', 'updated'].some(field => {
+      const value = own(row, field)
+      return value !== undefined && value !== true
+    })) return true
+    if (['error', 'errors'].some(field => hasErrorValue(own(row, field)))) return true
+    if (['status', 'outcome'].some(field => {
+      const category = addressStatusCategory(own(row, field))
+      if (category === 'missing' || category === 'positive') return false
+      return rejectUnrecognizedStatus || category !== 'unrecognized'
+    })) return true
+  }
+  return false
+}
+
+function matchKeyRows(rows: EnvelopeRow[], expectedKey: string): boolean | null {
+  const status = envelopeKeyStatus(rows, expectedKey, true)
+  return status === 'absent' ? null : status === 'match'
+}
+
+function matchAddressRows(rows: EnvelopeRow[], expected: z.infer<typeof bodySchema> | null): boolean | null {
+  return validateEnvelopeAddresses(rows, raw => {
+    const parsed = bodySchema.safeParse(raw)
+    return parsed.success && expected !== null && matchesBody(parsed.data, expected) ? parsed.data : null
+  }, matchesBody)
 }
 
 function matchUpdatedTrue(body: object): boolean | null {
@@ -127,28 +172,27 @@ function extraCount(body: object | null, allowed: Set<string>) {
 
 export function describeAddressReceipt(body: unknown, sent: ReattemptWire, httpStatus?: number) {
   const record = isObject(body) ? body : null
+  const rows = record ? collectAddressRows(record) : []
   const expected = parseExpectedBody(sent.body)
   const rawAddress = record ? own(record, 'address') : undefined
   const addressObj = isObject(rawAddress) ? rawAddress : null
-  const parsedAddress = bodySchema.safeParse(rawAddress)
-  const awbMatches = record && Object.hasOwn(record, 'awb') ? own(record, 'awb') === sent.awb : null
-  const addressMatches = rawAddress !== undefined
-    ? parsedAddress.success && expected !== null && matchesBody(parsedAddress.data, expected)
-    : null
+  const awbMatches = record ? matchEnvelopeAwb(rows, sent.awb) : null
+  const addressMatches = record ? matchAddressRows(rows, expected) : null
   const statusCategory = addressStatusCategory(record ? own(record, 'status') : undefined)
   const outcomeCategory = addressStatusCategory(record ? own(record, 'outcome') : undefined)
   const hasUpdatedTrue = record ? matchUpdatedTrue(record) : null
-  const idempotencyKeyMatches = record ? matchKey(record, sent.idempotencyKey) : null
-  const hasConflict = record ? hasSignalConflict(record, true) : false
+  const idempotencyKeyMatches = record ? matchKeyRows(rows, sent.idempotencyKey) : null
+  const hasConflict = record ? hasSignalConflict(rows, true) : false
   let receiptKind: AddressReceiptKind = 'unconfirmed'
-  if (record && expected && !hasConflict && awbMatches === true && addressMatches === true) {
+  if (record && expected && !hasConflict && awbMatches === true && addressMatches === true &&
+    idempotencyKeyMatches !== false) {
     const keyedOk = keyedReceipt.safeParse(record)
     if (keyedOk.success && keyedOk.data.idempotency_key === sent.idempotencyKey &&
-      (httpStatus === undefined || (httpStatus >= 200 && httpStatus < 300))) {
+      (httpStatus === undefined || httpStatus === 200 || httpStatus === 201)) {
       receiptKind = 'keyed_confirmed'
     } else if ((httpStatus === 200 || httpStatus === 201) &&
       (statusCategory === 'positive' || hasUpdatedTrue === true) &&
-      hasUpdatedTrue !== false && idempotencyKeyMatches !== false) {
+      hasUpdatedTrue !== false) {
       // Unkeyed positive responses never authorize confirmation without independent GET read-back.
       receiptKind = 'observed_positive'
     }
@@ -169,22 +213,21 @@ export function describeAddressReceipt(body: unknown, sent: ReattemptWire, httpS
 
 export function describeAddressShipment(body: unknown, sent: ReattemptWire) {
   const record = isObject(body) ? body : null
+  const rows = record ? collectAddressRows(record) : []
   const expected = parseExpectedBody(sent.body)
   const rawAddress = record ? own(record, 'address') : undefined
   const addressObj = isObject(rawAddress) ? rawAddress : null
   const parsedAddress = bodySchema.safeParse(rawAddress)
-  const awbMatches = record && Object.hasOwn(record, 'awb') ? own(record, 'awb') === sent.awb : null
-  const addressMatches = rawAddress !== undefined
-    ? parsedAddress.success && expected !== null && matchesBody(parsedAddress.data, expected)
-    : null
+  const awbMatches = record ? matchEnvelopeAwb(rows, sent.awb) : null
+  const addressMatches = record ? matchAddressRows(rows, expected) : null
   const statusCategory = addressStatusCategory(record ? own(record, 'status') : undefined)
   const outcomeCategory = addressStatusCategory(record ? own(record, 'outcome') : undefined)
   const hasUpdatedTrue = record ? matchUpdatedTrue(record) : null
-  const idempotencyKeyMatches = record ? matchKey(record, sent.idempotencyKey) : null
-  const hasConflict = record ? hasSignalConflict(record, false) : false
+  const idempotencyKeyMatches = record ? matchKeyRows(rows, sent.idempotencyKey) : null
+  const hasConflict = record ? hasSignalConflict(rows, false) : false
   const nestedUpdate = record ? own(record, 'address_update') : undefined
-  const keyedUpdateMatches = awbMatches === true && nestedUpdate !== undefined &&
-    describeAddressReceipt(nestedUpdate, sent).receipt_kind === 'keyed_confirmed'
+  const keyedUpdateMatches = awbMatches === true && !hasConflict && addressMatches !== false && idempotencyKeyMatches !== false &&
+    nestedUpdate !== undefined && describeAddressReceipt(nestedUpdate, sent).receipt_kind === 'keyed_confirmed'
   return {
     awb_matches: awbMatches,
     address_schema_matches: parsedAddress.success,
@@ -279,16 +322,29 @@ export function snapshotMatches(body: unknown, sent: ReattemptWire): boolean {
   if (!expected) return false
   const parsed = shipmentEnvelope.safeParse(body)
   if (!parsed.success || parsed.data.awb !== sent.awb || !matchesBody(parsed.data.address, expected)) return false
-  if (hasSignalConflict(body, false)) return false
-  if (matchKey(body, sent.idempotencyKey) === false || matchUpdatedTrue(body) === false) return false
+  const rows = collectAddressRows(body)
+  if (matchEnvelopeAwb(rows, sent.awb) !== true) return false
+  if (matchAddressRows(rows, expected) !== true) return false
+  if (hasSignalConflict(rows, false)) return false
+  if (matchKeyRows(rows, sent.idempotencyKey) === false || matchUpdatedTrue(body) === false) return false
   return true
 }
 
-export function decodePinResponse(body: unknown, candidate: string): PinResult {
-  if (!pin.safeParse(candidate).success || !isObject(body)) return 'unavailable'
+function inspectPinResponse(body: unknown, candidate: string):
+  { result: 'unavailable'; reason: PinResponseFailure } | { result: 'serviceable' | 'unserviceable' } {
+  if (!pin.safeParse(candidate).success || !isObject(body)) return { result: 'unavailable', reason: 'invalid_response' }
   const parsed = pinResponse.safeParse(body)
-  if (!parsed.success || parsed.data.pincode !== candidate || hasPinConflict(body)) return 'unavailable'
-  return parsed.data.serviceable ? 'serviceable' : 'unserviceable'
+  if (!parsed.success) {
+    const invalidPin = parsed.error.issues.some(issue => issue.path[0] === 'pincode')
+    return { result: 'unavailable', reason: invalidPin ? 'invalid_pincode' : 'invalid_serviceability' }
+  }
+  if (parsed.data.pincode !== candidate) return { result: 'unavailable', reason: 'pincode_mismatch' }
+  if (hasPinConflict(body, parsed.data.serviceable)) return { result: 'unavailable', reason: 'conflicting_response' }
+  return { result: parsed.data.serviceable ? 'serviceable' : 'unserviceable' }
+}
+
+export function decodePinResponse(body: unknown, candidate: string): PinResult {
+  return inspectPinResponse(body, candidate).result
 }
 
 export const addressFinalizationMs = 250
@@ -297,57 +353,132 @@ function options(budget: DatabaseBudget) {
   return { signal: budget.signal, deadlineMs: Math.min(budget.deadlineMs, Date.now() + remainingMs(budget)) - addressFinalizationMs }
 }
 
-export function createAddressPinClient(request: typeof fetch, transport: Pick<SandboxReliability, 'readPin'>) {
+export function createAddressPinClient(request: typeof fetch, transport: Pick<SandboxReliability, 'readPin'>,
+  report?: PinReporter) {
   return {
-    async check(key: string, candidate: string, budget: DatabaseBudget): Promise<PinResult> {
-      if (!pin.safeParse(candidate).success || remainingMs(budget) <= addressFinalizationMs) return 'unavailable'
-      const result = await transport.readPin(request, key, candidate, options(budget))
-      if (result.kind !== 'ok') return 'unavailable'
-      return decodePinResponse(result.body, candidate)
+    async check(key: string, candidate: string, budget: DatabaseBudget, confirming = false): Promise<PinResult> {
+      let requestStarted = false
+      function unavailable(reason: PinFailure, read?: ReliableReadResult): PinResult {
+        const status = read?.status
+        const http = status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined
+        report?.(confirming ? 'address_pin_confirmation' : 'address_pin_proposal', reason, http, {
+          request_started: requestStarted,
+          ...(read?.kind === 'http_failure' && http === 429 ? {
+            retry_after_present: read.retryAfterSeconds !== undefined, cooldown_failed: !!read.cooldownError,
+          } : {}),
+        })
+        return 'unavailable'
+      }
+      if (!pin.safeParse(candidate).success) return unavailable('invalid_input')
+      if (remainingMs(budget) <= addressFinalizationMs) return unavailable('deadline_reserve')
+      // A timeout can occur during quota admission or after fetch starts.
+      const read = await transport.readPin((url, init) => {
+        requestStarted = true
+        return request(url, init)
+      }, key, candidate, { ...options(budget), maxAttempts: 3 })
+      if (read.kind === 'rate_limit') {
+        if (read.rateLimitSource === 'local') return unavailable('local_rate_limit')
+        if (read.rateLimitSource === 'upstream') return unavailable('upstream_cooldown')
+      }
+      if (read.kind !== 'ok') return unavailable(read.kind, read)
+      const verdict = inspectPinResponse(read.body, candidate)
+      return verdict.result === 'unavailable' ? unavailable(verdict.reason, read) : verdict.result
     },
   }
 }
 
-export function createAddressClient(request: typeof fetch, transport: SandboxReliability) {
+export function createAddressClient(request: typeof fetch, transport: SandboxReliability,
+  config?: { evidence?: AddressEvidence; reportPin?: PinReporter }) {
+  const evidence = config?.evidence
   async function resolve(sent: ReattemptWire | null, result: MutationResult,
-    key: string, budget: DatabaseBudget, beforeRead?: () => Promise<boolean>): Promise<Outcome> {
+    key: string, budget: DatabaseBudget, beforeRead?: () => Promise<boolean>, baseline?: unknown,
+    onEvidence?: (source: DeliveryEvidenceSource) => void): Promise<Outcome> {
     const initial = classify(sent, result)
-    if (initial === 'confirmed' || initial === 'rejected' || initial === 'deferred') return initial
+    if (initial === 'confirmed') {
+      if (evidence) {
+        if (result.kind !== 'ok' || !sent || !evidence.acceptsReceipt(result.body, sent)) return 'unconfirmed'
+        if (baseline !== undefined && evidence.baseline(baseline, sent) !== 'eligible') return 'unconfirmed'
+      }
+      onEvidence?.('keyed_receipt')
+      return initial
+    }
+    if (initial === 'rejected' || initial === 'deferred') return initial
     // Authorization can commit immediately before a cutoff. Keep that marker fenced,
     // but the transport knows it did not start a request, so there is nothing to read.
     if (!sent || result.kind === 'not_dispatched') return 'unconfirmed'
+    if (result.kind === 'ok' && result.status === 202) return 'unconfirmed'
+    if (result.kind === 'ok') {
+      const receiptRows = collectAddressRows(result.body)
+      const receiptInfo = describeAddressReceipt(result.body, sent, result.status)
+      if (receiptInfo.awb_matches === false || receiptInfo.address_matches === false ||
+        receiptInfo.idempotency_key_matches === false || receiptInfo.has_updated_true === false ||
+        hasSignalConflict(receiptRows, false) || hasIncompatibleAddressPostStatus(receiptRows)) {
+        return 'unconfirmed'
+      }
+    }
     if (!beforeRead || remainingMs(budget) <= addressFinalizationMs) return 'unconfirmed'
     const read = await transport.readShipment(request, key, sent.awb, { ...options(budget), beforeRead, maxAttempts: 1 })
     if (read.kind !== 'ok') return 'unconfirmed'
-    if (initial === 'needs_readback') {
-      if (isObject(read.body) && Object.hasOwn(read.body, 'address_update')) {
-        const info = describeAddressShipment(read.body, sent)
-        return info.keyed_update_matches && !info.has_conflict && info.idempotency_key_matches !== false &&
-          info.has_updated_true !== false && (info.address_matches === null || info.address_matches)
-          ? 'confirmed' : 'unconfirmed'
-      }
-      return snapshotMatches(read.body, sent) ? 'confirmed' : 'unconfirmed'
+    const readInfo = describeAddressShipment(read.body, sent)
+    if (readInfo.awb_matches !== true || readInfo.has_conflict || readInfo.address_matches === false ||
+      readInfo.idempotency_key_matches === false) return 'unconfirmed'
+    if (readInfo.keyed_update_matches) {
+      onEvidence?.('keyed_readback')
+      return 'confirmed'
     }
-    // Read-back alone never proves causation without a keyed address_update confirmation.
-    const snapshot = z.object({ awb: shipment, address_update: keyedReceipt }).safeParse(read.body)
-    if (!snapshot.success || snapshot.data.awb !== sent.awb) return 'unconfirmed'
-    if (isObject(read.body) && (hasSignalConflict(read.body, false) ||
-      matchKey(read.body, sent.idempotencyKey) === false || matchUpdatedTrue(read.body) === false ||
-      (Object.hasOwn(read.body, 'address') && !snapshotMatches(read.body, sent)))) return 'unconfirmed'
-    return classify(sent, { kind: 'ok', body: snapshot.data.address_update }) === 'confirmed' ? 'confirmed' : 'unconfirmed'
+    if (initial === 'needs_readback') {
+      if (isObject(read.body) && Object.hasOwn(read.body, 'address_update')) return 'unconfirmed'
+      if (evidence && baseline !== undefined) {
+        if (result.kind !== 'ok' || result.status !== 200 || !evidence.acceptsReceipt(result.body, sent)) return 'unconfirmed'
+        const source = evidence.verify(result.body, read.body, sent, baseline)
+        if (!source) return 'unconfirmed'
+        onEvidence?.(source)
+        return 'confirmed'
+      }
+      if (snapshotMatches(read.body, sent)) {
+        onEvidence?.(isObject(read.body) && matchKeyRows(collectEnvelopeRows(read.body), sent.idempotencyKey) === true
+          ? 'keyed_readback' : 'sync_corroborated')
+        return 'confirmed'
+      }
+      return 'unconfirmed'
+    }
+    if (evidence && baseline !== undefined && result.kind === 'ok' && result.status === 200 &&
+      evidence.acceptsReceipt(result.body, sent)) {
+      const source = evidence.verify(result.body, read.body, sent, baseline)
+      if (source) {
+        onEvidence?.(source)
+        return 'confirmed'
+      }
+      return 'unconfirmed'
+    }
+    return 'unconfirmed'
   }
 
   return {
-    ...createAddressPinClient(request, transport),
+    ...createAddressPinClient(request, transport, config?.reportPin),
+    ...(evidence ? {
+      async readBaseline(key: string, target: { awb: string; body: string }, budget: DatabaseBudget):
+        Promise<{ status: 'eligible'; body: unknown } | { status: 'already_applied' } | { status: 'ineligible'; result: ReliableReadResult }> {
+        if (remainingMs(budget) <= addressFinalizationMs) return { status: 'ineligible', result: { kind: 'timeout' } }
+        const read = await transport.readShipment(request, key, target.awb,
+          { ...options(budget), maxAttempts: 1, deferRateLimit: true, stopOn429: true })
+        if (read.kind !== 'ok') return { status: 'ineligible', result: read }
+        const eligibility = evidence.baseline(read.body, target)
+        if (eligibility === 'eligible') return { status: 'eligible', body: read.body }
+        if (eligibility === 'already_applied') return { status: 'already_applied' }
+        return { status: 'ineligible', result: read }
+      },
+    } : {}),
     async write(key: string, authorize: () => Promise<ReattemptWire | null>, budget: DatabaseBudget,
-      beforeRead?: () => Promise<boolean>, onDeferred?: (result: MutationResult) => Promise<void>): Promise<Outcome> {
+      beforeRead?: () => Promise<boolean>, onDeferred?: (result: MutationResult) => Promise<void>,
+      baseline?: unknown, onEvidence?: (source: DeliveryEvidenceSource) => void): Promise<Outcome> {
       let sent: ReattemptWire | null = null
       const result = await transport.writeAddress(request, key, async () => {
         sent = await authorize()
         return sent
       }, options(budget))
       if (!sent) await onDeferred?.(result)
-      return resolve(sent, result, key, budget, beforeRead)
+      return resolve(sent, result, key, budget, beforeRead, baseline, onEvidence)
     },
   }
 }
@@ -362,4 +493,5 @@ function classify(sent: ReattemptWire | null, result: MutationResult): Outcome |
   return 'unconfirmed'
 }
 
-export type AddressClient = ReturnType<typeof createAddressPinClient> & Partial<Pick<ReturnType<typeof createAddressClient>, 'write'>>
+export type AddressClient = ReturnType<typeof createAddressPinClient> &
+  Partial<Pick<ReturnType<typeof createAddressClient>, 'write' | 'readBaseline'>>

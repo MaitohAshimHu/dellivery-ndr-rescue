@@ -9,7 +9,7 @@ import { conversations, takeOver } from '../server/persistence/conversations.ts'
 import { loadProposal } from '../server/persistence/proposals.ts'
 import type { Config } from '../server/persistence/protection.ts'
 import { locked, type Ref } from '../server/persistence/records.ts'
-import type { TmsClient } from '../server/tms/client.ts'
+import { createTmsClient, type TmsClient } from '../server/tms/client.ts'
 import { createReattemptClient } from '../server/tms/reattempt.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
 import { sandboxEvidence } from '../server/tms/sandbox.ts'
@@ -18,6 +18,7 @@ import { startOutput, turnOutput } from '../shared/contracts.ts'
 const fixtureKey = 'synthetic-gemini-tms-key'
 const otherKey = 'synthetic-gemini-other-key'
 const modelKey = 'synthetic-only-provider-key'
+const domesticPhone = '9000000001'
 const path = '/api/eval/conversations'
 
 function gate() {
@@ -36,8 +37,21 @@ export async function geminiChecks(pool: Pool, second: Pool, config: Config, sta
   let now = syntheticClock
   const store = { pool, config, businessClock: () => now }
   const sessions = conversations(pool, config)
+  const domesticReader = createTmsClient({
+    reliability: createTmsReliability(),
+    fetch: async (_url, init) => {
+      const authorized = new Headers(init?.headers).get('authorization') === 'Bearer ' + fixtureKey
+      return Response.json({ data: authorized ? [{
+        awb: 'my-fixture-en', ndr_id: 'gemini-my-fixture-en', brand: 'synthetic', status: 'open',
+        attempted_at: '2026-12-24T00:00:00Z', reason_code: 'CUSTOMER_NOT_REACHABLE',
+        customer: { phone: domesticPhone, preferred_language: 'en' },
+      }] : [], next_page: null })
+    },
+  })
   const reader: TmsClient = {
-    async lookupNdr({ apiKey, awb, identity }) {
+    async lookupNdr(input) {
+      const { apiKey, awb, identity } = input
+      if (awb === 'my-fixture-en') return domesticReader.lookupNdr(input)
       if (awb.startsWith('other-') !== (apiKey === otherKey)) return { kind: 'not_found' }
       return { kind: 'found', ndr: {
         awb, ndrId: 'gemini-' + awb, brand: 'synthetic', status: 'open', attemptedAt: '2026-12-24T00:00:00Z',
@@ -71,7 +85,7 @@ export async function geminiChecks(pool: Pool, second: Pool, config: Config, sta
     })
     assert.equal(response.status, status)
     const text = await response.text()
-    assert(![modelKey, fixtureKey, otherKey].some(value => text.includes(value)))
+    assert(![modelKey, fixtureKey, otherKey, domesticPhone].some(value => text.includes(value)))
     return JSON.parse(text) as unknown
   }
   async function start(app: ReturnType<typeof createApp>, awb: string, key = fixtureKey) {
@@ -118,6 +132,7 @@ export async function geminiChecks(pool: Pool, second: Pool, config: Config, sta
 
   stage('gemini_regression_and_tenant_isolation')
   const mine = await start(assistedApp, 'my-fixture-en')
+  assert.equal((await sessions.load(mine.ref))?.identified, true)
   const other = await start(assistedApp, 'other-fixture-en', otherKey)
   assert.notEqual(mine.ref.tenant, other.ref.tenant)
   await post(assistedApp, path, { awb: 'my-fixture-en', tms_api_key: otherKey }, 404)
@@ -147,7 +162,7 @@ export async function geminiChecks(pool: Pool, second: Pool, config: Config, sta
   await turn(assistedApp, privacy.conversation_id, 'STOP')
   assert.equal(requests.length, schedulingCases.length + 1)
   assert(!requests.some(body => [mine.conversation_id, mine.ref.tenant, mine.ref.id, 'my-fixture-en',
-    'NameSentinel', 'AWB-SENTINEL', modelKey].some(value => body.includes(value))))
+    'NameSentinel', 'AWB-SENTINEL', modelKey, domesticPhone].some(value => body.includes(value))))
 
   stage('gemini_provider_failure_fallback')
   const unavailable = appFor(pool, createGeminiInterpreter({ GEMINI_ENABLED: 'true', GEMINI_API_KEY: modelKey },

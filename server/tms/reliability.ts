@@ -26,6 +26,7 @@ export interface OperationOptions {
 }
 
 type ReadOptions = OperationOptions & { maxAttempts?: 1 | 2 | 3; deferRateLimit?: boolean; stopOn429?: boolean }
+type PinReadOptions = OperationOptions & { maxAttempts?: 1 | 3 }
 type ShipmentReadOptions = ReadOptions & { beforeRead?: () => Promise<boolean> }
 type Sleep = (ms: number, signal?: AbortSignal) => Promise<boolean>
 
@@ -51,7 +52,7 @@ export interface ReattemptReliability extends ShipmentReliability {
     options: ReattemptWriteOptions): Promise<MutationResult>
 }
 export interface SandboxReliability extends ReattemptReliability {
-  readPin(request: typeof fetch, key: string, pin: string, options: OperationOptions): Promise<ReliableReadResult>
+  readPin(request: typeof fetch, key: string, pin: string, options: PinReadOptions): Promise<ReliableReadResult>
   writeAddress: ReattemptReliability['writeReattempt']
   writeDelivery(request: typeof fetch, key: string, kind: DeliveryAction, authorize: () => Promise<ReattemptWire | null>,
     options: OperationOptions): Promise<MutationResult>
@@ -241,7 +242,8 @@ export function createTmsReliability(options: {
     },
     async readPin(request, key, pin, options) {
       if (!isValidApiKey(key) || !/^[1-9]\d{5}$/.test(pin)) return { kind: 'invalid_input' }
-      return readTarget(request, key, { pin }, { ...options, maxAttempts: 1 })
+      // Only runtime checks opt into retries. Discovery gets one attempt per candidate.
+      return readTarget(request, key, { pin }, { ...options, maxAttempts: options.maxAttempts === 3 ? 3 : 1, stopOn429: true })
     },
     writeAddress(request, key, authorize, options) {
       return mutate(request, key, authorize, (fetch, credential, wire, timeout, attempt) =>

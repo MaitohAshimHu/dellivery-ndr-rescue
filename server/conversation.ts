@@ -416,10 +416,12 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     turn,
     async start(input: z.infer<typeof startInput>, budget: TurnBudget) {
       const chat = conversations(store.pool, store.config, { signal: budget.signal, budget })
+      let suppressed = false
       const ref = await chat.start(interactiveReader(tms, budget), {
         scope: 'evaluator', awb: input.awb, apiKey: input.tms_api_key,
-      }, (reason, language) => supportsOpening(reason) ? openingCopy(reason, language) : chooseLanguage)
-      if (!ref?.token) throw new ConversationError('missing')
+      }, (reason, language) => supportsOpening(reason) ? openingCopy(reason, language) : chooseLanguage,
+      () => { suppressed = true })
+      if (!ref?.token) throw new ConversationError('missing', undefined, suppressed ? 'customer_suppressed' : undefined)
       return { conversation_id: ref.token, ...output(ref.greeting) }
     },
     async message(id: string, text: string, budget: TurnBudget) {

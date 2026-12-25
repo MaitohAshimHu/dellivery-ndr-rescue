@@ -3,12 +3,14 @@ import { messageInput, startInput, startOutput, turnOutput } from '../shared/con
 import { conversationService, ConversationError } from './conversation.ts'
 import type { TurnBudget } from './conversation.ts'
 import { deliveryWorkerPass, startOptOutWorker } from './delivery-dispatch.ts'
-import { createGeminiInterpreter } from './gemini.ts'
+import { createGeminiInterpreter, type InterpretationClient } from './gemini.ts'
 import { createDeliveryClient } from './tms/delivery-actions.ts'
 import { createPool } from './db.ts'
 import { ConfigurationError, persistenceConfig } from './persistence/protection.ts'
-import { createAddressPinClient } from './tms/address.ts'
-import { sharedTmsReliability } from './tms/reliability.ts'
+import type { Store } from './persistence/records.ts'
+import { createAddressClient } from './tms/address.ts'
+import { sandboxAddressEvidence, sandboxDeliveryEvidence } from './tms/sandbox-delivery.ts'
+import { sharedTmsReliability, type SandboxReliability } from './tms/reliability.ts'
 import { createTmsClient } from './tms/client.ts'
 import { createReattemptClient } from './tms/reattempt.ts'
 import { sandboxEvidence } from './tms/sandbox.ts'
@@ -37,12 +39,18 @@ function createDefaultRuntime() {
     throw new ConfigurationError(['DATABASE_URL', 'PG_CA_FILE'])
   }
   pool.on('error', () => console.error('Conversation database unavailable'))
-  const store = { pool, config }
-  const delivery = createDeliveryClient()
+  return createEvaluatorRuntime({ pool, config }, fetch, sharedTmsReliability, createGeminiInterpreter())
+}
+
+export function createEvaluatorRuntime(store: Store, request: typeof fetch, reliability: SandboxReliability,
+  interpreter?: InterpretationClient) {
+  const delivery = createDeliveryClient(request, reliability, sandboxDeliveryEvidence)
   const service = conversationService(store,
-    createTmsClient({ reportFailure: (result, status) => diagnostic('ndr_lookup', result, status) }),
-    createReattemptClient({ evidence: sandboxEvidence, report: diagnostic }),
-    createAddressPinClient(fetch, sharedTmsReliability), delivery, createGeminiInterpreter())
+    createTmsClient({ fetch: request, reliability, reportFailure: (result, status) => diagnostic('ndr_lookup', result, status) }),
+    createReattemptClient({ fetch: request, reliability, evidence: sandboxEvidence, report: diagnostic }),
+    createAddressClient(request, reliability, { evidence: sandboxAddressEvidence, reportPin: diagnostic }),
+    delivery,
+    interpreter)
   return { store, service, delivery }
 }
 

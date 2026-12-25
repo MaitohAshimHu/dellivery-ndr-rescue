@@ -28,18 +28,47 @@ export async function dispatchDeliveryAction(store: Store, target: DispatchTarge
   }
   const { key, wire } = prepared
   const options = { priority, signal: budget.signal, deadlineMs: budget.deadlineMs - deliveryFinalizationMs }
-  const baseline = kind === 'opt_out' && !transport.evidence?.state ? noRead :
+  const baseline = kind === 'opt_out' && !transport.evidence?.state && !transport.evidence?.baseline ? noRead :
     await transport.read(key, wire.awb, { ...options, deadlineMs: Math.min(options.deadlineMs, Date.now() + 1500) })
+  const isPermanentOptOutHttp = (result: ReliableReadResult) =>
+    result.kind === 'http_failure' && (result.redirected || result.status < 500 || result.status > 599)
   if (kind !== 'opt_out') {
     const observed = baseline.kind === 'ok' ? describeDeliveryResponse(baseline.body, wire.awb) : null
-    if (observed?.awb_matches !== true || observed.explicit_rejection || observed.pending) {
+    const statusOk = baseline.kind === 'ok' && (baseline.status === undefined || baseline.status === 200)
+    const eligibility = statusOk && transport.evidence?.baseline
+      ? transport.evidence.baseline(kind, baseline.body, wire.awb) : null
+    if (!statusOk || observed?.awb_matches !== true || observed.explicit_rejection || observed.pending || eligibility === 'ineligible') {
       await defer(baseline)
       return
     }
-    if (baseline.kind === 'ok' && ((kind === 'prepaid' && observed.prepaid_matches === true) ||
-      transport.evidence?.state?.(kind, baseline.body) === true)) {
+    if (baseline.kind === 'ok' && (eligibility === 'already_applied' ||
+      (eligibility === null && ((kind === 'prepaid' && observed.prepaid_matches === true) ||
+        transport.evidence?.state?.(kind, baseline.body) === true)))) {
       await blockUnmarkedDelivery(store, claim)
       return
+    }
+  } else if (transport.evidence?.baseline || transport.evidence?.state) {
+    if (baseline.kind !== 'ok') {
+      if (deliveryRateLimited(baseline) || !isPermanentOptOutHttp(baseline)) await defer(baseline)
+      else await blockUnmarkedDelivery(store, claim)
+      return
+    }
+    if (baseline.status !== undefined && baseline.status !== 200) {
+      await blockUnmarkedDelivery(store, claim)
+      return
+    }
+    const observed = describeDeliveryResponse(baseline.body, wire.awb)
+    if (observed.awb_matches === false || observed.explicit_rejection || observed.pending) {
+      await blockUnmarkedDelivery(store, claim)
+      return
+    }
+    if (transport.evidence.baseline) {
+      const eligibility = transport.evidence.baseline(kind, baseline.body, wire.awb)
+      if (eligibility !== 'eligible' || observed.awb_matches !== true) {
+        await blockUnmarkedDelivery(store, claim,
+          eligibility === 'already_applied' && observed.awb_matches === true ? 'action_already_suppressed' : undefined)
+        return
+      }
     }
   }
   let marked = false
@@ -58,8 +87,8 @@ export async function dispatchDeliveryAction(store: Store, target: DispatchTarge
   // usable response was received and there is time left to persist the outcome.
   const readBack = initial === 'unconfirmed' && result.kind === 'ok' ?
     await transport.read(key, wire.awb, options) : noRead
-  const outcome = classifyDelivery(kind, wire, result, baseline, readBack, transport.evidence).classification
-  await recordOutcome(store, claim, outcome)
+  const resolved = classifyDelivery(kind, wire, result, baseline, readBack, transport.evidence)
+  await recordOutcome(store, claim, resolved.classification, resolved.evidence_source ?? undefined)
 }
 
 function targetBudget(store: Store, limit: number) {

@@ -2,65 +2,61 @@
 
 The linked checklists hold task completion and evidence. README summarizes working features. Git records changes. Start with the first unfinished requirement and keep the app deployable each day.
 
-| Phase | Target IST | Deliverable | Test references |
-|---|---|---|---|
-| [01 Foundation](phases/01-foundation.md) | 21 Dec | M1, setup, sandbox contract and early deploy | T9, T11 |
-| [02 TMS integration](phases/02-tms.md) | 21-22 Dec | M2, M4 and one complete confirmed re-attempt through the exact hooks | T1–4, T9, T12, T14 |
-| [03 Conversation agent](phases/03-agent.md) | 22-23 Dec | M3, M6, four languages and both script and PIN bonuses | T3–7, T10–11, T13 |
-| [04 Operations console](phases/04-operations.md) | 23 Dec | M4, M5, reminders and human ownership | T7–9, T11 |
-| [05 Evaluation and configuration](phases/05-evaluation.md) | 23-24 Dec | G1, G2, cost, correctness and live core verification | T1–14 |
-| [06 Hardening and Submission](phases/06-release.md) | 24–26 Dec | Fresh install, incognito checks, documentation, walkthrough and submission | T1–14 on appropriate environments |
+| Phase | Target IST | Deliverable | Status | Test references |
+|---|---|---|---|---|
+| [01 Foundation](phases/01-foundation.md) | 21 Dec | M1, setup, sandbox contract and early deploy | Local complete; hosted pending | T9, T11 |
+| [02 TMS integration](phases/02-tms.md) | 21-22 Dec | M2, M4 and one complete confirmed re-attempt through the exact hooks | Local and live sandbox complete; hosted pending | T1–4, T9, T12, T14 |
+| [03 Conversation agent](phases/03-agent.md) | 22-23 Dec | M3, M6, four languages and both script and PIN bonuses | Local and live synthetic sandbox complete; hosted pending | T3–7, T10–11, T13 |
+| [04 Operations console](phases/04-operations.md) | 23 Dec | M4, M5, reminders and human ownership | Pending (persistence foundation in place) | T7–9, T11 |
+| [05 Evaluation and configuration](phases/05-evaluation.md) | 23-24 Dec | G1, G2, cost, correctness and live core verification | Pending (profiler ready; 300-case replay open) | T1–14 |
+| [06 Hardening and Submission](phases/06-release.md) | 24–26 Dec | Fresh install, incognito checks, documentation, walkthrough and submission | Pending | T1–14 on appropriate environments |
 
 For each checked item record the smallest useful proof, such as a test name, sanitized observation or commit. Label local, simulated and hosted results separately. Core features must work at the live URL. Voice is deferred while core work remains.
 
-Commit 10 adds offline evidence for correction and IST scheduling (T3–4),
-safe commercial, refusal and opt-out interpretation (parts of T6–7), and
-four-language routing (T13). Isolated PostgreSQL 17 passed booking,
-suppression and tenant-scope checks (T2, T3, T7, T9, T11, T13), including
-20 openings, four receipt languages and zero writes on stale confirmation.
-Hosted T14 and the remaining action and model flows are open.
+### Phase 03 milestone traceability (Commits 10–15)
 
-Commit 11 covers local T5 with synthetic transport and PostgreSQL. The
-default evaluator checks PIN serviceability and presents the validated address.
-Operator-run PIN discovery confirmed an exact string PIN and boolean response
-with extra metadata. Two operator-run address probes observed matching
-shipment state and left the mutation receipt unconfirmed. Live address
-write-back and hosted T14 remain pending. T2, T7, T9 and T11 have additional
-local duplicate, STOP, scope and sentinel checks.
+- **Commits 10–11:** Multilingual routing across five reasons and four languages with SQL parity (`db/007.sql`), plus encrypted address collection, exact claims (`db/008.sql`) and verified PIN response decoding.
+- **Commit 12:** Action-bound prepaid and RTO confirmations, one-time dispute clarification, refusal reconsideration and remote opt-out dispatch/recovery (`db/009.sql`).
+- **Commit 13:** Optional allowlisted Gemini scheduling clarification (`AQ.` key compatibility, 6/6 offline and 2/2 live synthetic operator cases, max 1359 ms, 237 tokens).
+- **Commit 14 (`7d9f49e`):** Stale address-proposal invalidation on scheduling switch, bounded one-day Gemini 429 cooldown and sanitized sandbox discovery probes (observed address `3-of-4 → 4-of-4`, prepaid `cod → prepaid_pending`, opt-out `false → true`, and unrecognized RTO transition).
+- **Commits 15A–15C:** Bounded RTO token discovery (`["rto", "confirmed"]`), standalone runtime adapters (`server/tms/sandbox-delivery.ts`), forward migration `db/010.sql` (`payment_pending`, `actions.evidence_source` and four timeline event types), four-language copy clarifying initiation vs completion, opt-in `--case=` modes in `eval:verify`, shared envelope validation (`server/tms/envelope.ts`), opt-out baseline gating and staged RTO initiation/completion booleans.
+- **Commits 15D.1–15D.3:** Domestic Indian ten-digit mobile normalization at the trusted `customer.phone` boundary (preserving STOP continuity across formats), confirmation PIN unavailability diagnostics (original historical upstream cause remains unknown), bounded three-attempt transient runtime PIN GET retries (stopping on 429 with shared cooldown; discovery capped at one attempt per candidate across six candidates) and contradictory serviceability rejection.
 
-Commit 12 implements the local T6 prepaid and refusal flows, and extends
-T7 to remote opt-out request and restart handling. Synthetic transport tests
-exercise confirmed mutations and ambiguous outcomes through both evaluator
-hooks. Operator-run prepaid and opt-out probes left the exact effects
-unconfirmed. The RTO probe stopped on baseline HTTP 500 before writing.
-Live address mutation confirmation and hosted T14 remain open.
+### Commit 15 final acceptance (25 December 2026)
 
-Commit 13 adds an optional Gemini date or slot clarification for a fully
-allowlisted scheduling phrase with AQ.-style API key compatibility.
-Verification passed 744 automated tests (80 focused Gemini tests), 6/6
-offline Gemini cases, 2/2 live synthetic Gemini cases (max latency 1359 ms,
-237 total tokens) and independent AGY review (GO). Synthetic coverage
-exercises T10–11 and T13, including failure fallback, exact request
-inspection and four languages. Prior PostgreSQL regression cases cover state
-changes while inference is pending, STOP, deterministic confirmation and
-tenant isolation. Real-world customer conversation accuracy, outstanding TMS
-mutation evidence and hosted checks remain open.
+Phase 03 is complete for demonstrated local implementation and live synthetic
+sandbox acceptance. Node 24.24.0 and PostgreSQL 17.12 passed 1,044 automated
+tests across 17 files, strict TypeScript, production build, smoke, isolated
+PostgreSQL integration, fresh migrations through `010` plus `009` upgrade and
+repeat migration, all five synthetic evaluator modes, bidirectional tenant
+isolation, four offline action probes, offline Gemini verification, operator-run
+2/2 live synthetic Gemini verification and an independent static Copilot PIN
+review.
 
-Commit 14 verifies T3–T7, T10–T11 and T13 locally with offline tests and
-synthetic PostgreSQL integration. The address-to-appointment regression
-verifies that the old address confirmation creates no action. T7 exercises
-local suppression, duplicate STOP, takeover and synthetic remote dispatch.
-The ops UI and reminder-scanner portion of T7 still requires Phase 04.
-Following independent AGY discovery review (GO FOR SYNTHETIC SANDBOX
-DISCOVERY), operator-run synthetic sandbox probes under Node 24.24.0 observed
-address transition (`address_updated`, no matching request ID), prepaid link
-initiation (`cod` → `prepaid_pending`, `payment_link_sent`, completion
-unverified), opt-out boolean transition (`false` → `true`, unrecognized event)
-and unrecognized RTO status/event change; all four returned `ok: false`.
-These are operator-observed contract findings, not end-to-end evaluator
-acceptance. Phase 03 remains open pending runtime address-writer and
-delivery-evidence adapters, RTO response semantics and hosted T14 acceptance.
-See the [Phase 03 evidence map](phases/03-agent.md#commit-14-acceptance).
+An operator then ran all five action verification modes through the actual local
+evaluator HTTP endpoints using fresh synthetic shipments and independent sandbox
+credentials; every mode returned `ok:true`, bidirectional cross-tenant isolation
+returned `404`/`404` with independent second-tenant starts, and all four
+confirmation-based actions made zero premature shipment updates:
+
+- **Address:** four-field match `false → false → true → true`; events `0 → 0 → 1 → 1`.
+- **Prepaid:** `COD → COD → prepaid_pending → prepaid_pending`; payment link `absent → absent → present → present`; one event (settlement unverified).
+- **RTO:** events `0 → 0 → 1 → 1`; return instruction confirmed (physical return and refund unverified).
+- **Re-attempt:** schedule events `0 → 0 → 1 → 1`; booking delta `1`, total after repeat `1` (timeline omitted date, slot and key fields).
+- **Opt-out:** `opted_out` `false → true → true`; STOP HTTP 200, repeat HTTP 404 (remote suppression via provider state; no specific provider event name established).
+
+These five action modes do not equate to live testing of every possible NDR
+conversation. Subsequent Commit 15E and 15F hardening (evidence corrections,
+dedicated `EVAL_VERIFY_OPTOUT_TMS_API_KEY` verifier config, post-commit
+`customer_suppressed` start diagnostic and read-only `tms:optout-inspect` CLI)
+is locally verified on synthetic fixtures and disposable PostgreSQL 17 only;
+the live results above are historical evidence prior to 15E–15F. **Outstanding
+scope (Phases 04–06):** customer-facing chat,
+operations console and takeover UI, external reminder delivery and handoff
+scanning, full 300-conversation evaluation and measured accuracy, hosted AWS
+deployment and HTTPS verification, reverse-proxy access-log redaction,
+production retention scheduling and backups, and unverified long-term provider
+guarantees. See the [Phase 03 checklist](phases/03-agent.md).
 
 ## Acceptance tests
 

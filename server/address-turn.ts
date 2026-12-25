@@ -1,11 +1,12 @@
 import type { PoolClient } from 'pg'
 import { addressCopy, fields, looksLikeAddressEdit, matchesConfirmation, parseAddress, type Draft } from './address.ts'
-import { addressIdentity, authorizeDispatch, claimAction, currentAddress, deferAddress,
+import { addressIdentity, authorizeDispatch, blockUnmarkedAddress, claimAction, currentAddress, deferAddress,
   recoverAddress, recordOutcome } from './persistence/actions.ts'
 import { conversations, recoverCredential } from './persistence/conversations.ts'
 import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
 import { eligible, locked, readConversation, type Conversation, type Ref, type Store } from './persistence/records.ts'
 import { decodeAddress, type AddressClient } from './tms/address.ts'
+import { deliveryRateLimited, type DeliveryEvidenceSource } from './tms/delivery-actions.ts'
 import type { DatabaseBudget } from './db.ts'
 import { isValidShipmentAwb } from './tms/request-values.ts'
 import type { Intent } from './conversation-intent.ts'
@@ -79,7 +80,7 @@ export async function collectAddress(store: Transaction, row: Conversation, text
 
 export async function checkAddress(store: Store, ref: Ref, snapshot: Snapshot, transport: AddressClient | undefined,
   budget: DatabaseBudget) {
-  const result = transport ? await transport.check(snapshot.key, snapshot.pin, budget) : 'unavailable'
+  const result = transport ? await transport.check(snapshot.key, snapshot.pin, budget, snapshot.confirming) : 'unavailable'
   return locked(store, ref, async (db, row) => {
     const scoped = { ...store, transactionClient: db }
     const target = await identity(scoped, row)
@@ -114,15 +115,36 @@ export async function checkAddress(store: Store, ref: Ref, snapshot: Snapshot, t
 export async function dispatchAddress(store: Store, ref: Ref, action: string, transport: AddressClient | undefined,
   budget: DatabaseBudget) {
   if (!transport?.write) return
-  const key = await locked(store, ref, async (db, row) => {
+  const setup = await locked(store, ref, async (db, row) => {
     const item = await currentAddress(db, row)
     if (item?.id !== action || !eligible(row) || row.state !== 'action_pending' || row.actionVersion !== item.expected) return
-    return recoverCredential(row, db, store.config)
+    const key = await recoverCredential(row, db, store.config)
+    if (!key) return
+    const { awb, body } = decodeAddress(store.config.open('action', [row.tenant, item.id, 'address_update'], item.payload))
+    return { key, target: { awb, body } }
   })
-  if (key) {
+  if (setup) {
+    const { key, target } = setup
     await recoverAddress(store, ref, action)
     const claim = await claimAction(store, ref, { id: ref.id, action, kind: 'address_update' })
     if (claim) {
+      let baseline: unknown = undefined
+      if (transport.readBaseline) {
+        const checked = await transport.readBaseline(key, target, budget)
+        if (checked.status === 'already_applied') {
+          await blockUnmarkedAddress(store, claim)
+          return
+        }
+        if (checked.status === 'ineligible') {
+          const failure = checked.result
+          if (deliveryRateLimited(failure))
+            await deferAddress(store, claim, 'quota_deferred', failure.retryAfterSeconds)
+          else await deferAddress(store, claim, failure.kind === 'timeout' ? 'deadline_deferred' : 'dispatch_deferred')
+          return
+        }
+        baseline = checked.body
+      }
+      let evidenceSource: DeliveryEvidenceSource | undefined
       const outcome = await transport.write(key, async () => {
         const marked = await authorizeDispatch(store, claim, key)
         if (marked?.kind !== 'address_update') return null
@@ -133,11 +155,12 @@ export async function dispatchAddress(store: Store, ref: Ref, action: string, tr
         return current?.id === action && current.state === 'processing' && row.actionVersion === current.expected &&
           eligible(row) && row.state === 'action_pending' && await recoverCredential(row, db, store.config) === key
       }), async result => {
-        if (result.kind === 'rate_limit' || (result.kind === 'http_failure' && result.status === 429))
-          await deferAddress(store, claim, 'quota_deferred', result.retryAfterSeconds)
+        if (deliveryRateLimited(result))
+          await deferAddress(store, claim, 'quota_deferred',
+            'retryAfterSeconds' in result ? result.retryAfterSeconds : undefined)
         else await deferAddress(store, claim, result.kind === 'not_dispatched' ? 'deadline_deferred' : 'dispatch_deferred')
-      })
-      if (outcome !== 'deferred') await recordOutcome(store, claim, outcome)
+      }, baseline, source => { evidenceSource = source })
+      if (outcome !== 'deferred') await recordOutcome(store, claim, outcome, evidenceSource)
     }
   }
 }

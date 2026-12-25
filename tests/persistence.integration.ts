@@ -34,14 +34,15 @@ const record = {
   reason_code: 'reason',
 }
 const identified = { phone: '+91' + '98'.repeat(5) }
-function reader(known = true) {
+const domestic = { phone: identified.phone.slice(3) }
+function reader(known = true, customer = identified) {
   return createTmsClient({
     reliability: createTmsReliability(),
     fetch: async url => {
       const awb = new URL(String(url)).searchParams.get('awb')
       const ndr_id = awb === '001' ? 'same' : 'ndr-' + awb
       return Response.json({
-        data: [{ ...record, awb, ndr_id, customer: known ? identified : null }],
+        data: [{ ...record, awb, ndr_id, customer: known ? customer : null }],
         next_page: null,
       })
     },
@@ -62,11 +63,18 @@ export async function persistenceChecks(pool: Pool, second: Pool, stage: (name: 
   const restarted = conversations(second, otherDb.config)
   const tms = reader()
   const input = { scope: 'evaluator' as const, apiKey: 'synthetic-a', awb: '001' }
-  const [first, duplicate] = await Promise.all([store.start(tms, input), restarted.start(tms, input)])
-  const other = await store.start(tms, { ...input, apiKey: 'synthetic-b' })
+  const [first, duplicate] = await Promise.all([store.start(tms, input), restarted.start(reader(true, domestic), input)])
+  const other = await store.start(reader(true, domestic), { ...input, apiKey: 'synthetic-b' })
   assert(first && other && duplicate)
   assert(first.id !== other.id && first.tenant !== other.tenant)
   assert(first.id === duplicate.id && first.token === duplicate.token)
+  const customerRef = async (tenant: string) => (await pool.query<{ customer_ref: Buffer }>(
+    "SELECT customer_ref FROM ndr_events WHERE tenant_id=$1 AND ndr_id='same'", [tenant])).rows[0]?.customer_ref
+  assert.deepEqual(await customerRef(first.tenant), db.config.customer(first.tenant, identified.phone))
+  assert.deepEqual(await customerRef(other.tenant), db.config.customer(other.tenant, identified.phone))
+  assert.notDeepEqual(await customerRef(first.tenant), await customerRef(other.tenant))
+  await assert.rejects(restarted.start(reader(true, { phone: '9000000002' }), input), { message: 'Shipment identity conflict' })
+  assert.deepEqual(await customerRef(first.tenant), db.config.customer(first.tenant, identified.phone))
   assert.equal(await restarted.load({ ...first, tenant: other.tenant }), null)
   assert.equal(await restarted.load({ ...other, tenant: first.tenant }), null)
   assert.equal(await restarted.load({ ...other, scope: 'demo' }), null)
@@ -390,7 +398,7 @@ async function jobsAndStop(db: Store, other: Store, demo: Ref) {
   const { pool, config } = db
   const app = conversations(pool, config)
   const input = { scope: 'demo' as const, tenant: demo.tenant, apiKey: 'synthetic-a', awb: '002' }
-  const second = await app.start(reader(), input)
+  const second = await app.start(reader(true, domestic), input)
   assert(second)
   const due = () => pool.query("UPDATE scheduled_jobs SET due_at=now() WHERE state='pending'")
   const initial = await version(db, demo)
@@ -477,19 +485,29 @@ async function jobsAndStop(db: Store, other: Store, demo: Ref) {
   assert(await recordOutcome(db, optOut, 'rejected'))
   assert((await app.load(second))?.suppressed)
   assert.equal(await app.reply(second, await version(db, second), 'late'), false)
-  const page = await scanOpenNdrs(pool, {
+  const ingest = (customer: { phone: string }, replay = false) => scanOpenNdrs(pool, {
     ...input,
     config,
+    replay,
     maxPages: 1,
     reliability: createTmsReliability(),
     fetch: async () =>
       Response.json({
         page: 1,
         next_page: null,
-        data: [{ ...record, ndr_id: 'third', awb: '003', customer: identified }],
+        data: [{ ...record, ndr_id: 'third', awb: '003', customer }],
       }),
   })
+  const page = await ingest(domestic)
   assert.equal(page.inserted, 1)
+  const thirdCustomer = async () => (await pool.query("SELECT customer_ref FROM ndr_events WHERE tenant_id=$1 AND ndr_id='third'",
+    [demo.tenant])).rows[0]?.customer_ref
+  const expected = config.customer(demo.tenant, identified.phone)
+  assert.deepEqual(await thirdCustomer(), expected)
+  const conflict = await ingest({ phone: '9000000002' }, true)
+  assert.equal(conflict.status, 'failed')
+  assert.equal(conflict.stage, 'persist')
+  assert.deepEqual(await thirdCustomer(), expected)
   assert.equal(
     (await pool.query("SELECT 1 FROM actions WHERE tenant_id=$1 AND kind='opt_out'", [demo.tenant])).rowCount,
     3,
@@ -516,7 +534,7 @@ async function jobsAndStop(db: Store, other: Store, demo: Ref) {
   assert.equal(await app.reply(unknown, '1', 'outreach'), false)
   const reserved = await app.inbound(unknown, 'STOP', 'ta', { allowAcknowledgement: true })
   assert(reserved.accepted && reserved.acknowledgementReserved)
-  assert.equal(await app.start(reader(), later), null)
+  assert.equal(await app.start(reader(true, domestic), later), null)
   const promoted = await pool.query(
     `SELECT count(*)=2 AND count(ack_reserved_at)=2
     AND min(ack_reserved_at)=max(ack_reserved_at) AS preserved FROM suppressions WHERE tenant_id=$1`,

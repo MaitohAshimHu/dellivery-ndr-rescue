@@ -115,6 +115,7 @@ it('keeps thrown credentials, bearer paths and customer text out of errors and l
 })
 
 it.each([
+  [new ConversationError('missing', undefined, 'customer_suppressed'), 404, 'customer_suppressed'],
   [new ConversationError('unavailable', undefined, 'tms_unavailable'), 503, 'tms_unavailable'],
   [new ConversationError('rate_limit', 14, 'tms_rate_limit'), 429, 'tms_rate_limit'],
   [new ConversationError('unavailable', undefined, 'quota_coordination_unavailable'), 503, 'quota_coordination_unavailable'],
@@ -126,7 +127,7 @@ it.each([
       service.start.mockRejectedValueOnce(failure)
       const response = await post(path, start)
       expect(response.status).toBe(status)
-      expect(await response.json()).toEqual({ error: status === 429 ? 'rate_limit' : 'unavailable' })
+      expect(await response.json()).toEqual({ error: status === 429 ? 'rate_limit' : status === 404 ? 'missing' : 'unavailable' })
       expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ evaluator: 'start', result: classification }))
     } finally {
       log.mockRestore()
@@ -370,7 +371,7 @@ it.each([
   expect(interpret(text, schedulingClock)).toEqual({ kind: 'choice', choice: { date: '2026-12-25', slot } })
 })
 
-it('wires only the verified PIN reader into the default evaluator', async () => {
+it('wires verified PIN, baseline-gated address writer and delivery evidence adapters into the default evaluator', async () => {
   vi.stubEnv('DATABASE_URL', 'synthetic-test-config')
   vi.spyOn(database, 'createPool').mockReturnValue({ on() {} } as unknown as Pool)
   vi.spyOn(protection, 'persistenceConfig').mockReturnValue({} as Store['config'])
@@ -386,7 +387,11 @@ it('wires only the verified PIN reader into the default evaluator', async () => 
     })
     expect(response.status).toBe(200)
     const address = serviceFactory.mock.calls[0]?.[3]
-    expect(address?.write).toBeUndefined()
+    const delivery = serviceFactory.mock.calls[0]?.[4]
+    expect(typeof address?.readBaseline).toBe('function')
+    expect(typeof address?.write).toBe('function')
+    expect(typeof delivery?.evidence?.baseline).toBe('function')
+    expect(typeof delivery?.evidence?.verify).toBe('function')
     expect(await address?.check(start.tms_api_key, '222222', {
       deadlineMs: Date.now() + 5000, signal: new AbortController().signal,
     })).toBe('serviceable')

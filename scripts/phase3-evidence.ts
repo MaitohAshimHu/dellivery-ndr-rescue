@@ -11,7 +11,7 @@ const signals = {
   opt_out: { requested: 'opt_out_requested', applied: 'opted_out' },
 } as const
 const terminal = ['delivered', 'returned_to_origin', 'returned_to_sender', 'cancelled', 'canceled'] as const
-const timelineLimit = 256
+export const timelineLimit = 256
 const maxTokenLength = 96
 const maxNewRecognizedEvents = 25
 const maxNewUnknownEvents = 10
@@ -22,25 +22,25 @@ const timelineContainerNames = [
   'timeline', 'events', 'history', 'shipment_timeline', 'shipment_events', 'tracking_events',
   'status_history', 'event_history',
 ] as const
-const eventDiscriminatorFields = [
+export const eventDiscriminatorFields = [
   'event', 'event_type', 'type', 'action', 'action_type', 'event_name',
   'status', 'outcome', 'state', 'kind', 'code', 'name',
 ] as const
 type DiscriminatorField = (typeof eventDiscriminatorFields)[number]
 
-const optOutBooleanFields = [
+export const optOutBooleanFields = [
   'opted_out', 'opt_out', 'is_opted_out', 'suppressed', 'is_suppressed',
   'do_not_contact', 'dnc', 'dnd', 'unsubscribed', 'contact_suppressed',
   'communication_suppressed', 'outreach_suppressed', 'messaging_disabled', 'notifications_disabled',
 ] as const
-const returnBooleanFields = [
+export const returnBooleanFields = [
   'rto', 'is_rto', 'rto_initiated', 'rto_completed', 'return_initiated', 'return_completed', 'returned',
 ] as const
-const paymentBooleanFields = ['is_prepaid', 'prepaid', 'cod', 'payment_link_sent'] as const
-const addressBooleanFields = ['address_updated', 'updated'] as const
+export const paymentBooleanFields = ['is_prepaid', 'prepaid', 'cod', 'payment_link_sent'] as const
+export const addressBooleanFields = ['address_updated', 'updated'] as const
 const outcomeBooleanFields = ['ok', 'success', 'accepted', 'updated', 'pending'] as const
 const paymentLinkPresenceFields = ['payment_link', 'payment_url', 'checkout_url', 'pay_url'] as const
-const correlationFields = [
+export const correlationFields = [
   'idempotency_key', 'request_id', 'correlation_id', 'reference_id',
   'idempotency_token', 'external_reference', 'action_id', 'event_id',
 ] as const
@@ -212,18 +212,18 @@ export type EventCategory =
   | 'address_update_request' | 'address_update_applied'
   | 'reattempt_schedule' | 'failure_or_rejection' | 'lifecycle_status' | 'other_known' | 'unrecognized'
 
-function record(value: unknown): Record<string, unknown> | undefined {
+export function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
-function fieldType(present: boolean, value: unknown): FieldType {
+export function fieldType(present: boolean, value: unknown): FieldType {
   if (!present) return 'missing'
   if (value === null) return 'null'
   if (Array.isArray(value)) return 'array'
   return typeof value
 }
 
-function own(row: Record<string, unknown>, key: string): unknown {
+export function own(row: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(row, key) ? row[key] : undefined
 }
 
@@ -272,7 +272,7 @@ export function classifyEventCategory(token: string): EventCategory {
   return 'other_known'
 }
 
-function collectRows(body: unknown): { path: string; body: Record<string, unknown> }[] {
+export function collectRows(body: unknown): { path: string; body: Record<string, unknown> }[] {
   const top = record(body)
   if (!top) return []
   const rows: { path: string; body: Record<string, unknown> }[] = [{ path: 'root', body: top }]
@@ -354,7 +354,7 @@ export function compareProbeTimelines(before: ReturnType<typeof projectProbeEvid
 
 // Canonical in-memory fingerprint solely for identifying newly appended/prepended timeline entries.
 // Hashes never leave this module.
-function hashEntry(value: unknown): string {
+export function hashEntry(value: unknown): string {
   function canonicalize(node: unknown, depth: number): unknown {
     if (depth >= 8) return '[depth]'
     if (node === null || typeof node !== 'object') return node
@@ -365,7 +365,7 @@ function hashEntry(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(canonicalize(value, 0)) ?? 'undefined').digest('hex')
 }
 
-function findTimelineSource(rows: { path: string; body: Record<string, unknown> }[]) {
+export function findTimelineSource(rows: { path: string; body: Record<string, unknown> }[]) {
   const found: { path: string; field: (typeof timelineContainerNames)[number]; value: unknown }[] = []
   for (const row of rows) {
     for (const field of timelineContainerNames) {

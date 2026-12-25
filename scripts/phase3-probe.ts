@@ -9,6 +9,7 @@ import { classifyDelivery, deliveryRateLimited, deliveryWire, describeDeliveryRe
   type DeliveryEvidence } from '../server/tms/delivery-actions.ts'
 import { isValidApiKey, isValidShipmentAwb } from '../server/tms/request-values.ts'
 import { compareContractDiscovery, compareProbeTimelines, projectProbeEvidence } from './phase3-evidence.ts'
+import { compareRtoDiscovery, hasActiveRtoBaseline } from './phase3-rto-evidence.ts'
 
 const sample = { line: '12 Synthetic Lane', landmark: 'Test Gate', city: 'Chennai', pin: '600010' }
 export const pinCandidates = [
@@ -220,7 +221,8 @@ async function runDeliveryProbe(sampleCase: DeliveryCase, request: typeof fetch,
   const baseline = describeDeliveryResponse(before.kind === 'ok' ? before.body : null, awb)
   const before_evidence = projectProbeEvidence(before.kind === 'ok' ? before.body : null, kind, wire.idempotencyKey)
   if (before.kind !== 'ok' || !baselineEligible(baseline, before_evidence) ||
-    (kind === 'prepaid' && baseline.payment_mode_category !== 'cod'))
+    (kind === 'prepaid' && baseline.payment_mode_category !== 'cod') ||
+    (kind === 'rto' && hasActiveRtoBaseline(before.body)))
     return { ok: false, ...observation, before_result: describeDeliveryTransport(before), before: baseline, before_evidence,
       missing: 'matching_eligible_baseline' }
   const result = await transport.writeDelivery(request, key, kind, async () => wire, budget)
@@ -240,6 +242,8 @@ async function runDeliveryProbe(sampleCase: DeliveryCase, request: typeof fetch,
     ...classification, before_evidence, after_evidence, payment_mode_transition,
     contract_discovery: matched
       ? compareContractDiscovery(before.body, safeReceipt, after.kind === 'ok' ? after.body : null, wire.idempotencyKey) : null,
+    ...(kind === 'rto' ? { rto_discovery: matched
+      ? compareRtoDiscovery(before.body, safeReceipt, after.kind === 'ok' ? after.body : null, wire.idempotencyKey) : null } : {}),
     timeline_evidence_delta: matched ? compareProbeTimelines(before_evidence, after_evidence) : null,
     timeline_count_changed: classification.after.awb_matches === true && classification.before.timeline_count !== null &&
       classification.after.timeline_count !== null ? classification.before.timeline_count !== classification.after.timeline_count : null,

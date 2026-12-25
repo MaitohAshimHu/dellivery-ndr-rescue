@@ -10,18 +10,20 @@ const local = 'http://127.0.0.1:3000'
 const endpoints = '/api/eval/conversations'
 const reason = 'CUSTOMER_NOT_REACHABLE'
 
-export type Options = { origin?: string; trustedOrigin?: string; allowWrite?: boolean; isolation?: boolean; synthetic?: boolean }
+export type Options = { origin?: string; trustedOrigin?: string; allowWrite?: boolean; isolation?: boolean; synthetic?: boolean;
+  case?: 'reattempt' | 'address' | 'prepaid' | 'rto' | 'opt-out' }
 type Failure = 'invalid_arguments' | 'untrusted_origin' | 'write_approval_required' | 'configuration_missing' |
   'sandbox_contract_unavailable' | 'fixture_invalid' | 'wrong_failure_reason' | 'baseline_not_empty' |
   'shipment_unverified' | 'http_failure' | 'rate_limited' | 'response_invalid' | 'proposal_unverified' |
   'early_booking' | 'confirmation_unverified' | 'booking_unverified' | 'duplicate_booking' | 'isolation_failed' |
   'deadline_exceeded' | 'verification_unavailable' | 'synthetic_database_unavailable'
 type StatusStep = 'start' | 'proposal' | 'confirm' | 'repeat' | 'isolation_a' | 'isolation_b' | 'isolation_start'
-export type Summary = { ok: boolean; failure?: Failure; http?: Partial<Record<StatusStep, number>>;
+export type Summary = { ok: boolean; case?: Options['case']; failure?: Failure; http?: Partial<Record<StatusStep, number>>;
   fixture_created?: boolean; unreachable_verified?: boolean; clean_baseline?: boolean; proposal_verified?: boolean;
   unchanged_before_confirmation?: boolean; reply_verified?: boolean; repeated_reply_verified?: boolean;
   booking_measure?: 'shipment_schedule_event_count';
   shipment_snapshots?: Partial<Record<BookingStage, ReturnType<typeof describeSandboxShipment>>>;
+  action_snapshots?: Partial<Record<'baseline' | 'before_confirmation' | 'after_confirmation' | 'after_repeat', object>>;
   booking_delta?: number; bookings_after_repeat?: number; tenant_isolation_verified?: boolean }
 
 type Appointment = { date: string; slot: 'morning' }
@@ -70,7 +72,11 @@ export function parseOptions(args: string[]): Options | null {
     else if (arg.startsWith('--origin=') && options.origin === undefined) options.origin = arg.slice('--origin='.length)
     else if (arg.startsWith('--trusted-origin=') && options.trustedOrigin === undefined)
       options.trustedOrigin = arg.slice('--trusted-origin='.length)
-    else return null
+    else if (arg.startsWith('--case=') && options.case === undefined) {
+      const value = arg.slice('--case='.length)
+      if (!['reattempt', 'address', 'prepaid', 'rto', 'opt-out'].includes(value)) return null
+      options.case = value as Options['case']
+    } else return null
   }
   if (options.synthetic && (options.origin !== undefined || options.trustedOrigin !== undefined)) return null
   return options

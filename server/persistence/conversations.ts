@@ -88,8 +88,8 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         `SELECT tenant_id AS tenant,conversation_id AS id,scope
         FROM conversations JOIN tenants USING (tenant_id,scope)
         WHERE scope='evaluator' AND token_digest=$1 AND disabled_at IS NULL AND revoked_at IS NULL
-          AND (CASE $2 WHEN 'stop' THEN (closed_at IS NULL OR close_reason IN ('resolved','rto','closed'))
-            WHEN 'receipt' THEN close_reason IN ('resolved','rto') AND EXISTS (SELECT FROM actions a
+          AND (CASE $2 WHEN 'stop' THEN (closed_at IS NULL OR close_reason IN ('resolved','rto','payment_pending','closed'))
+            WHEN 'receipt' THEN close_reason IN ('resolved','rto','payment_pending') AND EXISTS (SELECT FROM actions a
               WHERE a.tenant_id=conversations.tenant_id AND a.conversation_id=conversations.conversation_id
                 AND a.proposal_version=conversations.current_proposal_version AND a.state='succeeded'
                 AND ((a.payload_version=1 AND a.result_message_seq IS NOT NULL)
@@ -131,7 +131,12 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
 
   return {
     credential: (ref: Ref) => recoverCredential(ref, pool, config),
-    async start(tms: TmsClient, input: Start, opening?: string | ((reason: string, language: string | null) => string)): Promise<(Ref & { token?: string; greeting?: string }) | null> {
+    async start(
+      tms: TmsClient,
+      input: Start,
+      opening?: string | ((reason: string, language: string | null) => string),
+      onSuppressed?: () => void,
+    ): Promise<(Ref & { token?: string; greeting?: string }) | null> {
       const { apiKey, awb, scope } = input
       if (!isValidApiKey(apiKey) || !isValidAwb(awb)) return null
       const tenant =
@@ -144,7 +149,9 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
       if (result.kind !== 'found' || result.ndr.awb !== awb || result.ndr.status.toLowerCase() !== 'open')
         return null
       const n = result.ndr
-      return inTransaction(pool, async client => {
+      let suppressed = false
+      const started = await inTransaction(pool, async client => {
+        suppressed = false
         store.signal?.throwIfAborted()
         await bindTenant(client, { tenant, scope }, config.digest('tenant', apiKey))
         const stored = await client.query<{ customer: Buffer | null }>(
@@ -168,8 +175,10 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
           ],
         )
         if (!stored.rowCount) throw Error('Shipment identity conflict')
-        if (await applySuppression(client, config, { tenant, ndr: n.ndrId, customer: stored.rows[0]!.customer }))
+        if (await applySuppression(client, config, { tenant, ndr: n.ndrId, customer: stored.rows[0]!.customer })) {
+          suppressed = true
           return null
+        }
 
         const previous = await client.query<{ id: string; token_digest: Buffer }>(
           `SELECT conversation_id AS id,token_digest
@@ -182,7 +191,11 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         const digest = token ? config.digest('lookup', token) : null
         if (existing) {
           const row = await readConversation(client, ref)
-          if (!row?.authorized || row.closed || row.suppressed) return null
+          if (row?.suppressed) {
+            suppressed = true
+            return null
+          }
+          if (!row?.authorized || row.closed) return null
           if (
             digest &&
             (!digest.equals(existing.token_digest) || (await recoverCredential(ref, client, config)) !== apiKey)
@@ -212,7 +225,11 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         store.signal?.throwIfAborted()
         if (!opening) return { ...ref, token }
         const row = await readConversation(client, ref, true)
-        if (!row?.authorized || row.closed || row.suppressed || row.ndrStatus?.toLowerCase() !== 'open') return null
+        if (row?.suppressed) {
+          suppressed = true
+          return null
+        }
+        if (!row?.authorized || row.closed || row.ndrStatus?.toLowerCase() !== 'open') return null
         if (row.reasonCode !== n.reasonCode) throw Error('Shipment reason changed')
         const dynamic = typeof opening === 'function'
         const text = dynamic ? opening(row.reasonCode, row.language) : opening
@@ -220,6 +237,8 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         store.signal?.throwIfAborted()
         return { ...ref, token, greeting }
       }, options.budget)
+      if (!started && suppressed) onSuppressed?.()
+      return started
     },
 
     resume: (token: string) => resolve(token, 'active'),

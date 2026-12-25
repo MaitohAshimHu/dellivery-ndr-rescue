@@ -75,6 +75,7 @@ describe('delivery confirmation and outcome evidence', () => {
     [200, { data: { status: 'pending' } }, 'unconfirmed'],
     [200, { result: { shipment: { success: false } }, status: 'success' }, 'unconfirmed'],
     [200, { success: false, status: 'rejected' }, 'rejected'],
+    [200, { success: false, status: 'rejected', result: { idempotency_key: 'another-attempt' } }, 'unconfirmed'],
     [202, {}, 'unconfirmed'],
   ] as const)('uses negative, pending and contradictory signals for HTTP %s', (status, body, expected) => {
     const wire = deliveryWire('prepaid', awb, secret)

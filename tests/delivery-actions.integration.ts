@@ -18,7 +18,7 @@ import { startOutput, turnOutput } from '../shared/contracts.ts'
 
 type Fixture = { awb: string; key: string; reason: string; language?: string; phone?: string | null;
   effect?: DeliveryAction; scheduled?: boolean; outcome?: 'reject' | 'malformed' | 'lost' | 'unknown' | 401 | 403 | 404;
-  baseline?: 'timeout' | 'mismatch' }
+  baseline?: 'timeout' | 'mismatch' | 'nested_mismatch' }
 type Post = { awb: string; key: string; endpoint: string; body: string; idempotencyKey: string | null }
 const sentinel = 'SYNTHETIC-PRIVATE-PAYMENT-URL'
 const path = '/api/eval/conversations'
@@ -80,6 +80,7 @@ export async function deliveryActionChecks(pool: Pool, second: Pool, config: Con
         throw Error('Synthetic read timeout')
       }
       return Response.json({ awb: target.baseline === 'mismatch' ? 'wrong-awb' : target.awb, fixture_effect: target.effect ?? null, extra: sentinel,
+        ...(target.baseline === 'nested_mismatch' ? { data: { shipment: { awb_number: 'wrong-awb' } } } : {}),
         timeline: target.scheduled ? [{ event: 'reattempt_scheduled' }] : [],
         ...(target.awb === 'delivery-cod-alt' ? { status: 'open' } : {}),
         ...(target.awb === 'delivery-already-prepaid' ? { payment_mode: 'prepaid' } : {}) })
@@ -152,10 +153,10 @@ export async function deliveryActionChecks(pool: Pool, second: Pool, config: Con
 
   stage('delivery_prepaid_multilingual')
   const languages = [
-    ['en', 'switch to prepaid', /transport system switched/iu],
-    ['hinglish', 'prepaid kar do', /payment mode prepaid/iu],
-    ['hi', 'प्रीपेड कर दें', /प्रीपेड कर दिया/u],
-    ['ta', 'முன்பணமாக மாற்றுங்கள்', /முன்பணமாக மாற்றியுள்ளது/u],
+    ['en', 'switch to prepaid', /sent the payment link.*pending/iu],
+    ['hinglish', 'prepaid kar do', /payment link bhej diya.*pending/iu],
+    ['hi', 'प्रीपेड कर दें', /भुगतान लिंक भेज दिया.*बाकी/u],
+    ['ta', 'முன்பணமாக மாற்றுங்கள்', /கட்டண இணைப்பை அனுப்பியுள்ளது.*நிலுவை/u],
   ] as const
   for (const [language, initial, completed] of languages) {
     const fixture = setup(language, cod, { language })
@@ -329,7 +330,7 @@ export async function deliveryActionChecks(pool: Pool, second: Pool, config: Con
     const confirm = 'Confirm prepaid #' + proposal.version
     try {
       const receipt = await turn(chat.token, confirm)
-      assert.match(receipt, /switched this shipment/)
+      assert.match(receipt, /sent the payment link/)
       assert.equal(await turn(chat.token, confirm, appFor(second)), receipt)
     } finally {
       reset()
@@ -444,7 +445,7 @@ export async function deliveryActionChecks(pool: Pool, second: Pool, config: Con
   assert.equal(posts.length, count)
   assert.equal(shipmentRequests.filter(awb => awb === quota.awb).length, readsAndWrites)
   assert.equal((await actions(quota))[0].state, 'pending')
-  assert.match(await turn(q.token, quotaConfirm, appFor(second)), /switched this shipment/)
+  assert.match(await turn(q.token, quotaConfirm, appFor(second)), /sent the payment link/)
   assert.equal(forFixture(quota)[0]?.idempotencyKey, parked.idempotency_key)
 
   stage('delivery_default_unknown_receipt')
@@ -610,15 +611,42 @@ export async function deliveryActionChecks(pool: Pool, second: Pool, config: Con
   assert.equal(forFixture(rejectedStop).length, 1)
 
   for (const status of [401, 403, 404] as const) {
-    const fixture = setup('stop-auth-' + status, cod, { outcome: status, baseline: 'mismatch' })
+    const fixture = setup('stop-auth-' + status, cod, { outcome: status })
     const chat = await start(fixture)
     assert.equal(await turn(chat.token, 'STOP'), '')
     assert((await sessions.load(chat.ref))?.suppressed)
     const [action] = await actions(fixture)
     assert.equal(action.state, 'uncertain')
     assert.equal(action.outcome_code, 'unconfirmed')
+    assert.equal(action.attempt_count, 1)
+    assert(action.dispatch_started_at)
     await drain()
     assert.deepEqual(forFixture(fixture).map(post => post.idempotencyKey), [action.idempotency_key])
+  }
+
+  stage('delivery_legacy_optout_identity_conflict')
+  for (const baseline of ['mismatch', 'nested_mismatch'] as const) {
+    for (const background of [false, true]) {
+      const fixture = setup('stop-identity-' + baseline + '-' + background, cod, { baseline })
+      const chat = await start(fixture)
+      if (background) reservationsUntilDenial = 0
+      assert.equal(await turn(chat.token, 'STOP'), '')
+      assert((await sessions.load(chat.ref))?.suppressed)
+      if (background) {
+        assert.equal((await actions(fixture))[0].state, 'pending')
+        await due(fixture)
+        await drain()
+      }
+      assert.equal(forFixture(fixture).length, 0)
+      const [action] = await actions(fixture)
+      assert.equal(action.state, 'blocked')
+      assert.equal(action.attempt_count, 0)
+      assert.equal(action.dispatch_started_at, null)
+      const reads = shipmentRequests.filter(awb => awb === fixture.awb).length
+      assert.equal(reads, 1)
+      await drain()
+      assert.equal(shipmentRequests.filter(awb => awb === fixture.awb).length, reads)
+    }
   }
 
   stage('delivery_marked_customer_recovery')

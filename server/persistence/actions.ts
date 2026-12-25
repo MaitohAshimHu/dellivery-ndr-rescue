@@ -5,7 +5,7 @@ import { addressDispatchMarginMs } from '../tms/reliability.ts'
 import { addressFinalizationMs, decodeAddress } from '../tms/address.ts'
 import { deliveryCompletion, deliveryCopy } from '../delivery-copy.ts'
 import { decodeDeliveryAction, deliveryDispatchMarginMs, deliveryFinalizationMs, type ConfirmedDeliveryAction,
-  type DeliveryAction } from '../tms/delivery-actions.ts'
+  type DeliveryAction, type DeliveryEvidenceSource } from '../tms/delivery-actions.ts'
 import { isValidApiKey, isValidShipmentAwb } from '../tms/request-values.ts'
 import { responseCopy } from '../conversation-copy.ts'
 import { checkBudget, remainingMs } from '../db.ts'
@@ -144,6 +144,7 @@ async function transition(
   conversation: Conversation | null,
   source: Source,
   outcome: Outcome,
+  evidenceSource?: DeliveryEvidenceSource,
 ) {
   const retry = typeof outcome === 'object'
   if (retry && (outcome.retry !== 'verified_safe' || source === 'reconciliation')) throw Error('Unsafe replay')
@@ -181,12 +182,14 @@ async function transition(
     await append(client, store.config, conversation, 'assistant', deliveryCompletion(conversation.language, item.kind), item.proposal_version)
     await event(client, conversation, 'message_saved', 'assistant', item.proposal_version, item.action_id)
   }
+  const storedEvidence = state === 'succeeded' ? evidenceSource ?? null : null
   const result = await client.query(
     `UPDATE actions SET state=$3,outcome_code=$4,updated_at=clock_timestamp(),
     next_retry_at=clock_timestamp()+$5 * interval '1 millisecond',
     dispatch_started_at=CASE WHEN $3='pending' THEN NULL ELSE dispatch_started_at END,
     completed_at=CASE WHEN $3 IN ('failed','succeeded') THEN clock_timestamp() END,
-    lease_token=NULL,lease_expires_at=NULL,result_message_seq=$9,address_receipt=$10,delivery_receipt=$11
+    lease_token=NULL,lease_expires_at=NULL,result_message_seq=$9,address_receipt=$10,delivery_receipt=$11,
+    evidence_source=$12
     WHERE tenant_id=$1 AND action_id=$2 AND (
       (state='processing' AND lease_token=$6 AND lease_expires_at>clock_timestamp()) OR
       ($7 AND state='processing' AND lease_expires_at<=clock_timestamp() AND dispatch_started_at IS NOT NULL) OR
@@ -200,7 +203,7 @@ async function transition(
       typeof source === 'object' ? source.lease : null,
       source === 'expired',
       source === 'reconciliation',
-      resultSequence, addressSequence, deliverySequence,
+      resultSequence, addressSequence, deliverySequence, storedEvidence,
     ],
   )
   if (!result.rowCount) {
@@ -210,6 +213,13 @@ async function transition(
   const row = { tenant: tenant.tenant, ndr: item.ndr_id, id: item.conversation_id }
   await event(client, row, versioned && outcome === 'cancelled' ? 'action_cancelled' : 'action_' + state,
     'system', item.proposal_version, item.action_id)
+  if (storedEvidence) {
+    await event(client, row, storedEvidence === 'sync_corroborated' ? 'action_evidence_corroborated' : 'action_evidence_keyed',
+      'system', item.proposal_version, item.action_id)
+  }
+  if (state === 'succeeded' && item.kind === 'prepaid') {
+    await event(client, row, 'payment_link_initiated', 'system', item.proposal_version, item.action_id)
+  }
   if (versioned && (outcome === 'confirmed' || outcome === 'rejected')) {
     const receipt = source === 'reconciliation' ? 'action_evidence_' + outcome : 'action_rejection_received'
     await event(client, row, receipt, 'system', item.proposal_version, item.action_id)
@@ -224,7 +234,8 @@ async function transition(
   }
   if (versioned && (conversation.owner !== 'bot' || (state === 'succeeded' && !resultSequence))) return true
   if (state === 'succeeded') {
-    await close(client, store.config, conversation, item.kind === 'rto' ? 'rto' : 'resolved')
+    const closeReason = item.kind === 'rto' ? 'rto' : item.kind === 'prepaid' ? 'payment_pending' : 'resolved'
+    await close(client, store.config, conversation, closeReason)
   } else if (state !== 'pending') {
     await client.query(
       `UPDATE conversations SET state=$3,updated_at=clock_timestamp(),version=version+1,
@@ -376,13 +387,14 @@ export function recordOutcome(
   store: Store,
   claim: Claim,
   outcome: Exclude<Outcome, 'cancelled' | 'lease_expired'>,
+  evidenceSource?: DeliveryEvidenceSource,
 ) {
   return withAction(store, claim, claim.action, async (client, item, row) => {
     if (!item.dispatch_started_at || item.state !== 'processing') return false
     if ((item.address_wire || item.delivery_wire || claim.deliveryKind) && typeof outcome === 'object') return false
     if (item.delivery_wire && item.kind !== claim.deliveryKind) return false
     if (item.payload_version === 1 && (outcome === 'confirmed' || typeof outcome === 'object')) return false
-    return transition(client, store, claim, item, row, claim, outcome)
+    return transition(client, store, claim, item, row, claim, outcome, evidenceSource)
   })
 }
 
@@ -669,11 +681,25 @@ export function deferUnmarkedWireAction(store: Store, claim: Claim, reason: PreD
 
 export const deferAddress = deferUnmarkedWireAction
 
-export function blockUnmarkedDelivery(store: Store, claim: Claim) {
+export function blockUnmarkedAddress(store: Store, claim: Claim) {
   return withAction(store, claim, claim.action, (client, item) => {
-    if (!item.delivery_wire || item.kind !== claim.deliveryKind || item.state !== 'processing' || item.dispatch_started_at)
+    if (!item.address_wire || item.state !== 'processing' || item.dispatch_started_at)
       return Promise.resolve(false)
     return blockRow(client, claim, item, 'review')
+  })
+}
+
+export function blockUnmarkedDelivery(store: Store, claim: Claim, reasonEvent?: 'action_already_suppressed') {
+  return withAction(store, claim, claim.action, async (client, item) => {
+    if (!((item.delivery_wire || item.kind === 'opt_out') &&
+      item.kind === claim.deliveryKind && item.state === 'processing' && !item.dispatch_started_at))
+      return false
+    const blocked = await blockRow(client, claim, item, 'review')
+    if (blocked && reasonEvent) {
+      await event(client, { tenant: claim.tenant, ndr: item.ndr_id, id: item.conversation_id },
+        reasonEvent, 'system', item.proposal_version, item.action_id)
+    }
+    return blocked
   })
 }
 
@@ -780,7 +806,8 @@ export function deliveryActionResult(store: Store, ref: Ref, action: string) {
     const item = await currentDeliveryAction(client, row)
     if (!row.authorized || row.suppressed || row.owner !== 'bot' || item?.id !== action) return null
     if (row.closed) {
-      if (!item.receipt || item.state !== 'succeeded' || row.closeReason !== (item.kind === 'rto' ? 'rto' : 'resolved')) return null
+      const expectedClose = item.kind === 'rto' ? 'rto' : item.kind === 'prepaid' ? 'payment_pending' : 'resolved'
+      if (!item.receipt || item.state !== 'succeeded' || row.closeReason !== expectedClose) return null
       const result = await client.query<{ content_ciphertext: Buffer }>(
         `SELECT content_ciphertext FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND sequence_no=$3
          AND proposal_version=$4 AND actor='assistant' AND content_ciphertext IS NOT NULL AND purge_after>clock_timestamp()`,

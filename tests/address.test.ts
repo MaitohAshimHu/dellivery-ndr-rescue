@@ -58,10 +58,133 @@ it.each([
   expect(addressCopy(language).prompt(draft!, 4)).toContain('#4')
 })
 
-it.each([404, 429, 500, 503, 302, 204])('treats HTTP %i as unavailable', async status => {
-  const client = createAddressClient(async () => new Response(null, { status }), createTmsReliability())
+it.each([401, 403, 404, 429, 500, 503, 302, 204])('treats HTTP %i as unavailable', async status => {
+  const request = vi.fn(async () => new Response(null, { status }))
+  const client = createAddressClient(request, createTmsReliability({ sleep: async () => true }))
   expect(await client.check('fixture', '111111', budget())).toBe('unavailable')
+  expect(request).toHaveBeenCalledTimes(status === 500 || status === 503 ? 3 : 1)
 })
+
+const pinSuccess = () => Response.json({ pincode: '111111', serviceable: true, extra: 'PRIVATE_SENTINEL' })
+
+it.each([500, 502, 503, 504, 'transport'] as const)('recovers a transient PIN GET failure (%s)', async failure => {
+  const request = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+    if (failure === 'transport') throw Error('PRIVATE_SENTINEL')
+    return new Response(null, { status: failure })
+  }).mockResolvedValueOnce(pinSuccess())
+  const reportPin = vi.fn()
+  const client = createAddressClient(request, createTmsReliability({ sleep: async () => true }), { reportPin })
+  expect(await client.check('fixture', '111111', budget(), true)).toBe('serviceable')
+  expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET'])
+  expect(reportPin).not.toHaveBeenCalled()
+})
+
+it('readmits each PIN attempt and backs off twice before success', async () => {
+  const trace: string[] = []
+  const transport = createTmsReliability({
+    random: () => 0.5,
+    sleep: async ms => { trace.push(String(ms)); return true },
+    limiter: {
+      tryAcquire: () => { trace.push('admit'); return { kind: 'admitted' } },
+      imposeCooldown: () => { throw Error('Unexpected cooldown') },
+    },
+  })
+  let calls = 0
+  const client = createAddressClient(async () => {
+    trace.push('GET')
+    return ++calls === 3 ? pinSuccess() : new Response(null, { status: 502 })
+  }, transport)
+  expect(await client.check('fixture', '111111', budget())).toBe('serviceable')
+  expect(trace).toEqual(['admit', 'GET', '300', 'admit', 'GET', '600', 'admit', 'GET'])
+})
+
+it('retries a PIN attempt timeout within the same turn and keeps the finalization reserve', async () => {
+  vi.useFakeTimers()
+  try {
+    const request = vi.fn<typeof fetch>().mockImplementation(() => new Promise(() => {}))
+    const client = createAddressClient(request, createTmsReliability({ random: () => 0.5 }))
+    const pending = client.check('fixture', '111111', budget())
+    await vi.advanceTimersByTimeAsync(4299)
+    expect(request).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(request).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(450)
+    expect(request.mock.calls[1]![1]?.signal?.aborted).toBe(true)
+    expect(await pending).toBe('unavailable')
+    expect(request).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it.each(['deadline', 'cancel'] as const)('stops PIN retries on %s during backoff', async mode => {
+  let elapsed = 0
+  const controller = new AbortController()
+  const sleep = vi.fn(async () => {
+    if (mode === 'cancel') controller.abort()
+    else elapsed = 5000
+    return true
+  })
+  const request = vi.fn(async () => new Response(null, { status: 503 }))
+  const client = createAddressClient(request, createTmsReliability({ now: () => elapsed, sleep }))
+  expect(await client.check('fixture', '111111', { ...budget(), signal: controller.signal })).toBe('unavailable')
+  expect(sleep).toHaveBeenCalledTimes(1)
+  expect(request).toHaveBeenCalledTimes(1)
+})
+
+it.each([true, false])('stops on PIN 429 and coordinates cooldown (Retry-After present: %s)', async supplied => {
+  const imposeCooldown = vi.fn()
+  const transport = createTmsReliability({
+    random: () => 0.5,
+    limiter: { tryAcquire: () => ({ kind: 'admitted' }), imposeCooldown },
+  })
+  const request = vi.fn(async () => new Response(null, {
+    status: 429, headers: supplied ? { 'Retry-After': '2' } : {},
+  }))
+  expect(await createAddressClient(request, transport).check('fixture', '111111', budget())).toBe('unavailable')
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(imposeCooldown).toHaveBeenCalledExactlyOnceWith(expect.any(String), supplied ? 2000 : 300)
+})
+
+it.each(['status', 'outcome'])('checks both directions of exact PIN serviceability in %s', async field => {
+  for (const token of ['unserviceable', 'un_serviceable', 'un-serviceable', 'unServiceable', 'un.serviceable',
+    'UN  SERVICEABLE', 'un_serviceable!', 'not_serviceable', 'not_serviceable!', 'notServiceable', 'not.serviceable',
+    'not-serviceable', 'NOT  SERVICEABLE', ' NOT-SERVICEABLE ', ' Not  Serviceable ',
+    'non_serviceable', 'nonServiceable', 'non-serviceable', 'nonserviceable']) {
+    const negative = { pincode: '111111', serviceable: false, [field]: token }
+    expect(decodePinResponse(negative, '111111')).toBe('unserviceable')
+    const request = vi.fn(async () => Response.json({ ...negative, serviceable: true }))
+    const client = createAddressClient(request, createTmsReliability())
+    expect(await client.check('fixture', '111111', budget())).toBe('unavailable')
+    expect(request).toHaveBeenCalledTimes(1)
+  }
+  const negative = { pincode: '111111', serviceable: false }
+  expect(decodePinResponse({ ...negative, [field]: ' SERVICEABLE ' }, '111111')).toBe('unavailable')
+  expect(decodePinResponse({ ...negative, [field]: 'serviceable!' }, '111111')).toBe('unavailable')
+  expect(decodePinResponse({ ...negative, [field]: 'ok' }, '111111')).toBe('unserviceable')
+  expect(decodePinResponse({ ...negative, [field]: 'unknown_serviceable' }, '111111')).toBe('unserviceable')
+})
+
+it('treats explicit PIN rejection, recognized redirects and contradictory signals as terminal', async () => {
+  const redirected = new Response(null, { status: 503 })
+  Object.defineProperty(redirected, 'redirected', { value: true })
+  for (const [response, expected] of [
+    [redirected, 'unavailable'],
+    [Response.json({ pincode: '111111', serviceable: false }), 'unserviceable'],
+    [Response.json({ pincode: '111111', serviceable: true, status: 'serviceable', outcome: 'unserviceable' }), 'unavailable'],
+    [Response.json({ pincode: '111111', serviceable: true, status: 'serviceable', outcome: 'un_serviceable' }), 'unavailable'],
+    [Response.json({ pincode: '111111', serviceable: true, status: 'serviceable', outcome: 'notServiceable' }), 'unavailable'],
+    [Response.json({ pincode: '111111', serviceable: true, status: 'not.serviceable', outcome: 'serviceable' }), 'unavailable'],
+    [Response.json({ pincode: '111111', serviceable: false, status: 'not_serviceable', outcome: 'serviceable' }), 'unavailable'],
+    [Response.json({ pincode: '111111', serviceable: false, status: 'un_serviceable', outcome: 'serviceable' }), 'unavailable'],
+    [Response.json({ pincode: '111111', serviceable: false, status: 'nonServiceable', outcome: 'SERVICEABLE' }), 'unavailable'],
+  ] as const) {
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response).mockResolvedValueOnce(pinSuccess())
+    expect(await createAddressClient(request, createTmsReliability()).check('fixture', '111111', budget())).toBe(expected)
+    expect(request).toHaveBeenCalledTimes(1)
+  }
+})
+
 it.each([{ serviceable: false }, { pincode: '111111', serviceable: true, pending: true },
   { pincode: '222222', serviceable: false }, { pincode: '111111', serviceable: 'false' }])(
   'fails closed on ambiguous serviceability %#', async value => {
@@ -78,6 +201,51 @@ it('skips admission for malformed PIN and expired budget', async () => {
   await client.check('fixture', '012345', budget())
   await client.check('fixture', '123456', { ...budget(), remainingMs: () => 0 })
   expect(calls).toBe(0)
+})
+
+it.each([
+  [new Response('PRIVATE_SENTINEL', { status: 429, headers: { 'Retry-After': '5' } }), 'http_failure', 429],
+  [new Response('PRIVATE_SENTINEL', { status: 401 }), 'http_failure', 401],
+  [new Response('PRIVATE_SENTINEL'), 'malformed_response', 200],
+  [Response.json({ pincode: 111111, serviceable: true }), 'invalid_pincode', 200],
+  [Response.json({ pincode: '111111', serviceable: 'PRIVATE_SENTINEL' }), 'invalid_serviceability', 200],
+  [Response.json({ pincode: '222222', serviceable: true }), 'pincode_mismatch', 200],
+  [Response.json({ pincode: '111111', serviceable: true, error: 'PRIVATE_SENTINEL' }), 'conflicting_response', 200],
+  [null, 'unavailable', undefined],
+] as const)('reports only bounded confirmation PIN failure evidence %#', async (response, reason, status) => {
+  const reportPin = vi.fn()
+  const request = vi.fn(async () => {
+    if (!response) throw Error('PRIVATE_SENTINEL')
+    return response
+  })
+  const client = createAddressClient(request, createTmsReliability({ sleep: async () => true }), { reportPin })
+  expect(await client.check('KEY_SENTINEL', '111111', budget(), true)).toBe('unavailable')
+  expect(request).toHaveBeenCalledTimes(response === null ? 3 : 1)
+  expect(reportPin.mock.calls).toEqual([['address_pin_confirmation', reason, status, {
+    request_started: true, ...(status === 429 ? { retry_after_present: true, cooldown_failed: false } : {}),
+  }]])
+})
+
+it('distinguishes PIN budget, admission and quota coordination failures before fetch', async () => {
+  const reportPin = vi.fn()
+  const request = vi.fn<typeof fetch>()
+  const transport = createTmsReliability()
+  vi.spyOn(transport, 'readPin')
+    .mockResolvedValueOnce({ kind: 'rate_limit', rateLimitSource: 'local' })
+    .mockResolvedValueOnce({ kind: 'rate_limit', rateLimitSource: 'upstream' })
+    .mockResolvedValueOnce({ kind: 'missing_configuration', variables: ['PRIVATE_SENTINEL'] })
+    .mockResolvedValueOnce({ kind: 'quota_coordination_unavailable' })
+    .mockResolvedValueOnce({ kind: 'timeout' })
+    .mockResolvedValueOnce({ kind: 'cancelled' })
+  const client = createAddressClient(request, transport, { reportPin })
+  for (const reason of ['deadline_reserve', 'local_rate_limit', 'upstream_cooldown', 'missing_configuration',
+    'quota_coordination_unavailable', 'timeout', 'cancelled']) {
+    const time = reason === 'deadline_reserve' ? { ...budget(), remainingMs: () => 250 } : budget()
+    expect(await client.check('KEY_SENTINEL', '111111', time)).toBe('unavailable')
+    expect(reportPin.mock.calls).toEqual([['address_pin_proposal', reason, undefined, { request_started: false }]])
+    reportPin.mockClear()
+  }
+  expect(request).not.toHaveBeenCalled()
 })
 
 it('runs offline by default and rejects partial approvals and supplied targets before transport', async () => {
@@ -207,7 +375,7 @@ it('reserves time for dispatch before entering address authorization', async () 
 })
 
 it.each([[400, 'rejected'], [422, 'rejected'], [401, 'unconfirmed'], [403, 'unconfirmed'],
-  [201, 'confirmed'], [202, 'confirmed']] as const)('classifies address HTTP %i with exact evidence', async (status, expected) => {
+  [201, 'confirmed'], [202, 'unconfirmed']] as const)('classifies address HTTP %i with exact evidence', async (status, expected) => {
   const wire = addressWire()
   const client = createAddressClient(async () => Response.json({ awb: wire.awb, updated: true,
     address: JSON.parse(wire.body), idempotency_key: wire.idempotencyKey }, { status }), createTmsReliability())
@@ -358,6 +526,18 @@ it('writes exactly once via createAddressClient after valid confirmation and ign
 const pinCheck = ['--sandbox', '--case', 'pin-check']
 const candidateKeys = ['candidate_index', 'pin_http', 'pincode_type', 'serviceable_type',
   'pincode_matches', 'serviceable_true', 'extra_field_count']
+
+it('stops discovery at six PIN GETs even when the last candidate returns 503', async () => {
+  const seen: string[] = []
+  const result = await probe(pinCheck, async url => {
+    const pincode = new URL(String(url)).pathname.split('/').pop()!
+    seen.push(pincode)
+    return seen.length === 6 ? new Response(null, { status: 503 }) : Response.json({ pincode, serviceable: false })
+  }, createTmsReliability(), 'fixture')
+  expect(result).toMatchObject({ ok: false, failure: 'provider_unavailable' })
+  expect(seen).toEqual(pinCandidates.map(candidate => candidate.pin))
+  expect(seen).toHaveLength(6)
+})
 
 it('discovers the first serviceable candidate via GET only, skips unserviceable ones, and stops early', async () => {
   const seen: { method: string; url: string }[] = []

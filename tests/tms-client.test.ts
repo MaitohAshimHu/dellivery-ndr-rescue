@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
+import { persistenceConfig } from '../server/persistence/protection.ts'
 import { createTmsClient } from '../server/tms/client.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
 
@@ -34,6 +36,46 @@ function fakeResponse(body: unknown) {
 }
 
 describe('TMS AWB lookup', () => {
+  describe('trusted customer.phone identity', () => {
+    const domestic = '9000000001'
+    const config = persistenceConfig({
+      IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
+      DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
+    })
+    const reportFailure = vi.fn()
+    const lookup = (customer: unknown, tenant = 'tenant-a') => createTmsClient({
+      fetch: fakeResponse(envelope([record({ customer, phone: domestic })])),
+      maxAttempts: 1, reliability: createTmsReliability(), reportFailure,
+    }).lookupNdr({ apiKey, awb, identity: { tenant, config } })
+
+    it('matches the existing qualified digest without exporting the phone or sharing it across tenants', async () => {
+      const expected = config.customer('tenant-a', '+91 ' + domestic)
+      expect(expected).not.toBeNull()
+      expect(config.customer('tenant-a', domestic)).toBeNull()
+      const result = await lookup({ phone: domestic })
+      expect(result).toMatchObject({ kind: 'found', customerRef: expected })
+      expect(await lookup({ phone: '+91-' + domestic })).toEqual(result)
+      expect(await lookup({ phone: domestic }, 'tenant-b')).toMatchObject({
+        kind: 'found', customerRef: config.customer('tenant-b', '+91' + domestic),
+      })
+      expect(config.customer('tenant-b', '+91' + domestic)).not.toEqual(expected)
+      expect(JSON.stringify(result)).not.toContain(domestic)
+      expect(reportFailure).not.toHaveBeenCalled()
+    })
+
+    it('rejects ambiguous inputs and ignores unverified alternative fields', async () => {
+      for (const phone of [undefined, null, Number(domestic), '', '9000XXXX01', '9999999999',
+        '+919999999999', '0' + domestic, '91' + domestic, '+44' + domestic, domestic + 'x',
+        ' ' + domestic, domestic + '\n', '90000 00001', '９' + domestic.slice(1), '5000000001']) {
+        expect(await lookup({ phone, mobile: domestic, phone_number: domestic })).toMatchObject({
+          kind: 'found', customerRef: null,
+        })
+      }
+      expect(await lookup(undefined)).toMatchObject({ kind: 'found', customerRef: null })
+      expect(reportFailure).not.toHaveBeenCalled()
+    })
+  })
+
   it('returns only the validated projection of an exact AWB match, even without per_page', async () => {
     const request = fakeResponse(envelope([record()]))
     const client = singleAttemptClient({ fetch: request })

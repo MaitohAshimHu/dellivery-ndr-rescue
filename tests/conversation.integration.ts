@@ -171,10 +171,11 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
   let confirmedReads = 0
   const normalizationClient = createAddressClient(async (url, init) => {
     assert.equal(init?.method, 'GET')
-    if (String(url).endsWith('/222222') && ++confirmedReads > 1 && confirmedReads <= 3)
+    // One successful preview, then two confirmations that each exhaust three attempts.
+    if (String(url).endsWith('/222222') && ++confirmedReads > 1 && confirmedReads <= 7)
       return new Response(null, { status: 503 })
     return addressFetch(url, init)
-  }, createTmsReliability())
+  }, createTmsReliability({ sleep: async () => true }))
   const service = conversationService(store, reader, undefined, normalizationClient)
   const turnBudget = () => ({ signal: new AbortController().signal, deadlineMs: Date.now() + 5000 })
   const direct = async (text: string) => turnOutput.parse(await service.turn(normRef, text, turnBudget())).messages[0]?.text ?? ''
@@ -189,8 +190,10 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
   assert.equal(await direct(' Confirm #999. '), positional)
   assert.deepEqual(await loadProposal(store, normRef), presentedAddress)
   assert.match(await direct('Confirm #3 '), /unavailable/)
+  assert.equal(confirmedReads, 4)
   assert.match(await direct('Confirm #3.'), /unavailable/)
-  assert.equal(confirmedReads, 3)
+  assert.equal(confirmedReads, 7)
+  assert.deepEqual(await loadProposal(store, normRef), presentedAddress)
   const priorReads = checks.length
   await direct('City: Newtown; PIN: 012345')
   const partial = await loadProposal(store, normRef)
@@ -318,7 +321,7 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
     let deny = false
     let observedAddress: unknown
     const delayMs = mode === 'quota' ? 90000 : mode === 'grant' ? 3000 : 1
-    const reliability = createTmsReliability({ limiter: {
+    const reliability = createTmsReliability({ sleep: async () => true, limiter: {
       tryAcquire: () => deny ? { kind: 'deferred', delayMs, source: 'upstream' } : { kind: 'admitted' },
       imposeCooldown() {},
     } })
@@ -338,8 +341,8 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
         if (mode === 'observed' && new URL(String(url)).pathname === '/v1/shipments/' + awb)
           return Response.json({ awb, address: observedAddress, status: 'synthetic_unknown' })
         reads++
-        if (reads === 2) return new Response(null, { status: 503 })
-        deny = reads >= 3 && !['reject', 'lost', 'beforeRead', 'observed'].includes(mode)
+        if (reads >= 2 && reads <= 4) return new Response(null, { status: 503 })
+        deny = reads >= 5 && !['reject', 'lost', 'beforeRead', 'observed'].includes(mode)
         return Response.json({ pincode: '222222', serviceable: true })
       }
       writes++
@@ -362,6 +365,7 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
     const marker = prompt.match(/Confirm #\d+/)?.[0]
     assert(marker)
     assert.match(await message(token, marker, server), /unavailable/)
+    assert.equal(reads, 4)
     assert.equal(writes, 0)
     if (mode === 'beforeRead') {
       assert.match(await message(token, marker, server), /unverified/)

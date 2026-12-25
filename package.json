@@ -25,6 +25,7 @@
     "tms:inspect": "node --env-file-if-exists=.env scripts/tms-inspect.mjs",
     "tms:shipment-inspect": "node --env-file-if-exists=.env scripts/tms-shipment-inspect.ts",
     "tms:reattempt-recover": "node --env-file-if-exists=.env scripts/tms-reattempt-recover.ts",
+    "tms:optout-inspect": "node --env-file-if-exists=.env scripts/tms-optout-inspect.ts",
     "tms:verify": "node --env-file-if-exists=.env scripts/tms-verify.ts"
   },
   "dependencies": {

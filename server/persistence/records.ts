@@ -45,7 +45,7 @@ export interface Conversation extends Ref {
   hasInbound: boolean
   identified: boolean
   suppressed: boolean
-  closeReason?: 'stop' | 'resolved' | 'rto' | 'closed' | null
+  closeReason?: 'stop' | 'resolved' | 'rto' | 'payment_pending' | 'closed' | null
 }
 
 export async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>, budget?: DatabaseBudget) {
@@ -212,7 +212,7 @@ export async function close(
   client: PoolClient,
   config: Config,
   row: Conversation,
-  reason: 'stop' | 'resolved' | 'rto' | 'closed',
+  reason: 'stop' | 'resolved' | 'rto' | 'payment_pending' | 'closed',
 ) {
   if (row.closed) return
   await invalidateProposal(client, row)
@@ -221,7 +221,7 @@ export async function close(
     `UPDATE conversations SET state=$3,closed_at=clock_timestamp(),close_reason=$4,
     action_version=CASE WHEN $4='stop' OR $4='closed' THEN NULL ELSE action_version END,
     updated_at=clock_timestamp(),version=version+1 WHERE tenant_id=$1 AND conversation_id=$2`,
-    [row.tenant, row.id, reason === 'resolved' || reason === 'rto' ? 'resolved' : 'closed', reason],
+    [row.tenant, row.id, reason === 'resolved' || reason === 'rto' || reason === 'payment_pending' ? 'resolved' : 'closed', reason],
   )
   if (reason === 'stop' || reason === 'closed') await cancelUndispatchedDeliveryChanges(client, row)
   await client.query(
