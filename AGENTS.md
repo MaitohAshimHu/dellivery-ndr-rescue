@@ -20,6 +20,7 @@ Use the same project rules with any coding assistant. Start with this file, READ
 - Keep public documentation aligned with actual implementation and verified evidence. Update relevant docs whenever behavior changes.
 - Separate planned, implemented, locally tested, sandbox-verified and hosted functionality. Distinguish automated/synthetic tests from operator-run live checks.
 - Keep AI usage disclosures factual and concise. Clearly distinguish development assistance from runtime AI functionality.
+- Maintain exactly one row per calendar day in `Asia/Kolkata` (IST) in the `README.md` AI Usage Log. Consolidate same-day additions into that day's single row listing all tools actually used, without duplicating dates or turning the README into a commit diary.
 - Never include raw pilot records, credentials, customer PII or internal handoff content in public docs. Use synthetic examples and aggregate evidence only.
 - Do not make unsupported claims about historical data handling, authorship, regulatory compliance or unmeasured accuracy.
 - Preserve the two-page limit on `docs/discovery.md`.

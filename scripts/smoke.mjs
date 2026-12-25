@@ -24,6 +24,13 @@ try {
   assert.match(html, /id="root"/)
   const asset = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1]
   assert.ok(asset && (await fetch(url + asset)).ok)
+  for (const route of ['/ops', '/ops/login', '/preview', '/ops/conversations/11111111-1111-4111-8111-111111111111']) {
+    const page = await fetch(url + route)
+    assert.equal(page.status, 200, route)
+    assert.equal(page.headers.get('x-content-type-options'), 'nosniff', route)
+    assert.equal(page.headers.get('x-frame-options'), 'DENY', route)
+    assert.match(await page.text(), /id="root"/, route)
+  }
   const days = await (await fetch(url + '/api/window')).json()
   assert.equal(days.length, 4)
   const res = await fetch(url + '/api/preview', {
@@ -31,10 +38,18 @@ try {
     body: JSON.stringify({ date: days.find(d => d.eligible).date, slot: 'evening' }),
   })
   assert.equal((await res.json()).kind, 'preview')
-  for (const path of ['/.env', '/package.json', '/server/app.ts', '/private/pilot/ndr_events.jsonl']) {
-    assert.equal((await fetch(url + path)).status, 404)
+  for (const path of [
+    '/.env',
+    '/package.json',
+    '/server/app.ts',
+    '/private/pilot/ndr_events.jsonl',
+    '/ops/unknown',
+    '/ops/conversations/not-a-uuid',
+    '/api/ops/unknown',
+  ]) {
+    assert.equal((await fetch(url + path)).status, 404, path)
   }
-  console.log('Production smoke passed: UI, asset, API, preview and private path checks.')
+  console.log('Production smoke passed: UI, SPA routes, asset, API, preview and private path checks.')
 } finally {
   child.kill()
 }

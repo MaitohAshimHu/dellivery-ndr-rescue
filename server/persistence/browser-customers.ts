@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg'
 import { isStop } from '../conversation-intent.ts'
 import { browserTokenPattern, newBrowserToken } from './browser-operators.ts'
+import { conversations } from './conversations.ts'
 import { inTransaction, readConversation, type Ref, type Store } from './records.ts'
 import { recordStop } from './suppressions.ts'
 
@@ -102,7 +103,25 @@ export function customerAuth(store: Store) {
     })
   }
 
-  return { issueGrant, revokeGrant, exchange, resolve, logout, stop }
+  // Limited human-owned inbound flow (plus STOP). Automated customer write-back stays disabled.
+  async function inbound(token: string | undefined, text: string): Promise<'suppressed' | 'accepted' | 'human_required' | 'unauthorized'> {
+    if (!token || !browserTokenPattern.test(token)) return 'unauthorized'
+    if (isStop(text)) return await stop(token, text) ? 'suppressed' : 'unauthorized'
+    return inTransaction(pool, async client => {
+      const candidate = await findSession(client, token)
+      if (!candidate || !await lockDemoTenant(client, candidate.tenant)) return 'unauthorized'
+      const ref = await findSession(client, token, true)
+      if (!ref) return 'unauthorized'
+      const row = await readConversation(client, ref, true)
+      if (!row?.authorized || !row.identified || row.closed || row.suppressed) return 'unauthorized'
+      if (row.owner !== 'human') return 'human_required'
+      const result = await conversations(pool, config, { ...store, transactionClient: client }).inbound(ref, text)
+      if (result.suppressed) return 'suppressed'
+      return result.accepted ? 'accepted' : 'unauthorized'
+    })
+  }
+
+  return { issueGrant, revokeGrant, exchange, resolve, logout, stop, inbound }
 }
 
 export async function pruneBrowserAuth(pool: Pool) {

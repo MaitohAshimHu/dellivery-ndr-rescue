@@ -27,7 +27,7 @@ flowchart TD
   R <--> T["Sandbox TMS"]
 ```
 
-The browser currently previews scheduling through `/api/window` and `/api/preview`. The live sandbox checks used the evaluator API. Demo polling stores NDRs under a separate scope. Customer chat, the operations console and external reminder delivery are pending integrations.
+The browser serves a public entry at `/`, operator login at `/ops/login`, the authenticated Operations Console at `/ops` and `/ops/conversations/:uuid`, and keeps the standalone scheduling preview at `/preview`. The live sandbox checks used the evaluator API. Demo polling stores NDRs under a separate scope. Automated customer chat and external reminder delivery remain pending integrations.
 
 ## Implemented evaluator lifecycle
 
@@ -120,7 +120,7 @@ Each runtime PIN check allows up to three total GET attempts for transport error
 
 ## PostgreSQL persistence
 
-Use [the migration runner](scripts/db-init.ts) on a verified application database. It serializes installation with an advisory lock and records each applied filename in `schema_migrations`. Keep applied files immutable. Fresh installation through `011`, upgrades preserving prior ledger rows, concurrent migration and repeat execution passed against isolated PostgreSQL 17.
+Use [the migration runner](scripts/db-init.ts) on a verified application database. It serializes installation with an advisory lock and records each applied filename in `schema_migrations`. Keep applied files immutable. Migrations `001`–`011` cover core persistence, actions and browser auth; `012.sql` adds partial demo-scoped inbox indexes and `suppressions_by_ndr`.
 
 | Records | Responsibility |
 | --- | --- |
@@ -133,11 +133,13 @@ Use [the migration runner](scripts/db-init.ts) on a verified application databas
 
 Credentials, messages, proposals and action bodies use AES-256-GCM. HMAC-SHA256 protects lookup and customer references. Deployments sharing a database need stable, distinct identity and encryption keys. Key rotation requires a coordinated migration.
 
-### Browser authentication
+### Browser authentication and operations console
 
-Hono mounts operator endpoints under `/api/ops` and customer endpoints under `/api/customer`. An operator authenticates against a provisioned account and takes its UUID and tenant from PostgreSQL. A customer exchanges a short-lived grant for a fixed conversation reference. Exchange locks the demo tenant, rechecks the conversation, consumes the grant, and inserts the session in one transaction. The cookie names, digest domains and PostgreSQL tables for the two browser roles are independent. Evaluator routes keep their own authentication and deadlines.
+Hono mounts operator auth and operations routes under `/api/ops` and customer routes under `/api/customer`. An operator authenticates against a provisioned account and takes its UUID and tenant from PostgreSQL. Operations endpoints cover `GET /api/ops/conversations` (combined filters, single-query queue counts and microsecond keyset cursor pagination), `GET /api/ops/conversations/:id`, sequence-cursor `GET /api/ops/conversations/:id/messages` (honoring retention/purge), allowlisted `GET /api/ops/conversations/:id/timeline`, `POST /api/ops/conversations/:id/takeover` and `POST /api/ops/conversations/:id/messages` (server-resolved localized templates or policy-checked text). All reads verify the active session inside the same read-only snapshot; mutations acquire the demo tenant lock, re-verify the operator session `FOR SHARE OF o, s`, and lock `(ndr_events, conversations)`. Takeover rejects suppressed, closed, revoked and already-assigned human conversations (even with a fresh version) and reuses `takeOver()`; replies reuse `conversations.reply()`. The UI polls only PostgreSQL-backed read APIs (3 s while visible/active, 10 s when idle, exponential backoff on errors, paused when hidden) and never triggers TMS calls.
 
-The customer STOP endpoint rechecks the session after acquiring the tenant lock and holds the session row through the shared suppression transaction. An otherwise valid customer session can record STOP after closure or human takeover. Active customer session lookup requires an open, unsuppressed conversation. Browser STOP records local suppression and pending opt-out work. Demo TMS dispatch is deferred.
+A customer exchanges a short-lived grant for a fixed conversation reference. Exchange locks the demo tenant, rechecks the conversation, consumes the grant, and inserts the session in one transaction. The cookie names, digest domains and PostgreSQL tables for the two browser roles are independent. Evaluator routes keep their own authentication and deadlines.
+
+The customer STOP endpoint rechecks the session after acquiring the tenant lock and holds the session row through the shared suppression transaction. An otherwise valid customer session can record STOP after closure or human takeover. Active customer session lookup requires an open, unsuppressed conversation. `POST /api/customer/messages` accepts STOP or inbound messages strictly for human-owned demo conversations (zero bot replies or TMS writes). Demo TMS dispatch is deferred.
 
 ### STOP and background work
 

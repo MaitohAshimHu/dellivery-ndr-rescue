@@ -2,7 +2,7 @@
 
 When a delivery fails, the customer may want another slot, a corrected address or a way to pay online. Dellivery NDR Rescue records that choice in the transport management system (TMS) so the courier gets one clear instruction for the next run.
 
-**Phase 04 · Browser authentication** — Operators can sign in to a demo tenant, and a customer can exchange a single-use grant for a session restricted to one demo conversation. The atomic opening still saves the encrypted opening and one pending reminder. The browser app remains a scheduling preview. Customer chat, the operations console, takeover UI, reminder delivery, handoff scanning and the 300-conversation evaluation remain pending. AWS deployment is deferred. Hosted HTTPS verification, proxy log redaction, retention scheduling and backups remain open.
+**Phase 04 · Operations console** — Authenticated demo operators can sign in, search and filter tenant-scoped NDR cases across seven operational queues, inspect encrypted chat history and allowlisted shipment timelines, take over bot-owned or unassigned handoffs safely, and send server-resolved localized quick replies or policy-checked messages. Restricted customer sessions can still send STOP and inbound messages on human-owned demo conversations (zero automated replies or TMS calls). Forward migration `012.sql` adds partial demo-scoped inbox and suppression indexes. Automated customer chat, reminder delivery, handoff scanning, desk KPI metrics and the 300-conversation evaluation remain pending. AWS deployment is deferred. Hosted HTTPS verification, proxy log redaction, retention scheduling and backups remain open.
 
 [Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Pilot brief and metrics](docs/discovery.md) · [AI usage log](#ai-usage-log)
 
@@ -70,6 +70,8 @@ Open [the preview](http://127.0.0.1:5173). The API defaults to port 3000. The he
 **GitHub Verify run 15** passed 1,058 tests across 18 files at `c6aef01` after the 15G changes. Commit 16 passed the same 1,058 tests, strict type checking, the production build and smoke locally. Its new integration checks passed on disposable PostgreSQL 17. See the [Phase 04 checklist](docs/phases/04-operations.md).
 
 **Commit 17 local verification** passed 1,065 tests across 19 files, strict type checking, the production build and smoke. Disposable PostgreSQL 17.12 covered the browser authentication lifecycle, concurrent grant redemption, migration `010` to `011`, and the existing atomic demo opening. All five synthetic evaluator CLI modes verified tenant isolation with HTTP 404 in both directions.
+
+**Commit 18 local verification** passed 1,074 unit tests across 20 files, strict type checking, production build and smoke (including explicit SPA route allowlist and private-path 404 checks). Disposable PostgreSQL 17 covered migrations through `012.sql`, all five synthetic evaluator CLI isolation modes, operations console isolation/filters/pagination/takeover/reply/STOP/lock-race checks, and headless Chromium CDP verification across two independent operator sessions against 32 synthetic demo cases. See the [Phase 04 checklist](docs/phases/04-operations.md).
 
 ## Set up browser authentication
 
@@ -156,8 +158,6 @@ Both routes default to disabled. Each message is an object with a `text` field. 
 | 22 Dec 2026 | Codex | Tenant-scoped TMS AWB reader, bounded JSON parsing, response validation hardening and regression tests. |
 | 23 Dec 2026 | Codex, Antigravity | Shared quota, paginated ingestion, migrations `001`–`004`, encrypted persistence, evaluator routes, tests and independent reviews. |
 | 24 Dec 2026 | ChatGPT, Codex, Antigravity | Re-attempt integration, migrations `005`–`008`, multilingual routing, address and PIN workflow, diagnostics, reviews and docs. |
-| 25 Dec 2026 | ChatGPT, Codex, Antigravity | Prepaid, RTO and opt-out completion, Gemini scheduling hints, discovery and phone/PIN/evidence hardening, migration `010`, verifier credential separation, suppressed-start observability, read-only opt-out inspector, verification and docs; Copilot added supplementary static review and doc edits. |
-| 25 Dec 2026 | Codex | Implemented the atomic demo opening, added synthetic PostgreSQL regression coverage and updated Phase 04 documentation. |
-| 25 Dec 2026 | Codex | Implemented browser authentication, operator provisioning, restricted customer sessions and STOP, and added synthetic HTTP and PostgreSQL verification. |
+| 25 Dec 2026 | ChatGPT, Codex, Antigravity, Copilot | Completed Phase 03 prepaid, RTO and opt-out actions, Gemini scheduling hints, discovery and phone/PIN/evidence hardening, migration `010`, verifier credential separation, suppressed-start observability, read-only opt-out inspector, atomic demo opening, browser authentication with restricted customer sessions, and Commit 18 authenticated operations console, safe takeover, localized quick replies, migration `012`, explicit SPA routes, local synthetic demo seeder, T4-review corrective fixes (numeric bigint ordering, polling pagination state, shipment-level opt-out review matching, calendar cursor validation, accurate close-reason badges, security URL/log docs and scroll/poll race fixes), verification and docs; Copilot added supplementary static review and doc edits. |
 
  Raw pilot conversations, phone numbers and addresses were not sent to external AI providers. Live TMS sandbox evaluator and Gemini probes were run separately by the operator.

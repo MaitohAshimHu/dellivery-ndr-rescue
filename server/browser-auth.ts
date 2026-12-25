@@ -6,6 +6,7 @@ import { Pool } from 'pg'
 import { z } from 'zod'
 import { isStop } from './conversation-intent.ts'
 import { poolOptions } from './db.ts'
+import { opsRoutes } from './ops.ts'
 import { customerAuth, customerSessionSeconds } from './persistence/browser-customers.ts'
 import { browserTokenPattern, loginRetrySeconds, operatorAuth, operatorPassword, operatorSessionSeconds,
   operatorUsername, type OperatorSession } from './persistence/browser-operators.ts'
@@ -112,6 +113,11 @@ async function readBrowserJson(request: Request) {
 const loginInput = z.strictObject({ username: operatorUsername, password: operatorPassword })
 const grantInput = z.strictObject({ grant: z.string().regex(browserTokenPattern) })
 const stopInput = z.strictObject({ text: z.string().min(1).max(1024).refine(isStop) })
+const customerMessageInput = z.strictObject({
+  text: z.string().min(1).max(2000).refine(
+    value => value.trim().length > 0 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]/.test(value),
+  ),
+})
 const emptyInput = z.strictObject({})
 
 export function browserAuthRoutes({ origin, secure, store }: BrowserOptions) {
@@ -120,6 +126,7 @@ export function browserAuthRoutes({ origin, secure, store }: BrowserOptions) {
   const customers = customerAuth(store)
   const operatorCookie = secure ? '__Host-ndr_operator' : 'ndr_operator'
   const customerCookie = secure ? '__Host-ndr_customer' : 'ndr_customer'
+  const operatorGuard = requireOperator(operators.resolve, operatorCookie)
 
   const sensitive = createMiddleware(async (c, next) => {
     c.header('Cache-Control', 'no-store')
@@ -154,13 +161,23 @@ export function browserAuthRoutes({ origin, secure, store }: BrowserOptions) {
     cookie(c, operatorCookie, result.token, operatorSessionSeconds)
     return c.json(operatorView(result.session))
   })
-  app.get('/ops/auth/session', requireOperator(operators.resolve, operatorCookie), c => c.json(operatorView(c.get('operator'))))
+  app.get('/ops/auth/session', operatorGuard, c => c.json(operatorView(c.get('operator'))))
   app.post('/ops/auth/logout', async c => {
     await input(c, emptyInput)
     await operators.logout(cookieToken(c, operatorCookie))
     cookie(c, operatorCookie, '', 0)
     return c.body(null, 204)
   })
+  app.route('/ops', opsRoutes({
+    store,
+    operatorCookie,
+    resolveOperator: operators.resolve,
+    resolveOperatorInTransaction: operators.resolveInTransaction,
+    cookieToken,
+    parseJsonInput: input,
+    invalidInputError: () => new InputError(400, 'invalid_input'),
+    requireOperatorMiddleware: operatorGuard,
+  }))
   app.post('/customer/auth/exchange', async c => {
     const body = await input(c, grantInput)
     const result = await customers.exchange(body.grant, cookieToken(c, customerCookie))
@@ -182,6 +199,13 @@ export function browserAuthRoutes({ origin, secure, store }: BrowserOptions) {
     const body = await input(c, stopInput)
     return await customers.stop(cookieToken(c, customerCookie), body.text)
       ? c.body(null, 204) : c.json({ error: 'unauthorized' }, 401)
+  })
+  app.post('/customer/messages', async c => {
+    const body = await input(c, customerMessageInput)
+    const outcome = await customers.inbound(cookieToken(c, customerCookie), body.text)
+    if (outcome === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+    if (outcome === 'human_required') return c.json({ error: 'human_ownership_required' }, 409)
+    return c.body(null, 204)
   })
   return app
 }

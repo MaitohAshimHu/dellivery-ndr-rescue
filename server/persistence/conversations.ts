@@ -308,7 +308,8 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
 
     takeover(ref: Ref, version: string, operator: string) {
       return locked(store, ref, async (client, row) => {
-        if (ref.scope !== 'demo' || !row.authorized || row.closed || version !== row.version) return false
+        if (ref.scope !== 'demo' || !row.authorized || row.closed || row.suppressed || version !== row.version) return false
+        if (row.owner === 'human' && row.ownerRef !== null) return false
         await takeOver(client, row, operator)
         return true
       })

@@ -98,15 +98,17 @@ export function operatorAuth({ pool, config }: Store) {
     }
   }
 
-  async function resolve(token?: string) {
+  async function resolve(token?: string, db: Pool | PoolClient = pool, lock = false) {
     if (!token || !browserTokenPattern.test(token)) return null
-    const { rows } = await pool.query<OperatorSession>(`SELECT o.operator_id AS "operatorId",o.tenant_id AS tenant
+    const { rows } = await db.query<OperatorSession>(`SELECT o.operator_id AS "operatorId",o.tenant_id AS tenant
       FROM browser_operator_sessions s JOIN browser_operators o USING (tenant_id,operator_id)
       JOIN tenants t ON t.tenant_id=o.tenant_id AND t.scope=o.scope
       WHERE s.token_digest=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
-        AND o.disabled_at IS NULL AND t.disabled_at IS NULL AND t.credential_fingerprint IS NOT NULL`, [digest(token)])
+        AND o.disabled_at IS NULL AND t.disabled_at IS NULL AND t.credential_fingerprint IS NOT NULL
+        AND t.scope='demo'
+      ${lock ? 'FOR SHARE OF o,s' : ''}`, [digest(token)])
     return rows[0] ?? null
   }
 
-  return { login, logout, resolve }
+  return { login, logout, resolve: (token?: string) => resolve(token), resolveInTransaction: (client: PoolClient, token?: string, lock = true) => resolve(token, client, lock) }
 }
