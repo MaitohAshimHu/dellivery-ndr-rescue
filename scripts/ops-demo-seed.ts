@@ -11,13 +11,14 @@ import { recordStop } from '../server/persistence/suppressions.ts'
 import { operatorUsername } from '../server/persistence/browser-operators.ts'
 import { deliveryWindow } from '../server/window.ts'
 import { opsReasons, type OpsLanguage, type OpsReason } from '../shared/ops.ts'
+import { localSyntheticTenant, syntheticDemoCase, syntheticDemoDatabase, syntheticDemoFingerprint } from './synthetic-demo.ts'
 
 const brands = ['Kora Apparel', 'Meridian Home', 'Surya Electronics', 'Nila Essentials', 'Verve Footwear'] as const
 const languages: readonly (OpsLanguage | null)[] = ['en', 'hinglish', 'hi', 'ta', null]
 
 function parseArgs(argv: string[]) {
   let allowLocalDemo = false
-  let tenant = 'demo-ops-local'
+  let tenant = localSyntheticTenant
   let operatorA: string | undefined
   let operatorB: string | undefined
   for (const arg of argv) {
@@ -28,28 +29,10 @@ function parseArgs(argv: string[]) {
     else throw Error(`Unsupported argument: ${arg}`)
   }
   if (!allowLocalDemo) throw Error('Pass --allow-local-demo explicitly')
-  if (process.env.DEMO_SEED_ALLOW_SYNTHETIC !== 'true') {
-    throw Error('Set DEMO_SEED_ALLOW_SYNTHETIC=true explicitly')
-  }
   if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(tenant)) throw Error('Invalid demo tenant identifier')
   const opA = operatorA ? operatorUsername.parse(operatorA) : undefined
   const opB = operatorB ? operatorUsername.parse(operatorB) : undefined
   return { tenant, opA, opB }
-}
-
-function assertSafeLocalDatabase() {
-  const raw = process.env.DATABASE_URL
-  if (!raw) throw Error('Missing DATABASE_URL')
-  const url = new URL(raw)
-  const dbName = url.pathname.replace(/^\//, '')
-  if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw Error('Invalid database protocol')
-  if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
-    throw Error('Refusing non-loopback database host')
-  }
-  if (url.search || url.hash) throw Error('Refusing database URL with query or fragment')
-  if (!/^rescue_(?:demo|test)(?:_[a-z0-9_]+)?$/.test(dbName)) {
-    throw Error('Database name must match rescue_demo* or rescue_test*')
-  }
 }
 
 type Scenario =
@@ -107,7 +90,7 @@ async function lookupOperatorId(store: Store, tenant: string, username?: string)
 
 async function seedDemo() {
   const { tenant, opA, opB } = parseArgs(process.argv.slice(2))
-  assertSafeLocalDatabase()
+  syntheticDemoDatabase()
   const config = persistenceConfig()
   const pool = createPool({ statement_timeout: 5000, lock_timeout: 2000 })
   const originalFetch = globalThis.fetch
@@ -116,7 +99,7 @@ async function seedDemo() {
   try {
     const store: Store = { pool, config }
     const chat = conversations(pool, config)
-    const credentialFingerprint = config.digest('tenant', `synthetic-demo-tenant:${tenant}`)
+    const credentialFingerprint = syntheticDemoFingerprint(config, tenant)
     await pool.query(
       `INSERT INTO tenants(tenant_id,scope,credential_fingerprint)
        VALUES ($1,'demo',$2)
@@ -140,13 +123,11 @@ async function seedDemo() {
     let stopSourceRef: Ref | null = null
     const eligibleDate = deliveryWindow(new Date()).find(day => day.eligible)?.date
     if (!eligibleDate) throw Error('No eligible IST delivery date found')
-    const sharedStopCustomer = config.digest('customer', tenant, 'synthetic-shared-stop-customer')
 
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[i]!
       const num = String(i + 1).padStart(3, '0')
-      const ndrId = `demo-ndr-${num}`
-      const awb = `AWBDEMO${num}`
+      const { ndrId, awb, customerRef } = syntheticDemoCase(config, tenant, num, scenario === 'suppressed_stop')
       const brand = brands[i % brands.length]!
       const language = languages[i % languages.length]!
       const reasonCode: OpsReason =
@@ -156,9 +137,6 @@ async function seedDemo() {
               : scenario === 'bot_proposal_reattempt' || scenario === 'review_uncertain' || scenario === 'resolved_booked'
                 ? 'CUSTOMER_NOT_REACHABLE'
                 : opsReasons[i % opsReasons.length]!
-      const customerRef = scenario === 'suppressed_stop'
-        ? sharedStopCustomer
-        : config.digest('customer', tenant, `synthetic-customer-${num}`)
       const attemptMinutesAgo = 20 + i * 37
 
       await pool.query(
@@ -212,20 +190,16 @@ async function seedDemo() {
           })
         }
       } else if (scenario === 'bot_proposal_address') {
-        await chat.inbound(ref, 'Synthetic lane, near gate, Pune, 411001', 'en')
+        const address = { line: '12 Synthetic Demo Lane', landmark: 'Near Synthetic Park', city: 'Pune', pin: '411001' }
+        const { line, landmark, city, pin } = address
+        await chat.inbound(ref, [line, landmark, city, pin].join(', '), 'en')
         const loaded = await chat.load(ref)
         if (loaded) {
           await saveProposal(store, ref, {
             version: loaded.version,
-            change: {
-              kind: 'address_update',
-              line: '12 Synthetic Demo Lane',
-              landmark: 'Near Synthetic Park',
-              city: 'Pune',
-              pin: '411001',
-            },
-            pinCheck: { pin: '411001', result: 'serviceable' },
-            prompt: 'House and street: 12 Synthetic Demo Lane\nLandmark: Near Synthetic Park\nCity: Pune\nPIN: 411001',
+            change: { kind: 'address_update', ...address },
+            pinCheck: { pin, result: 'serviceable' },
+            prompt: `House and street: ${line}\nLandmark: ${landmark}\nCity: ${city}\nPIN: ${pin}`,
           })
         }
       } else if (scenario === 'bot_proposal_prepaid') {

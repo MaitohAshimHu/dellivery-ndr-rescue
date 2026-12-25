@@ -27,8 +27,15 @@ export function PublicEntry({ onNavigate }: { onNavigate: (path: string) => void
           </p>
           <div className="public-actions">
             <a
-              href="/ops/login"
+              href="/chat"
               className="btn btn-primary"
+              onClick={e => { e.preventDefault(); onNavigate('/chat') }}
+            >
+              Customer delivery chat
+            </a>
+            <a
+              href="/ops/login"
+              className="btn btn-secondary"
               onClick={e => { e.preventDefault(); onNavigate('/ops/login') }}
             >
               Sign in to Operations Console
@@ -48,7 +55,7 @@ export function PublicEntry({ onNavigate }: { onNavigate: (path: string) => void
             </div>
             <div>
               <dt>Customer chat</dt>
-              <dd>Self-service browser chat is not yet available.</dd>
+              <dd>Open your assigned delivery conversation with a one-time access code.</dd>
             </div>
             <div>
               <dt>Safety boundary</dt>

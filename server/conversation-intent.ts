@@ -58,6 +58,41 @@ const slotWords = [
 const affirmative = /^(?:yes|confirm|haan|han|pakka|हाँ|हां|पुष्टि करें|ஆம்|உறுதி செய்கிறேன்|உறுதி)(?:,? |$)/u
 const correction = /^(?:(?:yes|okay|ok|haan|han|हाँ|हां|ஆம்),? (?:but|lekin|लेकिन|ஆனால்)|(?:no|नहीं|இல்லை|nahi),?) /u
 
+// Bypass the question guard only when the entire remaining phrase is a date
+// and optional slot. The normal IST window check still decides eligibility.
+const englishChoice = /^(?:today|tomorrow|(?:the )?day after tomorrow|in \d+ days?|\d{4}-\d{2}-\d{2})(?: (?:in (?:the )?)?(?:morning|afternoon|evening))?$/u
+const deliveryQuestionPrefixes = [
+  /^(?:can|could|would) you (?:please )?deliver(?: it| (?:my|the) (?:parcel|package|order))? (?:for |on )?/u,
+  /^(?:can|could|would) you (?:please )?reschedule(?: it| (?:my|the) delivery)? (?:for |on |to )?/u,
+  /^(?:can|could) i (?:please )?get (?:it|(?:my|the) (?:parcel|package|order))(?: delivered)? (?:for |on )?/u,
+]
+const deliveryStatementPrefixes = [
+  /^deliver(?: it| (?:my|the) (?:parcel|package|order))? (?:for |on )?/u,
+  /^reschedule(?: it| (?:my|the) delivery)? (?:for |on |to )?/u,
+  /^i(?: would|'d) like delivery (?:for |on )?/u,
+]
+const availabilitySuffix = / (?:works for me|would be convenient(?: for me)?)$/u
+
+function deliveryChoice(request: string, question: boolean) {
+  const prefixes = question ? deliveryQuestionPrefixes : [...deliveryQuestionPrefixes, ...deliveryStatementPrefixes]
+  const prefix = prefixes.find(pattern => pattern.test(request))
+  if (!question || prefix) {
+    const appointment = request.replace(prefix ?? availabilitySuffix, '')
+    if (appointment !== request && englishChoice.test(appointment)) return appointment.replace(/^the /u, '')
+  }
+
+  // Only explicit forward-looking delivery verbs disambiguate kal / कल.
+  // Statement wrappers never bypass the trailing question guard.
+  if (!question) {
+    const roman = /^(kal|aaj) (subah|dopahar|shaam) deliver (?:kar do|karo)$/u.exec(request)
+    if (roman) return (roman[1] === 'kal' ? 'aane wala kal' : 'aaj') + ' ' + roman[2]
+    const hindi = /^(?:कृपया )?(कल|आज) (सुबह|दोपहर|शाम) डिलीवरी (?:करें|कर दो)$/u.exec(request)
+    if (hindi) return (hindi[1] === 'कल' ? 'आने वाला कल' : 'आज') + ' ' + hindi[2]
+    return /^(?:தயவுசெய்து )?((?:இன்று|நாளை|நாளை மறுநாள்) (?:காலை|மதியம்|மாலை)) டெலிவரி (?:செய்யுங்கள்|செய்ய முடியுமா)$/u.exec(request)?.[1]
+  }
+  return /^(?:தயவுசெய்து )?((?:இன்று|நாளை|நாளை மறுநாள்) (?:காலை|மதியம்|மாலை)) டெலிவரி செய்ய முடியுமா$/u.exec(request)?.[1]
+}
+
 function languageRequest(words: string) {
   if (/^(?:தமிழில் பதில் சொல்லுங்கள்|தமிழில் பேசுங்கள்)$/u.test(words)) return 'ta'
   if (/^(?:हिंदी में जवाब दें|हिंदी में बात करें)$/u.test(words)) return 'hi'
@@ -90,6 +125,7 @@ function otherIntent(words: string, question: boolean): Intent | undefined {
   if (/\b(?:do not|don't)\b/u.test(words)) return { kind: 'unknown' }
   if (/\b(?:refuse|rto|return to sender|return (?:this|the) (?:shipment|parcel)|reject delivery|delivery nahi chahiye)\b|डिलीवरी नहीं चाहिए|டெலிவரி வேண்டாம்|டெலிவரியை மறுக்கிறேன்/u.test(words))
     return { kind: 'refusal' }
+  if (/^(?:no|nahi) delivery\b|^(?:नहीं डिलीवरी|இல்லை டெலிவரி)(?: |$)/u.test(words)) return { kind: 'unknown' }
   if (/\b(?:address|landmark|pin code|pincode)\b|(?:^| )पता(?! नहीं)(?: |$)|முகவரி/u.test(words)) return { kind: 'address' }
   if (/\b(?:prepaid|pay online|payment link)\b|प्रीपेड|ऑनलाइन भुगतान|முன்பணம்|முன்பணமாக|ஆன்லைனில் பணம்/u.test(words)) return { kind: 'prepaid' }
   if (/^(?:(?:i )?accept(?: delivery)?|i still want (?:it|the shipment|the delivery)|i want (?:the shipment|the delivery)|delivery chahiye|डिलीवरी लूँगा|डिलीवरी चाहिए|டெலிவரியை ஏற்கிறேன்|டெலிவரி வேண்டும்)$/u.test(words)) return { kind: 'accept' }
@@ -104,11 +140,12 @@ export function interpret(text: string, now: Date, storedDate?: string): Intent 
   const language = languageRequest(words)
   if (language) return { kind: 'choose_language', language }
   const request = words.replace(/^please /, '').replace(/,? please$/, '')
-  const special = otherIntent(request, question)
+  const appointment = deliveryChoice(request, question)
+  const special = otherIntent(request, question && !appointment)
   if (special) return special
   const adjustment = correction.exec(request)
   const confirmation = adjustment ? null : affirmative.exec(request)
-  let rest = request.slice(adjustment?.[0].length ?? confirmation?.[0].length ?? 0)
+  let rest = appointment ?? request.slice(adjustment?.[0].length ?? confirmation?.[0].length ?? 0)
   if (!confirmation) {
     rest = rest.replace(/^ok(?:ay)?, /u, '').replace(/^(?:change (?:it )?to |make it |reschedule(?: (?:it )?to)? |delivery )/u, '')
       .replace(/ (?:instead|ko|कर दो|க்கு மாற்றுங்கள்)$/u, '')
@@ -132,8 +169,9 @@ export function interpret(text: string, now: Date, storedDate?: string): Intent 
     const historicalMatch = confirmation && storedDate && rest === storedDate
     if (!historicalMatch && !days.some(day => day.eligible && day.date === date)) {
       const calendarWord = /(?:\b(?:today|tomorrow|aaj|kal|sunday)\b|आज|कल|रविवार|இன்று|நாளை|ஞாயிறு)/u
-      if (!confirmation && (offset || relative >= 0 || /^\d{4}-\d{1,2}-\d{1,2}$/u.test(rest) || calendarWord.test(rest)))
+      if (!confirmation && (offset || relative >= 0 || /^\d{4}-\d{1,2}-\d{1,2}$/u.test(rest)))
         return { kind: 'invalid', slot: choice.slot }
+      if (!confirmation && calendarWord.test(rest)) return { kind: 'invalid' }
       return { kind: 'unknown' }
     }
     choice.date = date

@@ -5,7 +5,7 @@ export const versionPattern = /^[1-9]\d{0,18}$/
 export const seqPattern = /^[1-9]\d{0,18}$/
 export const cursorTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/
 const maxPgBigint = 9223372036854775807n
-const positiveBigintString = z.string().regex(seqPattern).refine(value => BigInt(value) <= maxPgBigint)
+const positiveBigintString = z.string().refine(value => seqPattern.test(value) && BigInt(value) <= maxPgBigint)
 
 export const opsQueues = [
   'all',
@@ -311,7 +311,7 @@ export type OpsSessionInfo = {
 }
 
 export function isSpaRoute(pathname: string) {
-  if (pathname === '/' || pathname === '/ops' || pathname === '/ops/login' || pathname === '/preview') return true
+  if (pathname === '/' || pathname === '/chat' || pathname === '/ops' || pathname === '/ops/login' || pathname === '/preview') return true
   const match = /^\/ops\/conversations\/([^/]+)$/.exec(pathname)
   return !!match && uuidPattern.test(match[1]!)
 }

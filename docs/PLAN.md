@@ -58,6 +58,8 @@ deployment and HTTPS verification, reverse-proxy access-log redaction,
 production retention scheduling and backups, and unverified long-term provider
 guarantees. See the [Phase 03 checklist](phases/03-agent.md).
 
+**Phase 04 customer chat and backend** — Commit 20A implements authenticated customer history, terminal continuity, cross-tab consistency checks and local one-time synthetic access. Commit 20B adds the mobile-first `/chat` React interface, bound customer logout hardening and reusable headless Chromium CDP acceptance coverage (synthetic local only; live demo provider and hosted acceptance remain pending). See the [Phase 04 checklist](phases/04-operations.md) and [customer API](customer-api.md).
+
 ## Acceptance tests
 
 | ID | Exercise | Pass condition |

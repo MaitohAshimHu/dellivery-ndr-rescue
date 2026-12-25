@@ -24,7 +24,7 @@ try {
   assert.match(html, /id="root"/)
   const asset = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1]
   assert.ok(asset && (await fetch(url + asset)).ok)
-  for (const route of ['/ops', '/ops/login', '/preview', '/ops/conversations/11111111-1111-4111-8111-111111111111']) {
+  for (const route of ['/chat', '/ops', '/ops/login', '/preview', '/ops/conversations/11111111-1111-4111-8111-111111111111']) {
     const page = await fetch(url + route)
     assert.equal(page.status, 200, route)
     assert.equal(page.headers.get('x-content-type-options'), 'nosniff', route)
@@ -43,6 +43,8 @@ try {
     '/package.json',
     '/server/app.ts',
     '/private/pilot/ndr_events.jsonl',
+    '/chat/unknown',
+    '/chat/11111111-1111-4111-8111-111111111111',
     '/ops/unknown',
     '/ops/conversations/not-a-uuid',
     '/api/ops/unknown',

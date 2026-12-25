@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'pg'
 import { createApp } from '../server/app.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
-import { isSpaRoute } from '../shared/ops.ts'
+import { isSpaRoute, opsMessagesQuerySchema } from '../shared/ops.ts'
 import { checkOperatorMessagePolicy, operatorTemplates } from '../shared/ops-templates.ts'
 import { timelineEventSummary } from '../server/ops-timeline.ts'
 import { decodeCursor } from '../server/persistence/ops.ts'
@@ -46,6 +46,13 @@ function fixture(queryImpl?: (...args: unknown[]) => Promise<unknown>) {
 }
 
 describe('operations console HTTP and policy boundaries', () => {
+  it('rejects malformed bigint message cursors without throwing during input validation', () => {
+    for (const after_seq of ['not-a-number', '1e2', '9223372036854775808', '0', '01']) {
+      expect(opsMessagesQuerySchema.safeParse({ after_seq }).success).toBe(false)
+    }
+    expect(opsMessagesQuerySchema.safeParse({ after_seq: '9223372036854775807' }).success).toBe(true)
+  })
+
   it('rejects unauthenticated access to every operations route', async () => {
     const { send, query } = fixture()
     for (const [method, path, body] of [
@@ -166,7 +173,7 @@ describe('operations console HTTP and policy boundaries', () => {
   })
 
   it('permits only explicit safe SPA routes', () => {
-    for (const ok of ['/', '/ops', '/ops/login', '/preview', `/ops/conversations/${conversationId}`]) {
+    for (const ok of ['/', '/chat', '/ops', '/ops/login', '/preview', `/ops/conversations/${conversationId}`]) {
       expect(isSpaRoute(ok), ok).toBe(true)
     }
     for (const blocked of [
@@ -176,6 +183,8 @@ describe('operations console HTTP and policy boundaries', () => {
       '/package.json',
       '/server/app.ts',
       '/private/pilot/ndr_events.jsonl',
+      '/chat/unknown',
+      `/chat/${conversationId}`,
       '/ops/unknown',
       '/ops/conversations/not-a-uuid',
       `/ops/conversations/${conversationId}/extra`,

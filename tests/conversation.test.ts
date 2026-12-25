@@ -223,6 +223,174 @@ it('returns a safe rate-limit status and only a known retry interval', async () 
   }
 })
 
+const reproducedAt = new Date('2026-12-25T21:22:00+05:30')
+const deliveryQuestion = 'Can you deliver my parcel tomorrow evening?'
+
+it.each([
+  [deliveryQuestion, 'evening'],
+  ['Would you please deliver my parcel tomorrow evening?', 'evening'],
+  ['Could you deliver the package tomorrow in the morning, please?', 'morning'],
+  ['Can you please deliver my order tomorrow afternoon?', 'afternoon'],
+  ['Could I get my parcel delivered tomorrow evening?', 'evening'],
+  ['Could you reschedule my delivery to tomorrow afternoon?', 'afternoon'],
+  ['I’d like delivery tomorrow morning.', 'morning'],
+  ['Could you please deliver tomorrow morning?', 'morning'],
+  ['Please deliver it tomorrow afternoon.', 'afternoon'],
+  ['I would like delivery tomorrow evening.', 'evening'],
+  ['Tomorrow morning works for me.', 'morning'],
+  ['Tomorrow evening would be convenient.', 'evening'],
+  ['Please reschedule it for tomorrow evening.', 'evening'],
+  ['Kal shaam deliver kar do', 'evening'],
+  ['कृपया कल सुबह डिलीवरी करें।', 'morning'],
+  ['நாளை மாலை டெலிவரி செய்ய முடியுமா?', 'evening'],
+])('treats the entire delivery request "%s" as a choice only', (text, slot) => {
+  expect(interpret(text, reproducedAt)).toEqual({ kind: 'choice', choice: { date: '2026-12-26', slot } })
+})
+
+it('checks wrapped requests against the current IST window without picking another date', () => {
+  const saturday = new Date('2026-12-26T21:22:00+05:30')
+  expect(interpret('Could you reschedule my delivery for 2026-12-28 morning?', reproducedAt))
+    .toEqual({ kind: 'choice', choice: { date: '2026-12-28', slot: 'morning' } })
+  expect(interpret('Would you deliver my order on 2026-12-27 evening?', reproducedAt))
+    .toEqual({ kind: 'invalid', slot: 'evening' })
+  expect(interpret('Could I get my parcel delivered in 4 days afternoon?', reproducedAt))
+    .toEqual({ kind: 'invalid', slot: 'afternoon' })
+  expect(interpret(deliveryQuestion, saturday)).toEqual({ kind: 'invalid', slot: 'evening' })
+  const later = 'Can I get it the day after tomorrow?'
+  expect(interpret(later, saturday)).toEqual({ kind: 'choice', choice: { date: '2026-12-28' } })
+  expect(interpret(later, reproducedAt).kind).toBe('invalid')
+  expect(interpret('Please deliver it in 4 days morning.', reproducedAt).kind).toBe('invalid')
+  expect(interpret('Can you deliver on 2026-12-24?', reproducedAt).kind).toBe('invalid')
+  expect(interpret('Kal shaam deliver kar do', saturday)).toEqual({ kind: 'invalid', slot: 'evening' })
+  expect(interpret('कृपया कल सुबह डिलीवरी करें।', saturday)).toEqual({ kind: 'invalid', slot: 'morning' })
+  expect(interpret('நாளை மாலை டெலிவரி செய்ய முடியுமா?', saturday)).toEqual({ kind: 'invalid', slot: 'evening' })
+  expect(responseLanguage(deliveryQuestion, interpret(deliveryQuestion, reproducedAt), 'ta')).toBe('en')
+  expect(responseLanguage('Kal shaam deliver kar do', interpret('Kal shaam deliver kar do', reproducedAt), 'en')).toBe('hinglish')
+  expect(responseLanguage('कृपया कल सुबह डिलीवरी करें।', interpret('कृपया कल सुबह डिलीवरी करें।', reproducedAt), 'en')).toBe('hi')
+  expect(responseLanguage('நாளை மாலை டெலிவரி செய்ய முடியுமா?', interpret('நாளை மாலை டெலிவரி செய்ய முடியுமா?', reproducedAt), 'en')).toBe('ta')
+})
+
+it.each([
+  'Do not deliver tomorrow evening.', 'Tomorrow or day after tomorrow.', 'Tomorrow morning or evening.',
+  'No delivery tomorrow evening please.',
+  'Nahi delivery kal shaam.',
+  'नहीं डिलीवरी कल शाम।',
+  'இல்லை டெலிவரி நாளை மாலை.',
+  'Tomorrow evening works for me?',
+  'Please deliver it tomorrow evening?',
+  'I would like delivery tomorrow evening?',
+  'Kal shaam deliver kar do?',
+  'कृपया कल सुबह डिलीवरी करें?',
+  'நாளை மாலை டெலிவரி செய்யுங்கள்?',
+  'Would you please not deliver my parcel tomorrow evening?',
+  'Could I get my parcel delivered today or tomorrow evening?',
+  'Could you reschedule my delivery to tomorrow morning or evening?',
+  'Would you deliver my order tomorrow evening if I confirm?',
+  'Could you confirm my delivery for tomorrow evening?',
+  'I cannot receive it tomorrow.', "Why didn’t you deliver my parcel yesterday?", 'Can you deliver on Sunday?',
+  "Tomorrow evening, but don't book it yet.", 'I refuse delivery tomorrow evening.',
+  'Address: 12 Tomorrow Evening Road, Pune, 411001',
+  '12 Tomorrow Evening Road, Near Today Park, Pune, 411001',
+  'He said "Can you deliver my parcel tomorrow evening?"',
+  '"Tomorrow morning works for me."', 'Can you deliver tomorrow morning or evening?',
+  'Please deliver tomorrow morning, no, tomorrow evening.', 'Can you confirm tomorrow evening?',
+  'Yes, can you deliver tomorrow evening?', 'Please deliver it tomorrow evening, unless I cancel.',
+  'Kal shaam deliver mat karo', 'कल सुबह डिलीवरी मत करें।', 'நாளை மாலை டெலிவரி வேண்டாம்.',
+])('does not select or confirm a schedule from "%s"', text => {
+  const intent = interpret(text, reproducedAt)
+  expect(['choice', 'confirm']).not.toContain(intent.kind)
+  if (intent.kind === 'invalid') expect(intent.slot).toBeUndefined()
+})
+
+it('keeps STOP ahead of wrapped requests', () => {
+  expect(interpret('Stop messaging me. ' + deliveryQuestion, reproducedAt)).toEqual({ kind: 'stop' })
+  expect(interpret('No delivery tomorrow evening, stop messaging me.', reproducedAt)).toEqual({ kind: 'stop' })
+  expect(interpret('No delivery tomorrow evening, I refuse delivery.', reproducedAt)).toEqual({ kind: 'refusal' })
+})
+
+it('preserves comma-separated corrections alongside genuine scheduling questions', () => {
+  expect(interpret('No, tomorrow evening', reproducedAt)).toEqual({
+    kind: 'choice', choice: { date: '2026-12-26', slot: 'evening' },
+  })
+  expect(interpret('No, make it tomorrow evening', reproducedAt)).toEqual({
+    kind: 'choice', choice: { date: '2026-12-26', slot: 'evening' },
+  })
+})
+
+it('leaves empty conversations and pending proposals untouched on rejected negated or question-form requests', async () => {
+  const pool = {} as Pool
+  const client = { query: vi.fn(async () => ({ rows: [], rowCount: 0 })) } as unknown as PoolClient
+  const store = { pool, config: {} as Store['config'], businessClock: () => reproducedAt }
+  const chat = conversationRecords.conversations(pool, store.config)
+  const save = vi.spyOn(proposals, 'saveProposal')
+  const confirm = vi.spyOn(proposals, 'confirmProposal')
+  vi.spyOn(records, 'locked').mockImplementation(async (_, __, work) => work(client, currentRow))
+  vi.spyOn(records, 'readConversation').mockImplementation(async () => currentRow)
+
+  const baseRow: Conversation = {
+    tenant: 'synthetic', scope: 'demo', id, ndr: 'fixture', reasonCode: 'CUSTOMER_NOT_REACHABLE',
+    ndrStatus: 'open', language: 'en', version: '2', actionVersion: null, databaseTime: reproducedAt,
+    state: 'open', owner: 'bot', ownerRef: null, proposal: null, sequence: '3',
+    authorized: true, closed: false, hasInbound: true, identified: true, suppressed: false,
+  }
+  let currentRow: Conversation = baseRow
+  const reply = vi.fn(async () => true)
+  vi.spyOn(conversationRecords, 'conversations').mockReturnValue({
+    ...chat,
+    load: async () => currentRow,
+    inbound: async () => ({ accepted: true, suppressed: false, acknowledgementReserved: false }),
+    reply,
+  })
+  const rejected = [
+    'No delivery tomorrow evening please.',
+    'Nahi delivery kal shaam.',
+    'नहीं डिलीवरी कल शाम।',
+    'இல்லை டெலிவரி நாளை மாலை.',
+    'Tomorrow evening works for me?',
+    'Please deliver it tomorrow evening?',
+    'I would like delivery tomorrow evening?',
+    'Kal shaam deliver kar do?',
+    'कृपया कल सुबह डिलीवरी करें?',
+    'நாளை மாலை டெலிவரி செய்யுங்கள்?',
+    "Tomorrow evening, but don't book it yet.",
+  ]
+  for (const text of rejected) {
+    expect(interpret(text, reproducedAt), text).toEqual({ kind: 'unknown' })
+  }
+  try {
+    const service = conversationService(store, { lookupNdr: async () => ({ kind: 'not_found' }) })
+    vi.spyOn(proposals, 'loadProposal').mockResolvedValue(null)
+    for (const text of rejected) {
+      reply.mockClear()
+      const res = await service.turn(currentRow, text, {
+        signal: new AbortController().signal, deadlineMs: Date.now() + 22000,
+      })
+      expect(res).toEqual({
+        messages: [{ text: 'Please choose today or one of the next three days in IST, excluding Sundays.' }],
+      })
+      expect(save).not.toHaveBeenCalled()
+      expect(confirm).not.toHaveBeenCalled()
+    }
+    currentRow = { ...baseRow, state: 'awaiting_confirmation', proposal: 1 }
+    vi.spyOn(proposals, 'loadProposal').mockResolvedValue({
+      version: 1, status: 'presented', value: { kind: 'reattempt', date: '2026-12-26', slot: 'morning' }, corrected: false,
+    })
+    for (const text of rejected) {
+      reply.mockClear()
+      const res = await service.turn(currentRow, text, {
+        signal: new AbortController().signal, deadlineMs: Date.now() + 22000,
+      })
+      expect(res).toEqual({
+        messages: [{ text: 'Please confirm 2026-12-26 morning or choose a different date or slot.' }],
+      })
+      expect(save).not.toHaveBeenCalled()
+      expect(confirm).not.toHaveBeenCalled()
+    }
+  } finally {
+    vi.restoreAllMocks()
+  }
+})
+
 it('resolves calendar days in IST and treats ambiguous or unsupported wording conservatively', () => {
   const friday = new Date('2026-12-25T18:29:59Z')
   expect(interpret('day after tomorrow morning', friday).kind).toBe('invalid')

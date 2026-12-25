@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { uuidPattern, type OpsSessionInfo } from '../shared/ops.ts'
 import { ApiError, getSession } from './api.ts'
+import { CustomerChat } from './components/CustomerChat.tsx'
 import { OpsConsole } from './components/OpsConsole.tsx'
 import { OpsLogin } from './components/OpsLogin.tsx'
 import { PublicEntry } from './components/PublicEntry.tsx'
@@ -10,6 +11,7 @@ import './style.css'
 
 type Route =
   | { kind: 'home' }
+  | { kind: 'chat' }
   | { kind: 'preview' }
   | { kind: 'login' }
   | { kind: 'ops'; conversationId: string | null }
@@ -17,6 +19,7 @@ type Route =
 
 function parseRoute(pathname: string): Route {
   if (pathname === '/') return { kind: 'home' }
+  if (pathname === '/chat') return { kind: 'chat' }
   if (pathname === '/preview') return { kind: 'preview' }
   if (pathname === '/ops/login') return { kind: 'login' }
   if (pathname === '/ops') return { kind: 'ops', conversationId: null }
@@ -45,6 +48,12 @@ function App() {
   }, [])
 
   const route = parseRoute(pathname)
+
+  useEffect(() => {
+    if (route.kind === 'chat') document.title = 'Delivery Support — Dellivery'
+    else if (route.kind === 'ops' || route.kind === 'login') document.title = 'Dellivery NDR Rescue — Operations Console'
+    else document.title = 'Dellivery NDR Rescue'
+  }, [route.kind])
 
   useEffect(() => {
     if (route.kind !== 'ops' || session) return
@@ -89,6 +98,7 @@ function App() {
   }, [navigate])
 
   if (route.kind === 'home') return <PublicEntry onNavigate={navigate} />
+  if (route.kind === 'chat') return <CustomerChat onNavigate={navigate} />
   if (route.kind === 'preview') return <SchedulingPreview onNavigate={navigate} />
   if (route.kind === 'login') {
     return <OpsLogin initialNotice={loginNotice} onSignedIn={handleSignedIn} onNavigate={navigate} />

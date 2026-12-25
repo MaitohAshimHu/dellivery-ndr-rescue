@@ -146,4 +146,92 @@ describe('browser authentication HTTP boundaries', () => {
     expect(evaluator.message).toHaveBeenCalledWith('A'.repeat(43), 'STOP', expect.any(Object))
     expect(query).not.toHaveBeenCalled()
   })
+
+  it('validates X-Customer-Conversation on customer logout and preserves replacement sessions on mismatch', async () => {
+    const query = vi.fn(async () => ({ rows: [{ matches: false, live: true, revoked: false }], rowCount: 1 }))
+    const pool = { query } as unknown as Pool
+    const app = createApp(undefined, { enabled: false },
+      { secure: true, origin: publicOrigin, store: { pool, config: persistenceConfig(passwords) } })
+    const cookie = '__Host-ndr_customer=' + 'C'.repeat(43)
+    const staleId = '11111111-1111-4111-8111-111111111111'
+
+    // Invalid binding header fails closed before touching storage or clearing the cookie.
+    const invalid = await app.request('/api/customer/auth/logout', {
+      method: 'POST',
+      headers: {
+        Origin: publicOrigin,
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-Customer-Conversation': 'not-a-uuid',
+      },
+      body: '{}',
+    })
+    expect(invalid.status).toBe(400)
+    expect(invalid.headers.get('set-cookie')).toBeNull()
+    expect(await invalid.json()).toEqual({ error: 'invalid_input' })
+    expect(query).not.toHaveBeenCalled()
+
+    // Bad origin still fails with 403 before binding check or cookie clear.
+    const badOrigin = await app.request('/api/customer/auth/logout', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example.invalid',
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-Customer-Conversation': staleId,
+      },
+      body: '{}',
+    })
+    expect(badOrigin.status).toBe(403)
+    expect(badOrigin.headers.get('set-cookie')).toBeNull()
+    expect(await badOrigin.json()).toEqual({ error: 'origin_denied' })
+    expect(query).not.toHaveBeenCalled()
+
+    // Valid mismatched binding returns 409 conversation_changed and does NOT clear cookie.
+    const mismatch = await app.request('/api/customer/auth/logout', {
+      method: 'POST',
+      headers: {
+        Origin: publicOrigin,
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-Customer-Conversation': staleId,
+      },
+      body: '{}',
+    })
+    expect(mismatch.status).toBe(409)
+    expect(mismatch.headers.get('set-cookie')).toBeNull()
+    expect(mismatch.headers.get('cache-control')).toBe('no-store')
+    expect(mismatch.headers.get('referrer-policy')).toBe('no-referrer')
+    expect(await mismatch.json()).toEqual({ error: 'conversation_changed' })
+    expect(query).toHaveBeenCalledTimes(1)
+
+    // Matching binding revokes and clears cookie with 204.
+    query.mockResolvedValueOnce({ rows: [{ matches: true, live: true, revoked: true }], rowCount: 1 })
+    const matched = await app.request('/api/customer/auth/logout', {
+      method: 'POST',
+      headers: {
+        Origin: publicOrigin,
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-Customer-Conversation': staleId,
+      },
+      body: '{}',
+    })
+    expect(matched.status).toBe(204)
+    expect(matched.headers.get('set-cookie')).toMatch(/^__Host-ndr_customer=;.*Max-Age=0/)
+
+    // Unbound legacy logout still revokes and clears cookie with 204.
+    query.mockResolvedValueOnce({ rows: [], rowCount: 1 })
+    const legacy = await app.request('/api/customer/auth/logout', {
+      method: 'POST',
+      headers: {
+        Origin: publicOrigin,
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+      },
+      body: '{}',
+    })
+    expect(legacy.status).toBe(204)
+    expect(legacy.headers.get('set-cookie')).toMatch(/^__Host-ndr_customer=;.*Max-Age=0/)
+  })
 })

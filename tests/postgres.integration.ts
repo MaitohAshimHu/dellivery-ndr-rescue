@@ -15,6 +15,7 @@ import { persistenceChecks } from './persistence.integration.ts'
 import { demoOpeningChecks } from './demo-opening.integration.ts'
 import { browserAuthChecks } from './browser-auth.integration.ts'
 import { demoAuthStopChecks, demoWorkerFairnessChecks } from './demo-auth-stop.integration.ts'
+import { customerHistoryChecks, customerReplacementChecks, syntheticGrantChecks } from './customer-history.integration.ts'
 import { demoParityChecks } from './demo-parity.integration.ts'
 import { opsChecks } from './ops.integration.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
@@ -604,6 +605,9 @@ async function testDatabase() {
         parityCreated = true
         await migrate(parityPool)
         await demoParityChecks(parityPool, paritySecond, name => { stage = name })
+        await customerReplacementChecks(parityPool, name => { stage = name })
+        await customerHistoryChecks(parityPool, paritySecond, name => { stage = name })
+        await syntheticGrantChecks(parityPool, input, name => { stage = name })
       } finally {
         try {
           if (parityCreated) await parityPool.query('DROP SCHEMA ' + paritySchema + ' CASCADE')

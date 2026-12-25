@@ -17,6 +17,7 @@ export type CustomerTurnOutcome =
   | { kind: 'suppressed' }
   | { kind: 'accepted'; messages: { text: string }[] }
   | { kind: 'human_required' }
+  | { kind: 'conversation_changed' }
   | { kind: 'conflict' }
   | { kind: 'unauthorized' }
   | { kind: 'rate_limit'; retryAfter?: number }
@@ -51,11 +52,11 @@ export function createCustomerTurnAdapter(
     delivery,
   )
 
-  async function run(token: string | undefined, text: string, stopOnly: boolean): Promise<CustomerTurnOutcome> {
+  async function run(token: string | undefined, text: string, binding?: string): Promise<CustomerTurnOutcome> {
     const stopping = isStop(text)
-    if (stopOnly && !stopping) return { kind: 'unauthorized' }
     const candidate = await customers.resolveInTransaction(store.pool, token, false)
     if (!candidate) return { kind: 'unauthorized' }
+    if (binding && binding !== candidate.id) return { kind: 'conversation_changed' }
     const budget = makeBudget()
     const verifySession = async (db: Parameters<typeof customers.resolveInTransaction>[0]) => {
       const verified = await customers.resolveInTransaction(db, token, true)
@@ -65,6 +66,7 @@ export function createCustomerTurnAdapter(
       const response = await service.turn(candidate, text, budget, {
         idempotentStop: true,
         requireHumanOwner: !automated,
+        requireOpenConversation: binding !== undefined,
         beforeRowLock: async db => {
           if (!await verifySession(db)) throw new ConversationError('authentication')
         },
@@ -92,7 +94,8 @@ export function createCustomerTurnAdapter(
   }
 
   return {
-    stop: async (token: string | undefined, text: string) => (await run(token, text, true)).kind === 'suppressed',
-    message: (token: string | undefined, text: string) => run(token, text, false),
+    stop: (token: string | undefined, text: string, binding?: string): Promise<CustomerTurnOutcome> =>
+      isStop(text) ? run(token, text, binding) : Promise.resolve({ kind: 'unauthorized' }),
+    message: run,
   }
 }

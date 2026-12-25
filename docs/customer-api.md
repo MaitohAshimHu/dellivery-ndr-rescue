@@ -1,0 +1,143 @@
+# Customer conversation API and chat UI
+
+Commit 20A provides the browser backend for one demo conversation. Commit 20B adds the mobile-first React customer interface at `/chat`, atomic bound logout protection, and reusable headless Chromium CDP acceptance (`scripts/customer-browser-verify.mjs`). Commit 20C repairs conversational scheduling wrappers in the shared deterministic parser, distinguishes unassigned (`waiting`) from assigned (`human`) handoffs without exposing operator identity, and aligns the synthetic `AWBDEMO003` address fixture with its proposal. Live demo provider acceptance and hosted acceptance remain pending.
+
+## Session and history
+
+Exchange a privately delivered grant with same-origin `POST /api/customer/auth/exchange` and JSON `{"grant":"<one-time grant>"}`. Success is HTTP 200 with `{"conversation_id":"<uuid>"}` and the HttpOnly customer cookie. A grant expires after five minutes and can be exchanged once. The cookie session lasts up to two hours. `GET /api/customer/auth/session` still checks for an active conversation. `POST /api/customer/auth/logout` accepts `{}`, revokes the cookie session, and returns HTTP 204. When the client supplies `X-Customer-Conversation: <uuid>`, logout validates the header identically to history and turn routes, checks and revokes atomically with `FOR UPDATE OF s` on `browser_customer_sessions`, returns HTTP 409 `{"error":"conversation_changed"}` without revoking or clearing the cookie if the cookie belongs to a different live session (including ordinarily closed or suppressed sessions), and preserves legacy unbound behavior when the header is omitted.
+
+`GET /api/customer/messages` uses only the customer cookie to select the tenant and demo conversation. For an empty client, use a recent-page request without a binding to restore the view after reload, including after ordinary closure. After exchange or bootstrap, pin the returned UUID in memory. Send `X-Customer-Conversation: <uuid>` with every subsequent history, message, and STOP request. The header is a consistency check against the resolved conversation. A valid session for a different conversation yields HTTP 409 `{"error":"conversation_changed"}` without shipment or message data. The same conversation keeps the same UUID when re-exchanged. The old cookie is revoked when exchanged as the previous session.
+
+| History request | Page selected |
+| --- | --- |
+| `GET /api/customer/messages?limit=50` | Most recent visible messages, returned oldest to newest. |
+| `GET /api/customer/messages?before_seq=10&limit=25` | Nearest visible messages strictly before sequence 10, returned oldest to newest. |
+| `GET /api/customer/messages?after_seq=9&limit=25` | Next visible messages strictly after sequence 9, returned oldest to newest. |
+
+Limits are 1–100, default 50. Every cursor requires the binding header. Cursors accept decimal positive PostgreSQL bigint strings up to `9223372036854775807`. Conflicting cursors, duplicate or unknown query keys, malformed values, and invalid bindings return HTTP 400 `{"error":"invalid_input"}`. The visible sequence can have gaps. Use decimal strings or `BigInt` to compare or order them. Reserve `oldest_seq` for the older-page cursor and `newest_seq` for the incremental cursor. In recent and older pages, `has_older` reports more rows in the older direction and `has_more` is false. On incremental pages, `has_more` reports more newer rows and `has_older` is false. Both cursor fields are null on an empty page. An empty poll keeps the previously observed newest sequence.
+
+Synthetic HTTP 200 example:
+
+```json
+{
+  "conversation_id": "11111111-1111-4111-8111-111111111111",
+  "shipment": { "awb": "AWBDEMO001" },
+  "language": "en",
+  "state": "awaiting_confirmation",
+  "support": "automated",
+  "can_send": true,
+  "messages": [
+    {
+      "sequence": "9",
+      "sender": "customer",
+      "created_at": "2026-12-25T12:00:00.000Z",
+      "text": null,
+      "retention": "expired"
+    },
+    {
+      "sequence": "10",
+      "sender": "assistant",
+      "created_at": "2026-12-25T12:00:01.000Z",
+      "text": "Please confirm 26 December morning (IST).",
+      "retention": "available"
+    }
+  ],
+  "has_older": true,
+  "has_more": false,
+  "oldest_seq": "9",
+  "newest_seq": "10"
+}
+```
+
+- `shipment` contains only `awb`. `language` uses current then preferred language (`en`, `hinglish`, `hi`, `ta`, or null).
+- `state` is `open`, `awaiting_confirmation`, `processing` (including review), or `closed`. Use the stored receipt text for the outcome. `closed` alone conveys no successful booking.
+- `support` is `automated` for bot ownership with deterministic chat enabled, `waiting` for an unassigned human handoff (`owner='human'`, unassigned), `human` for an assigned human operator (`owner='human'`, assigned, without exposing operator identity), `unavailable` for bot ownership with chat disabled, or null after closure. `can_send` describes ordinary message eligibility at read time. A later write rechecks eligibility and a successful turn can be silent.
+- `sender` is `customer`, `assistant`, or `human`. Render `text` as plain text. A purged or expired item keeps its sequence, sender and UTC timestamp with `text: null, retention: "expired"`. Unreadable stored content uses `"unavailable"`. Confirmation text can contain the customer's own submitted details.
+- Empty polls still report current state and ownership. History excludes system entries, internal notes and operator identities, shipment contact/address fields, proposal/action IDs, provider evidence, credential fields and encryption metadata. It only reads the database and decrypts the selected visible page.
+
+A valid, identified session can read a closed conversation's retained transcript, including the receipt persisted by verified settlement. Missing, expired, logged-out or revoked sessions, disabled or unbound tenants, revoked conversations, and suppressed customers or shipments receive HTTP 401 `{"error":"unauthorized"}`. STOP remains available to an otherwise valid session after ordinary closure and during human takeover. A successful STOP returns 204 and history becomes unavailable. Repeated STOP keeps the existing 204 behavior. Browser API responses carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Database failures surface as HTTP 503 `{"error":"unavailable"}`.
+
+## Send and reconcile
+
+Use `POST /api/customer/messages` with `{"text":"Tomorrow morning"}` or `POST /api/customer/stop` with `{"text":"STOP"}`. Include the binding header, the customer cookie, exact configured Origin, and `Content-Type: application/json`. Older write clients can omit the header. A bound ordinary write against a closed conversation returns 401. Older automated clients can still retrieve supported duplicate receipts through POST. Business action replay and evidence checks remain in the shared conversation service.
+
+| Response | How the client should reconcile |
+| --- | --- |
+| `200 {"messages":[{"text":"…"}]}` or `200 {"messages":[]}` | Poll with the pinned binding to obtain canonical message sequences and current state. A silent turn can still have saved the incoming message. |
+| `204` | Poll after an ordinary human-owned send. After explicit STOP, clear the cached transcript and draft and show local opt-out confirmation. |
+| `401 unauthorized` or `409 conversation_changed` | Abort in-flight work and clear the active view. Start an explicit fresh session view. Never carry a draft into a replacement conversation. |
+| `403 origin_denied` | Check the client origin configuration. |
+| `409 human_ownership_required` or `409 conflict` | Reconcile using bound history and present the current conversation before any further send. |
+| `429 rate_limit` | Honor `Retry-After` when present. Back off reads and reconcile before any manual resend. |
+| `502 provider`, `503 unavailable`, `504 timeout`, or lost response | Mark delivery uncertain and reconcile with bound history. A message or action may already have been persisted. |
+
+Send one request at a time per view. Record the pre-send newest sequence, fetch newer history after the attempt, and use the visible customer entries and current conversation state to resolve uncertainty where possible. A matching text is only a hint when repeated messages are possible. Always require a deliberate resend after fresh reconciliation. Identical text sent twice can create two incoming messages. A future exact-once submission contract would need a per-submission key and atomic deduplication with the inbound append.
+
+Poll the database-backed route while visible, with backoff and at most one poll per view in flight. Drain `has_more` before waiting for the next interval. Keep separate in-memory state for older and incremental requests. Discard responses from superseded view generations or with a different conversation binding. Refresh the recent page on closure, clear sensitive state on 401, mismatch and logout, and keep all grants and transcripts out of persistent browser storage. A blank view may fetch an unbound recent page after explicit reset.
+
+## Local synthetic access
+
+Use Node 24 and PostgreSQL 17 tools on `PATH`. Run from the root of a checkout without local environment files, in a Bash terminal. Start with an empty, disposable cluster. The commands use ports 55432 (database) and 3100 (HTTP).
+
+```bash
+(
+  set -e
+  umask 077
+  demo_pg=$(mktemp -d /tmp/ndr-db-XXXXXXXX)
+  grant_files=()
+  demo_server=
+  cleanup_demo() {
+    if [ -n "$demo_server" ]; then
+      kill "$demo_server" 2>/dev/null || true
+      wait "$demo_server" 2>/dev/null || true
+    fi
+    for grant_file in "${grant_files[@]}"; do
+      rm -f -- "$grant_file"
+      rmdir -- "$(dirname -- "$grant_file")" 2>/dev/null || true
+    done
+    pg_ctl -D "$demo_pg/data" -m fast stop >/dev/null 2>&1 || true
+    rm -rf -- "$demo_pg"
+  }
+  trap cleanup_demo EXIT
+  trap 'exit 130' INT
+  initdb -D "$demo_pg/data" -U ndr_demo --auth=trust --locale=C --encoding=UTF8
+  pg_ctl -D "$demo_pg/data" -l "$demo_pg/postgres.log" \
+    -o "-h 127.0.0.1 -p 55432 -k $demo_pg -c timezone=UTC" -w start
+  createdb -h 127.0.0.1 -p 55432 -U ndr_demo rescue_demo_20a
+
+  unset PG_CA_FILE PGOPTIONS TMS_API_KEY TMS_DEMO_TENANT_ID GEMINI_API_KEY
+  export DATABASE_URL=postgresql://ndr_demo@127.0.0.1:55432/rescue_demo_20a
+  export IDENTITY_HMAC_KEY="$(node -p 'require("node:crypto").randomBytes(32).toString("base64")')"
+  export DATA_ENCRYPTION_KEY="$(node -p 'require("node:crypto").randomBytes(32).toString("base64")')"
+  export NODE_ENV=development HOST=127.0.0.1 PORT=3100
+  export BROWSER_AUTH_ORIGIN=http://127.0.0.1:3100 BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true
+  export DEMO_SEED_ALLOW_SYNTHETIC=true DEMO_CHAT_ENABLED=true
+  export DEMO_TMS_ENABLED=false EVAL_ENABLED=false TMS_POLL_ENABLED=false
+
+  npm ci --include=dev
+  node scripts/db-init.ts
+  node scripts/ops-demo-seed.ts --allow-local-demo
+  npm run build
+  node server/index.ts &
+  demo_server=$!
+  while read -r -p 'Synthetic case (001 or 005, blank to stop): ' demo_case && [ -n "$demo_case" ]; do
+    if grant_file=$(node scripts/customer-demo-grant.ts --allow-local-demo "--case=$demo_case"); then
+      grant_files+=("$grant_file")
+      printf 'Private grant file: %s\n' "$grant_file"
+    fi
+  done
+)
+```
+
+The seeder reports 32 synthetic cases on a fresh database. Case `001` is an open bot-owned conversation, and `005` is a human handoff. The CLI verifies the default seed tenant's fingerprint and the fixture's NDR, AWB and customer reference under the existing grant transaction locks. It requires local HTTP browser configuration, a numeric loopback database in the `rescue_demo*` or `rescue_test*` family, and explicit synthetic opt-in. It refuses production/evaluator/remote-demo settings, unverifiable fixtures, disabled or unbound tenants, and closed, revoked or suppressed conversations. It writes the grant to a 0600 file in a 0700 temporary directory and outputs the path alone.
+
+For Commit 20B, open `http://127.0.0.1:3100/chat` (or `http://127.0.0.1:5173/chat` under `npm run dev` with `BROWSER_AUTH_ORIGIN=http://127.0.0.1:5173`). Use a private local editor to read the designated file and paste its single line into the customer access code form within five minutes. The input clears immediately upon submit; delete the file after exchange. Keep the value out of URLs, terminal transcripts, browser storage and diagnostic reports. Enter the case number again if the grant is lost or expires. Enter a blank line or press Ctrl-C to stop the server and delete this disposable cluster and the grant files. Production delivery still requires verified recipients and a trusted private delivery channel.
+
+## Customer chat interface (`/chat`)
+
+- **Entry & access:** `/chat` is allowlisted in `shared/ops.ts` for both Vite dev and production serving; `/chat/*` subpaths return HTTP 404. Grants, conversation IDs and customer details never enter the URL or persistent browser storage (`localStorage`, `sessionStorage`, `IndexedDB`).
+- **Bootstrap & binding:** A fresh `/chat` load performs one unbound `GET /api/customer/messages` so active and ordinarily closed conversations both restore. After exchange or bootstrap, the view pins `conversation_id` in memory and sends `X-Customer-Conversation` on every history, poll, pagination, send, STOP and logout call. HTTP `401` or `409 conversation_changed` aborts in-flight work, invalidates pending callbacks, wipes transcript/draft/cursors/binding, stops polling, and never calls logout automatically.
+- **Polling & history:** Uses `3 s` active / `10 s` idle visibility-aware polling with exponential backoff, `Retry-After` respect, bounded `has_more` catch-up (max 10 pages per tick), separate `before_seq` pagination that preserves scroll position and never overwrites newer `state`/`support`/`can_send`, BigInt sequence ordering/deduplication, neutral retention placeholders (`expired`, `unavailable`), plain-text rendering only, IST timestamps, English/Hinglish/Hindi/Tamil UI copy driven by trusted `language` context, and one recent-page refresh on closure so verified receipts remain visible before stopping polling.
+- **Composer & STOP:** Supports Enter to send, Shift+Enter for newline, IME composition guards, `2,000`-character and `4 KiB` UTF-8 JSON byte validation, single-flight sends, canonical `GET` reconciliation after `200`/`204` (never double-appending POST rows), and conservative uncertain-send reconciliation after `502`/`503`/`504`/network/malformed responses (preserving the draft without blind write retries). The `Stop messages` button calls `POST /api/customer/stop` with the pinned binding (available during human takeover, unavailable replies and ordinary closure), clears local state only after server confirmation, and shows a local non-chat acknowledgement screen.
+- **Browser verification harness:** Run `TEST_DATABASE_URL=postgresql://<user>@127.0.0.1:<port>/rescue_test node scripts/customer-browser-verify.mjs --keep-screenshots` against a built `dist/` and a disposable PostgreSQL 17 `rescue_test` database with installed Chromium. It creates an isolated schema, exercises separate customer/operator browser contexts plus shared-cookie stale tabs across 18 core scenarios, the Commit 20B P2/P3 regressions, and the Commit 20C natural-language scheduling question and unassigned-to-assigned polling transition checks across 7 viewports (`320×568`–`1920×1080`), verifies XSS safety, storage hygiene and zero overflow, and writes synthetic PNG screenshots only to a private temp directory outside the repository.
+- **Known limits:** General inbound writes have no per-submission idempotency key yet (so exact-once retries of identical customer text are not guaranteed). Live demo provider acceptance, hosted HTTPS/reverse-proxy log redaction, reminder/handoff scanning and operator KPIs remain pending.

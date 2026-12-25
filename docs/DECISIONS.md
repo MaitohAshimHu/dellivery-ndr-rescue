@@ -364,3 +364,25 @@ Gate automated deterministic customer turns on `POST /api/customer/messages` beh
 Require `resolveConversationCredential()` independently inside `confirmProposal()` (so rotated or mismatched server credentials fail closed before creating any demo mutation action), during `claimAction()` (for all non-`opt_out` demo claims while keeping Commit 19A wrong-key `opt_out` `blocked/authorization_required` visibility), at dispatch, and in `listReattemptRecovery()` (using fair per-scope `UNION ALL` selection: `LIMIT 5` per scope when both enabled, `LIMIT 10` single-scope). Enforce `store.authorizePreDispatch` strictly before dispatch (lock wait, PIN lookup, baseline read, `authorizeDispatch()`, `authorizeImmediateReattemptRetry()`, non-`opt_out` `prepareDeliveryDispatch()`) and never on committed `opt_out` execution or post-dispatch reconciliation/receipts.
 
 Harden `hasPinConflict()` in `server/tms/address.ts` to inspect `collectEnvelopeRows()` (depth ≤ 2), reject non-boolean `pending`/`ok`/`success`/`accepted`/`updated` flags and non-string/empty `status`/`outcome`, and recognize `not_ok`, `unavailable`, `service_unavailable`, `notserviceable`, `pin_unserviceable` and `pin_not_serviceable` while keeping root-level `pincode`/`serviceable` mandatory.
+
+### Commit 20A · Session-bound customer transcript and synthetic access
+
+Read customer state and a bounded message page in a single SQL snapshot. This pairs every page with the session, tenant, identification and suppression rules that authorized it. Keep ordinary closure readable while a session remains valid so the browser can recover a retained verified receipt after a failed response. Use the existing sequence indexes and guard decimal bigint validation before conversion.
+
+Reuse the conversation UUID as a comparison header. Bound reads and writes reject a different cookie target and bound ordinary turns require an open conversation. Legacy write bodies and supported receipt replays continue to work. The frontend can consolidate write responses into the canonical transcript through GET. A write retry cannot be identified by matching the text, so exact inbound deduplication would require a separate submission-key contract and a transactional uniqueness constraint.
+
+Reuse the seed identity markers and normal grant issuance. Verify the fixture under the issuance locks and deliver the grant through a short-lived private file on the developer's workstation. The grant CLI shares the seed's disposable database rules and requires the loopback browser profile. No schema change was needed.
+
+### Commit 20B · Customer chat UI and bound logout hardening
+
+Extend optional `X-Customer-Conversation` checking to `POST /api/customer/auth/logout` via one atomic `FOR UPDATE OF s` CTE on `browser_customer_sessions`, leaving unbound legacy logout unchanged and avoiding tenant locks during logout. This closes the stale-tab revocation race without altering lock ordering, migrations (`001`–`013`), or evaluator contracts.
+
+Implement `/chat` using the existing React 19, plain CSS and Zod stack with zero added UI/icon/font/analytics dependencies. Keep session bootstrap on a single unbound `GET /api/customer/messages`, pin `conversation_id` strictly in memory, keep older-history pagination separate from incremental polling, reconcile writes canonically via `GET` rather than double-appending POST payloads, guard UTF-8 JSON bytes (`4 KiB`) alongside the `2,000`-character limit for Indic scripts, and render all messages strictly as plain text. Add a zero-dependency headless Chromium CDP verification script (`scripts/customer-browser-verify.mjs`) using Node's built-in `WebSocket` and disposable PostgreSQL 17 schemas.
+
+### Commit 20C · Conversational scheduling wrappers, handoff assignment status and synthetic address consistency
+
+Allow the shared deterministic parser (`server/conversation-intent.ts`) to bypass the trailing question guard only when anchored conversational prefixes or availability suffixes surround a full supported date and optional slot, and only explicit forward-looking delivery verbs disambiguate `kal` / `कल`. This preserves IST window and Sunday exclusion, explicit confirmation, STOP precedence, negative/ambiguous rejection, and zero LLM write authority.
+
+Extend the customer history `support` enum with `waiting` (`owner='human'` and `owner_ref IS NULL`) distinct from `human` (`owner_ref IS NOT NULL`), reusing the existing backend ownership representation and updating across empty incremental polls without exposing operator IDs, usernames, tenant details, queue names or audit records.
+
+Derive `AWBDEMO003`'s synthetic customer input, `address_update` proposal, `pinCheck.pin` and prompt from one shared synthetic address object in `scripts/ops-demo-seed.ts` without changing address parsing or business rules.

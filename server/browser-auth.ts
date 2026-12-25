@@ -5,11 +5,13 @@ import { setCookie } from 'hono/cookie'
 import { Pool } from 'pg'
 import { z } from 'zod'
 import { turnOutput } from '../shared/contracts.ts'
+import { customerConversationHeader } from '../shared/customer.ts'
+import { opsMessagesQuerySchema, uuidPattern } from '../shared/ops.ts'
 import { isStop } from './conversation-intent.ts'
 import { createCustomerTurnAdapter, type DemoTurnClients } from './customer-turn.ts'
 import { poolOptions } from './db.ts'
 import { createDemoClients } from './eval.ts'
-import { opsRoutes } from './ops.ts'
+import { messagesQueryKeys, opsRoutes, strictQuery } from './ops.ts'
 import { customerAuth, customerSessionSeconds } from './persistence/browser-customers.ts'
 import { browserTokenPattern, loginRetrySeconds, operatorAuth, operatorPassword, operatorSessionSeconds,
   operatorUsername, type OperatorSession } from './persistence/browser-operators.ts'
@@ -176,6 +178,13 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
   function cookie(c: Context, name: string, value: string, maxAge: number) {
     setCookie(c, name, value, { path: '/', secure, httpOnly: true, sameSite: 'Strict', maxAge })
   }
+
+  function customerBinding(c: Context) {
+    const value = c.req.header(customerConversationHeader)
+    if (value === undefined) return undefined
+    if (!uuidPattern.test(value)) throw new InputError(400, 'invalid_input')
+    return value.toLowerCase()
+  }
   const operatorView = (value: OperatorSession) => ({ operator_id: value.operatorId, tenant_id: value.tenant })
 
   app.post('/ops/auth/login', async c => {
@@ -219,19 +228,34 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
   })
   app.post('/customer/auth/logout', async c => {
     await input(c, emptyInput)
-    await customers.logout(cookieToken(c, customerCookie))
+    const binding = customerBinding(c)
+    const result = await customers.logout(cookieToken(c, customerCookie), undefined, binding)
+    if (result === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
     cookie(c, customerCookie, '', 0)
     return c.body(null, 204)
   })
   app.post('/customer/stop', async c => {
     const body = await input(c, stopInput)
-    return await customerTurns.stop(cookieToken(c, customerCookie), body.text)
-      ? c.body(null, 204) : c.json({ error: 'unauthorized' }, 401)
+    const result = await customerTurns.stop(cookieToken(c, customerCookie), body.text, customerBinding(c))
+    if (result.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
+    return result.kind === 'suppressed' ? c.body(null, 204) : c.json({ error: 'unauthorized' }, 401)
+  })
+  app.get('/customer/messages', async c => {
+    const parsed = opsMessagesQuerySchema.safeParse(strictQuery(c, messagesQueryKeys))
+    const binding = customerBinding(c)
+    if (!parsed.success || (!binding && (parsed.data.after_seq || parsed.data.before_seq))) {
+      throw new InputError(400, 'invalid_input')
+    }
+    const result = await customers.history(cookieToken(c, customerCookie), binding, parsed.data, automatedCustomerTurns === true)
+    if (result.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+    if (result.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
+    return c.json(result.data)
   })
   app.post('/customer/messages', async c => {
     const body = await input(c, customerMessageInput)
-    const outcome = await customerTurns.message(cookieToken(c, customerCookie), body.text)
+    const outcome = await customerTurns.message(cookieToken(c, customerCookie), body.text, customerBinding(c))
     if (outcome.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+    if (outcome.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
     if (outcome.kind === 'human_required') return c.json({ error: 'human_ownership_required' }, 409)
     if (outcome.kind === 'conflict') return c.json({ error: 'conflict' }, 409)
     if (outcome.kind === 'rate_limit') {

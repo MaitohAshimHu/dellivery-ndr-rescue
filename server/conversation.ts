@@ -37,6 +37,8 @@ export interface TurnHooks {
   idempotentStop?: boolean
   // Restrict non-STOP turns to human-owned conversations when automated demo turns are disabled.
   requireHumanOwner?: boolean
+  // Bound browser clients retrieve terminal receipts through the read endpoint.
+  requireOpenConversation?: boolean
 }
 
 function demoScopeAllowed(store: Store, scope: Ref['scope'], tenant: string) {
@@ -317,7 +319,7 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         await chat.inbound(ref, text)
         return { stopNdr: row.ndr }
       }
-      if (row.suppressed) throw new ConversationError('missing')
+      if (row.suppressed || (row.closed && hooks?.requireOpenConversation)) throw new ConversationError('missing')
       if (hooks?.requireHumanOwner) {
         if (row.closed || !row.identified) throw new ConversationError('missing')
         if (row.owner !== 'human') throw new ConversationError('conflict', undefined, 'human_ownership_required')

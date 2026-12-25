@@ -1,14 +1,59 @@
 import type { Pool, PoolClient } from 'pg'
-import { isStop } from '../conversation-intent.ts'
+import type { CustomerHistory, CustomerMessage } from '../../shared/customer.ts'
+import { defaultMessagesLimit } from '../../shared/ops.ts'
+import { isStop, storedLanguage } from '../conversation-intent.ts'
 import { browserTokenPattern, newBrowserToken } from './browser-operators.ts'
 import { conversations } from './conversations.ts'
-import { inTransaction, readConversation, type Ref, type Store } from './records.ts'
+import { policy } from './protection.ts'
+import { conversationSuppressionSql, inTransaction, readConversation, type Ref, type Store } from './records.ts'
 import { recordStop } from './suppressions.ts'
 
 const grantSeconds = 5 * 60
 export const customerSessionSeconds = 2 * 60 * 60
 type Target = { tenant: string; id: string }
 const demoRef = (target: Target): Ref => ({ ...target, scope: 'demo' })
+const liveSessionSql = `FROM browser_customer_sessions s JOIN tenants t USING (tenant_id,scope)
+  JOIN conversations c USING (tenant_id,scope,conversation_id)`
+const liveSessionFilter = `s.token_digest=$1 AND s.scope='demo' AND s.expires_at>clock_timestamp()
+  AND s.revoked_at IS NULL AND t.disabled_at IS NULL AND t.credential_fingerprint IS NOT NULL AND c.revoked_at IS NULL`
+
+type HistoryInput = { after_seq?: string; before_seq?: string; limit?: number }
+type HistoryRow = {
+  tenant_id: string
+  conversation_id: string
+  awb: string
+  language: string | null
+  preferred_language: string | null
+  state: string
+  owner: 'bot' | 'human'
+  assigned: boolean
+  closed: boolean
+  suppressed: boolean
+  matches: boolean
+  sequence: string | null
+  sender: CustomerMessage['sender'] | null
+  created_at: Date | null
+  content: Buffer | null
+}
+type HistoryResult = { kind: 'ok'; data: CustomerHistory } | { kind: 'unauthorized' } | { kind: 'conversation_changed' }
+
+function customerSupport(row: HistoryRow, automated: boolean): CustomerHistory['support'] {
+  if (row.closed) return null
+  if (row.owner === 'human') return row.assigned ? 'human' : 'waiting'
+  return automated ? 'automated' : 'unavailable'
+}
+
+function customerMessage(store: Store, row: HistoryRow): CustomerMessage | null {
+  if (!row.sequence || !row.sender || !row.created_at) return null
+  const base = { sequence: row.sequence, sender: row.sender, created_at: row.created_at.toISOString() }
+  if (!row.content) return { ...base, text: null, retention: 'expired' }
+  try {
+    const text = store.config.open('message', [row.tenant_id, row.conversation_id, row.sequence, row.sender], row.content)
+    return { ...base, text, retention: 'available' }
+  } catch {
+    return { ...base, text: null, retention: 'unavailable' }
+  }
+}
 
 async function lockDemoTenant(client: PoolClient, tenant: string) {
   // Follow the conversation lifecycle order. No auth row lock may precede this lock.
@@ -28,10 +73,11 @@ export function customerAuth(store: Store) {
   const grantDigest = (token: string) => config.digest('browser-grant', token)
 
   // Internal only. The caller must already have verified the recipient and delivery channel.
-  async function issueGrant(ref: Ref) {
+  async function issueGrant(ref: Ref, verifyTarget?: (client: PoolClient) => Promise<boolean>) {
     if (ref.scope !== 'demo') return null
     return inTransaction(pool, async client => {
       if (!await lockDemoTenant(client, ref.tenant) || !await activeConversation(client, ref, true)) return null
+      if (verifyTarget && !await verifyTarget(client)) return null
       const token = newBrowserToken()
       await client.query(`INSERT INTO browser_customer_grants(token_digest,tenant_id,conversation_id,expires_at)
         VALUES ($1,$2,$3,clock_timestamp()+$4 * interval '1 second')`, [grantDigest(token), ref.tenant, ref.id, grantSeconds])
@@ -46,10 +92,43 @@ export function customerAuth(store: Store) {
     return result.rowCount === 1
   }
 
-  async function logout(token?: string, db: Pool | PoolClient = pool) {
-    if (!token || !browserTokenPattern.test(token)) return
-    await db.query(`UPDATE browser_customer_sessions SET revoked_at=clock_timestamp()
-      WHERE token_digest=$1 AND revoked_at IS NULL`, [sessionDigest(token)])
+  async function logout(
+    token?: string,
+    db: Pool | PoolClient = pool,
+    binding?: string,
+  ): Promise<'logged_out' | 'conversation_changed'> {
+    if (!token || !browserTokenPattern.test(token)) return 'logged_out'
+    if (binding === undefined) {
+      await db.query(`UPDATE browser_customer_sessions SET revoked_at=clock_timestamp()
+        WHERE token_digest=$1 AND revoked_at IS NULL`, [sessionDigest(token)])
+      return 'logged_out'
+    }
+    const { rows: [row] } = await db.query<{ matches: boolean; live: boolean }>(
+      `WITH candidate AS MATERIALIZED (
+        SELECT s.token_digest,
+          (s.conversation_id=$2::uuid) AS matches,
+          (s.expires_at>clock_timestamp()
+            AND t.disabled_at IS NULL
+            AND t.credential_fingerprint IS NOT NULL
+            AND c.revoked_at IS NULL) AS live
+        FROM browser_customer_sessions s
+        LEFT JOIN tenants t USING (tenant_id,scope)
+        LEFT JOIN conversations c USING (tenant_id,scope,conversation_id)
+        WHERE s.token_digest=$1 AND s.scope='demo' AND s.revoked_at IS NULL
+        FOR UPDATE OF s
+      ), revoked AS (
+        UPDATE browser_customer_sessions s
+        SET revoked_at=clock_timestamp()
+        FROM candidate ctx
+        WHERE s.token_digest=ctx.token_digest AND ctx.matches
+        RETURNING s.token_digest
+      )
+      SELECT ctx.matches,ctx.live,EXISTS(SELECT 1 FROM revoked) AS revoked
+      FROM candidate ctx`,
+      [sessionDigest(token), binding],
+    )
+    if (row && !row.matches && row.live) return 'conversation_changed'
+    return 'logged_out'
   }
 
   async function exchange(grant: string, previous?: string) {
@@ -76,10 +155,7 @@ export function customerAuth(store: Store) {
 
   async function findSession(db: Pool | PoolClient, token: string, lock = false) {
     const { rows } = await db.query<Target>(`SELECT s.tenant_id AS tenant,s.conversation_id AS id
-      FROM browser_customer_sessions s JOIN tenants t USING (tenant_id,scope)
-      JOIN conversations c USING (tenant_id,scope,conversation_id)
-      WHERE s.token_digest=$1 AND s.expires_at>clock_timestamp() AND s.revoked_at IS NULL
-        AND t.disabled_at IS NULL AND t.credential_fingerprint IS NOT NULL AND c.revoked_at IS NULL
+      ${liveSessionSql} WHERE ${liveSessionFilter}
       ${lock ? 'FOR UPDATE OF s' : ''}`, [sessionDigest(token)])
     return rows[0] ? demoRef(rows[0]) : null
   }
@@ -89,6 +165,63 @@ export function customerAuth(store: Store) {
     const ref = await findSession(pool, token)
     if (!ref || !await activeConversation(pool, ref)) return null
     return ref
+  }
+
+  async function history(token: string | undefined, binding: string | undefined, input: HistoryInput,
+    automated: boolean): Promise<HistoryResult> {
+    if (!token || !browserTokenPattern.test(token)) return { kind: 'unauthorized' }
+    const limit = input.limit ?? defaultMessagesLimit
+    const cursor = input.after_seq ?? input.before_seq
+    const direction = input.after_seq ? 'ASC' : 'DESC'
+    const boundary = input.after_seq ? 'AND m.sequence_no>$5::bigint'
+      : input.before_seq ? 'AND m.sequence_no<$5::bigint' : ''
+    // Authorization, suppression, state, and messages share one PostgreSQL statement snapshot.
+    // The index reads at most one page of visible message rows plus a lookahead.
+    const { rows } = await pool.query<HistoryRow>(`WITH customer_context AS MATERIALIZED (
+      SELECT c.tenant_id,c.conversation_id,n.awb,c.language,n.preferred_language,c.state,c.owner,
+        c.owner_ref IS NOT NULL AS assigned,c.closed_at IS NOT NULL AS closed,
+        (c.close_reason IS NOT DISTINCT FROM 'stop' OR ${conversationSuppressionSql('$4')}) AS suppressed,
+        ($2::uuid IS NULL OR c.conversation_id=$2::uuid) AS matches
+      ${liveSessionSql}
+      JOIN ndr_events n ON n.tenant_id=c.tenant_id AND n.ndr_id=c.ndr_id
+      WHERE ${liveSessionFilter} AND n.customer_ref IS NOT NULL
+    )
+    SELECT ctx.*,page.sequence_no::text AS sequence,page.sender,page.created_at,page.content
+    FROM customer_context ctx
+    LEFT JOIN LATERAL (
+      SELECT m.sequence_no,m.actor AS sender,m.created_at,
+        CASE WHEN m.purge_after IS NULL OR m.purge_after>clock_timestamp()
+          THEN m.content_ciphertext END AS content
+      FROM messages m
+      WHERE ctx.matches AND NOT ctx.suppressed
+        AND m.tenant_id=ctx.tenant_id AND m.conversation_id=ctx.conversation_id
+        AND m.actor IN ('customer','assistant','human') ${boundary}
+      ORDER BY m.sequence_no ${direction} LIMIT $3
+    ) page ON true
+    ORDER BY page.sequence_no ${direction}`,
+    [sessionDigest(token), binding ?? null, limit + 1, policy, ...(cursor ? [cursor] : [])])
+    const context = rows[0]
+    if (!context || context.suppressed) return { kind: 'unauthorized' }
+    if (!context.matches) return { kind: 'conversation_changed' }
+    const hasExtra = rows.length > limit
+    const messages = rows.slice(0, limit).flatMap(row => customerMessage(store, row) ?? [])
+    if (!input.after_seq) messages.reverse()
+    const support = customerSupport(context, automated)
+    const state = context.closed ? 'closed' : context.state === 'awaiting_confirmation' ? 'awaiting_confirmation'
+      : context.state === 'action_pending' || context.state === 'needs_review' ? 'processing' : 'open'
+    return { kind: 'ok', data: {
+      conversation_id: context.conversation_id,
+      shipment: { awb: context.awb },
+      language: storedLanguage(context.language) ?? storedLanguage(context.preferred_language) ?? null,
+      state,
+      support,
+      can_send: !context.closed && (context.owner === 'human' || automated),
+      messages,
+      has_older: !input.after_seq && hasExtra,
+      has_more: !!input.after_seq && hasExtra,
+      oldest_seq: messages[0]?.sequence ?? null,
+      newest_seq: messages.at(-1)?.sequence ?? null,
+    } }
   }
 
   async function stop(token: string | undefined, text: string) {
@@ -126,7 +259,7 @@ export function customerAuth(store: Store) {
     return findSession(db, token, lock)
   }
 
-  return { issueGrant, revokeGrant, exchange, resolve, resolveInTransaction, logout, stop, inbound }
+  return { issueGrant, revokeGrant, exchange, resolve, resolveInTransaction, history, logout, stop, inbound }
 }
 
 export async function pruneBrowserAuth(pool: Pool) {

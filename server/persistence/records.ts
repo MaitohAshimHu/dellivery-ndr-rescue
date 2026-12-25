@@ -92,6 +92,12 @@ export async function bindTenant(client: PoolClient, ref: Tenant, fingerprint: B
   if (result.rowCount === 0) throw Error('Tenant binding unavailable')
 }
 
+// Both conversation reads use c for conversations and n for ndr_events.
+export const conversationSuppressionSql = (policyParam: string) => `EXISTS (
+  SELECT FROM suppressions s WHERE s.tenant_id=c.tenant_id AND s.policy_scope=${policyParam} AND
+    ((s.target_type='customer' AND s.target_ref=n.customer_ref) OR
+     (s.target_type='ndr' AND s.target_ndr_id=c.ndr_id)))`
+
 export async function readConversation(db: Pool | PoolClient, ref: Ref, lock = false) {
   const result = await db.query<Conversation>(
     `SELECT c.tenant_id AS tenant,c.scope,c.conversation_id AS id,
@@ -100,9 +106,7 @@ export async function readConversation(db: Pool | PoolClient, ref: Ref, lock = f
     t.disabled_at IS NULL AND c.revoked_at IS NULL AND (c.scope='demo' OR
       (c.credential_expires_at>clock_timestamp() AND c.session_expires_at>clock_timestamp())) AS authorized,
     n.customer_ref IS NOT NULL AS identified,c.last_inbound_at IS NOT NULL AS "hasInbound",
-    EXISTS (SELECT FROM suppressions s WHERE s.tenant_id=c.tenant_id AND s.policy_scope=$4 AND
-      ((s.target_type='customer' AND s.target_ref=n.customer_ref) OR
-       (s.target_type='ndr' AND s.target_ndr_id=c.ndr_id))) AS suppressed
+    ${conversationSuppressionSql('$4')} AS suppressed
     FROM conversations c JOIN tenants t USING (tenant_id,scope)
     JOIN ndr_events n USING (tenant_id,ndr_id)
     WHERE c.tenant_id=$1 AND c.scope=$2 AND c.conversation_id=$3

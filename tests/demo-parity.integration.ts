@@ -64,22 +64,23 @@ function defaultShipment(): MockShipment {
   }
 }
 
-function postJson(app: ReturnType<typeof createApp>, path: string, body: unknown, cookie?: string) {
+function postJson(app: ReturnType<typeof createApp>, path: string, body: unknown, cookie?: string, binding?: string) {
   return Promise.resolve(app.request(path, {
     method: 'POST',
     headers: {
       Origin: origin,
       'Content-Type': 'application/json',
       ...(cookie ? { Cookie: cookie } : {}),
+      ...(binding ? { 'X-Customer-Conversation': binding } : {}),
     },
     body: JSON.stringify(body),
   }))
 }
 
-function getJson(app: ReturnType<typeof createApp>, path: string, cookie: string) {
+function getJson(app: ReturnType<typeof createApp>, path: string, cookie: string, binding?: string) {
   return Promise.resolve(app.request(path, {
     method: 'GET',
-    headers: { Cookie: cookie },
+    headers: { Cookie: cookie, ...(binding ? { 'X-Customer-Conversation': binding } : {}) },
   }))
 }
 
@@ -169,7 +170,9 @@ export async function demoParityChecks(pool: Pool, second: Pool, stage: (name: s
     return entry
   }
 
+  let providerCalls = 0
   const fakeFetch: typeof fetch = async (input, init) => {
+    providerCalls++
     const url = new URL(String(input))
     assert.equal(url.origin, 'https://d2fx6o52qv8n2b.cloudfront.net')
     assert.equal(init?.redirect, 'error')
@@ -414,7 +417,10 @@ export async function demoParityChecks(pool: Pool, second: Pool, stage: (name: s
     assert(propJson.messages[0]?.text.includes(tomorrow))
     assert.equal(shipmentOf(secretA, 'AWB-19B-REATTEMPT').reattemptPosts, 0)
     // Confirm turn.
-    const confRes = await postJson(primary.app, '/api/customer/messages', { text: `confirm ${tomorrow} morning` }, reattemptCookie)
+    const proposalHistory = await (await getJson(primary.app, '/api/customer/messages', reattemptCookie, reattemptRef.id)).json()
+    assert.equal(proposalHistory.state, 'awaiting_confirmation')
+    const confRes = await postJson(primary.app, '/api/customer/messages', { text: `confirm ${tomorrow} morning` },
+      reattemptCookie, reattemptRef.id)
     assert.equal(confRes.status, 200)
     const confText = JSON.stringify(await confRes.json())
     assert(confText.includes(tomorrow))
@@ -427,6 +433,21 @@ export async function demoParityChecks(pool: Pool, second: Pool, stage: (name: s
     assert.equal(firstReattempt.state, 'succeeded')
     assert.equal(firstReattempt.payload_version, 1)
     assert(!confText.includes(firstReattempt.idempotency_key))
+    const providerCountAfterWrite = providerCalls
+    const terminal = await getJson(primary.app, '/api/customer/messages', reattemptCookie, reattemptRef.id)
+    assert.equal(terminal.status, 200)
+    const terminalView = await terminal.json() as {
+      state: string; can_send: boolean; messages: { sender: string; text: string | null }[]
+    }
+    assert.equal(terminalView.state, 'closed')
+    assert.equal(terminalView.can_send, false)
+    assert.equal(terminalView.messages.at(-1)?.sender, 'assistant')
+    assert.equal(terminalView.messages.at(-1)?.text, JSON.parse(confText).messages[0].text)
+    assert(!(JSON.stringify(terminalView).includes(firstReattempt.idempotency_key)))
+    const boundDuplicate = await postJson(primary.app, '/api/customer/messages', { text: `confirm ${tomorrow} morning` },
+      reattemptCookie, reattemptRef.id)
+    assert.equal(boundDuplicate.status, 401)
+    assert.equal(providerCalls, providerCountAfterWrite)
     // Duplicate confirmation yields same receipt and zero additional POSTs.
     const dupRes = await postJson(primary.app, '/api/customer/messages', { text: `confirm ${tomorrow} morning` }, reattemptCookie)
     assert.equal(dupRes.status, 200)
@@ -561,12 +582,43 @@ export async function demoParityChecks(pool: Pool, second: Pool, stage: (name: s
     assert.equal((await actionsFor(demoB, 'ndr-19b-shared-b')).length, 0)
     // Demo A binding cannot resolve Tenant B conversation; evaluator cannot fall back to demo.
     assert.equal((await resolveConversationCredential(tenantBRef, pool, config, bindingA)).kind, 'invalid')
-    const evalRt = createEvaluatorRuntime({ pool, config, demoCredential: bindingA }, fakeFetch, makeReliability())
-    const evalStart = await evalRt.service.start({ awb: 'AWB-19B-EVAL', tms_api_key: evalKey }, budget())
-    assert(evalStart.conversation_id)
+    let evalClock = new Date('2026-12-25T21:22:00+05:30')
+    const schedulingTime = () => evalClock
+    const naturalRequest = { text: 'Can you deliver my parcel tomorrow evening?' }
+    const eveningPrompt = { messages: [{ text: 'Please confirm 2026-12-26 in the evening (IST).' }] }
+    const evalRt = createEvaluatorRuntime({ pool, config, demoCredential: bindingA, businessClock: schedulingTime },
+      fakeFetch, makeReliability())
+    const both = createApp(undefined, { enabled: true, service: evalRt.service }, {
+      origin, secure: true, store: { pool, config },
+    })
+    const evalResponse = await postJson(both, '/api/eval/conversations', { awb: 'AWB-19B-EVAL', tms_api_key: evalKey })
+    assert.equal(evalResponse.status, 200)
+    const evalStart = await evalResponse.json()
+    assert.deepEqual(Object.keys(evalStart).sort(), ['conversation_id', 'messages'])
+    assert.match(evalStart.conversation_id, /^[A-Za-z0-9_-]{43}$/)
+    stage('customer_20c_evaluator_scheduling')
+    const beforeSchedule = providerCalls
+    const evalTurn = await postJson(both, '/api/eval/conversations/' + evalStart.conversation_id + '/messages', naturalRequest)
+    assert.equal(evalTurn.status, 200)
+    assert.deepEqual(await evalTurn.json(), eveningPrompt)
+    evalClock = new Date('2026-12-26T21:22:00+05:30')
+    const evalSunday = await postJson(both, '/api/eval/conversations/' + evalStart.conversation_id + '/messages', naturalRequest)
+    assert.equal(evalSunday.status, 200)
+    assert.match((await evalSunday.json()).messages[0].text, /excluding Sundays/)
+    evalClock = new Date('2026-12-25T21:22:00+05:30')
+    assert.equal(providerCalls, beforeSchedule)
     const evalConv = (await pool.query<{ tenant_id: string; conversation_id: string }>(
       `SELECT tenant_id,conversation_id FROM conversations WHERE scope='evaluator' LIMIT 1`,
     )).rows[0]!
+    assert.equal((await getJson(both, '/api/customer/messages', customerCookie + '=' + evalStart.conversation_id)).status, 401)
+    assert.equal((await getJson(both, '/api/customer/messages', cookieA, evalConv.conversation_id)).status, 409)
+    assert.equal(await customerAuth({ pool, config }).issueGrant({
+      scope: 'evaluator', tenant: evalConv.tenant_id, id: evalConv.conversation_id,
+    }), null)
+    const customerToken = cookieA.split('=')[1]!
+    const deniedEvalMessage = await postJson(both, '/api/eval/conversations/' + customerToken + '/messages', { text: 'hello' })
+    assert.equal(deniedEvalMessage.status, 404)
+    assert.deepEqual(await deniedEvalMessage.json(), { error: 'missing' })
     await pool.query(
       `UPDATE conversations SET revoked_at=clock_timestamp(),credential_ciphertext=NULL,token_digest=NULL WHERE conversation_id=$1`,
       [evalConv.conversation_id],
@@ -752,9 +804,38 @@ export async function demoParityChecks(pool: Pool, second: Pool, stage: (name: s
     const spActions = await actionsFor(demoA, 'ndr-19b-stop-pre')
     assert.equal(spActions.find(a => a.kind === 'rto')?.outcome_code, 'cancelled')
 
+    stage('customer_20c_browser_scheduling')
+    const scheduled = makeApp()
+    scheduled.store.businessClock = schedulingTime
+    const ref = await seedDemoChat(demoA, 'ndr-20c', 'AWB-20C', 'CUSTOMER_NOT_REACHABLE')
+    const cookie = await issueCustomerCookie(scheduled.app, ref)
+    const ask = () => postJson(scheduled.app, '/api/customer/messages', naturalRequest, cookie, ref.id)
+    const callsBeforeQuestion = providerCalls
+    for (let i = 0; i < 2; i++) {
+      const question = await ask()
+      assert.equal(question.status, 200)
+      assert.deepEqual(await question.json(), eveningPrompt)
+    }
+    scheduled.store.businessClock = () => new Date('2026-12-26T21:22:00+05:30')
+    const sunday = await ask()
+    assert.equal(sunday.status, 200)
+    assert.match((await sunday.json()).messages[0].text, /excluding Sundays/)
+    assert.equal((await (await getJson(scheduled.app, '/api/customer/messages', cookie, ref.id)).json()).state, 'open')
+    assert.equal((await actionsFor(demoA, 'ndr-20c')).length, 0)
+    assert.equal(providerCalls, callsBeforeQuestion)
+
     // 20. Disabled DEMO_TMS_ENABLED with DEMO_CHAT_ENABLED=true: deterministic replies/proposals, zero actions, zero TMS calls.
     stage('demo_19b_capability_disabled')
     const disabledApp = makeApp({ binding: null, withClients: false })
+    disabledApp.store.businessClock = schedulingTime
+    const offline = await postJson(disabledApp.app, '/api/customer/messages', naturalRequest, cookie, ref.id)
+    assert.deepEqual(await offline.json(), eveningPrompt)
+    const unavailable = await postJson(disabledApp.app, '/api/customer/messages',
+      { text: 'confirm 2026-12-26 evening' }, cookie, ref.id)
+    assert.equal(unavailable.status, 200)
+    assert.match((await unavailable.json()).messages[0].text, /currently unavailable.*No delivery appointment/)
+    assert.equal((await actionsFor(demoA, 'ndr-20c')).length, 0)
+    assert.equal(providerCalls, callsBeforeQuestion)
     const disReRef = await seedDemoChat(demoA, 'ndr-19b-dis-re', 'AWB-19B-DIS-RE', 'CUSTOMER_NOT_REACHABLE', '+919822200050')
     const disReCookie = await issueCustomerCookie(disabledApp.app, disReRef)
     assert.equal((await postJson(disabledApp.app, '/api/customer/messages', { text: 'Tomorrow morning' }, disReCookie)).status, 200)

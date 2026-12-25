@@ -28,7 +28,7 @@ export type OpsRouteOptions = {
 
 type OpsContext = { Variables: { operator: OperatorSession } }
 
-function strictQuery(c: Context, keys: readonly string[]) {
+export function strictQuery(c: Context, keys: readonly string[]) {
   const url = new URL(c.req.url)
   const record: Record<string, string> = {}
   const allowed = new Set(keys)
@@ -40,7 +40,7 @@ function strictQuery(c: Context, keys: readonly string[]) {
 }
 
 const listQueryKeys = ['queue', 'awb', 'brand', 'reason', 'state', 'language', 'owner', 'limit', 'cursor'] as const
-const messagesQueryKeys = ['after_seq', 'before_seq', 'limit'] as const
+export const messagesQueryKeys = ['after_seq', 'before_seq', 'limit'] as const
 const timelineQueryKeys = ['after_event_id', 'limit'] as const
 
 export function opsRoutes(options: OpsRouteOptions) {
