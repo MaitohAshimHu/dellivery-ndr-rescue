@@ -3,7 +3,8 @@ import { startPolling } from './tms/poll.ts'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { createApp } from './app.ts'
-import { startOptOutWorkers } from './eval.ts'
+import { startDemoAutomation } from './demo-automation.ts'
+import { startOptOutWorkers, stopOptOutWorkers } from './eval.ts'
 import { isSpaRoute } from '../shared/ops.ts'
 
 const app = createApp()
@@ -24,8 +25,31 @@ app.get('*', c => {
 })
 
 const port = Number(process.env.PORT || 3000)
-serve({ fetch: app.fetch, port, hostname: process.env.HOST || '0.0.0.0' },
+const server = serve({ fetch: app.fetch, port, hostname: process.env.HOST || '0.0.0.0' },
   () => console.log('Serving built client and API on port', port))
 
-startPolling()
+const pollTimer = startPolling()
 startOptOutWorkers()
+const demoAutomation = startDemoAutomation()
+
+let shuttingDown = false
+const shutdown = () => {
+  if (shuttingDown) return
+  shuttingDown = true
+  if (pollTimer) clearInterval(pollTimer)
+  stopOptOutWorkers()
+  if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function') {
+    server.closeIdleConnections()
+  }
+  const failsafe = setTimeout(() => process.exit(0), 5000)
+  failsafe.unref()
+  void Promise.allSettled([
+    demoAutomation?.stop(),
+    new Promise<void>(resolve => server.close(() => resolve())),
+  ]).finally(() => {
+    clearTimeout(failsafe)
+    process.exit(0)
+  })
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)

@@ -1,12 +1,22 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
+import type { PoolClient } from 'pg'
+import { deliveryReminder } from '../conversation-copy.ts'
+import { supportsOpening } from '../ndr-policy.ts'
 import { takeOver } from './conversations.ts'
-import { cancelJobs, eligible, event, locked } from './records.ts'
-import type { Ref, Store, Tenant } from './records.ts'
+import { append, eligible, event, locked, readConversation } from './records.ts'
+import type { Conversation, Ref, Store, Tenant } from './records.ts'
 
 interface Job extends Ref {
   job: string
   lease: string
 }
+
+type JobState = { kind: 'reminder' | 'silence_handoff'; expected_version: string }
+
+// Reuse this fence after the row lock and again on the final write. A wait or a
+// slow write can consume the remaining lease even when nobody replaced the token.
+const liveClaim = `tenant_id=$1 AND conversation_id=$2 AND job_id=$3 AND lease_token=$4
+  AND state='leased' AND lease_expires_at>clock_timestamp() AND due_at<=clock_timestamp()`
 
 export function scheduleReminder(store: Store, ref: Ref, version: string) {
   return locked(store, ref, async (client, row) => {
@@ -23,60 +33,145 @@ export function scheduleReminder(store: Store, ref: Ref, version: string) {
   })
 }
 
-export async function claimJob(store: Store, tenant: Tenant): Promise<Job | null> {
+export type JobClaimSource = 'due' | 'expired' | 'any'
+export type JobClaimResult =
+  | { kind: 'leased'; job: Job }
+  | { kind: 'exhausted'; jobId: string }
+  | { kind: 'empty' }
+
+const claimWhereBySource: Readonly<Record<JobClaimSource, string>> = {
+  due: `state='pending' AND due_at<=clock_timestamp()`,
+  expired: `state='leased' AND lease_expires_at<=clock_timestamp()`,
+  any: `((state='pending' AND due_at<=clock_timestamp()) OR (state='leased' AND lease_expires_at<=clock_timestamp()))`,
+}
+
+const claimOrderBySource: Readonly<Record<JobClaimSource, string>> = {
+  due: 'due_at,job_id',
+  expired: 'lease_expires_at,job_id',
+  any: 'due_at,job_id',
+}
+
+export async function claimNextJob(
+  store: Store,
+  tenant: Tenant,
+  options: { source?: JobClaimSource; credentialFingerprint?: Buffer } = {},
+): Promise<JobClaimResult> {
+  if (tenant.scope !== 'demo') return { kind: 'empty' }
+  const source = options.source ?? 'any'
+  const fingerprint = options.credentialFingerprint ?? null
+  if (fingerprint !== null && fingerprint.length !== 32) return { kind: 'empty' }
   const lease = randomUUID()
   const result = await store.pool.query<{ id: string; job: string; state: string }>(
     `WITH candidate AS (
     SELECT job_id,attempt_count>=3 AS exhausted FROM scheduled_jobs JOIN tenants USING (tenant_id)
-    WHERE tenant_id=$1 AND scope=$2 AND disabled_at IS NULL AND
-      ((state='pending' AND due_at<=clock_timestamp()) OR (state='leased' AND lease_expires_at<=clock_timestamp()))
-    ORDER BY due_at,job_id LIMIT 1 FOR UPDATE OF scheduled_jobs SKIP LOCKED
+    WHERE tenant_id=$1 AND scope=$2 AND disabled_at IS NULL
+      AND ($4::bytea IS NULL OR credential_fingerprint=$4)
+      AND ${claimWhereBySource[source]}
+    ORDER BY ${claimOrderBySource[source]} LIMIT 1 FOR UPDATE OF scheduled_jobs SKIP LOCKED
   ) UPDATE scheduled_jobs j SET lease_token=CASE WHEN NOT exhausted THEN $3::uuid END,
     lease_expires_at=CASE WHEN NOT exhausted THEN clock_timestamp()+interval '30 seconds' END,
     state=CASE WHEN exhausted THEN 'review' ELSE 'leased' END,
     attempt_count=attempt_count+CASE WHEN exhausted THEN 0 ELSE 1 END
     FROM candidate WHERE j.job_id=candidate.job_id
     RETURNING j.conversation_id AS id,j.job_id AS job,j.state`,
-    [tenant.tenant, tenant.scope, lease],
+    [tenant.tenant, tenant.scope, lease, fingerprint],
   )
   const row = result.rows[0]
-  return row?.state === 'leased'
-    ? { tenant: tenant.tenant, scope: tenant.scope, id: row.id, job: row.job, lease }
-    : null
+  if (!row) return { kind: 'empty' }
+  if (row.state === 'review') return { kind: 'exhausted', jobId: row.job }
+  return row.state === 'leased'
+    ? { kind: 'leased', job: { tenant: tenant.tenant, scope: tenant.scope, id: row.id, job: row.job, lease } }
+    : { kind: 'empty' }
 }
 
-// Record the local scheduling decision only. This milestone has no delivery transport.
-export function completeJob(store: Store, claim: Job) {
-  return locked(store, claim, async (client, row) => {
-    const result = await client.query<{ kind: 'reminder' | 'silence_handoff'; expected_version: string }>(
-      `SELECT kind,expected_version FROM scheduled_jobs WHERE tenant_id=$1 AND conversation_id=$2 AND job_id=$3
-       AND state='leased' AND lease_token=$4 AND lease_expires_at>clock_timestamp() FOR UPDATE`,
-      [row.tenant, row.id, claim.job, claim.lease],
+export async function claimJob(
+  store: Store,
+  tenant: Tenant,
+  credentialFingerprint?: Buffer,
+): Promise<Job | null> {
+  const claimed = await claimNextJob(store, tenant, { source: 'any', credentialFingerprint })
+  return claimed.kind === 'leased' ? claimed.job : null
+}
+
+async function canProcess(client: PoolClient, row: Conversation, job: JobState) {
+  if (!eligible(row) || !row.identified || row.hasInbound || row.version !== job.expected_version ||
+      row.ndrStatus?.toLowerCase() !== 'open' || !supportsOpening(row.reasonCode) || row.state !== 'open' ||
+      row.proposal !== null || row.actionVersion !== null) return false
+
+  const reminder = job.kind === 'reminder'
+  if (row.sequence !== (reminder ? '2' : '3')) return false
+  const ready = await client.query(`SELECT 1 FROM tenants t WHERE t.tenant_id=$1 AND t.scope='demo'
+    AND t.credential_fingerprint IS NOT NULL
+    AND NOT EXISTS (SELECT FROM proposals p WHERE p.tenant_id=t.tenant_id AND p.conversation_id=$2)
+    AND NOT EXISTS (SELECT FROM actions a WHERE a.tenant_id=t.tenant_id AND a.ndr_id=$3 AND a.state<>'failed')
+    AND EXISTS (SELECT FROM messages m WHERE m.tenant_id=t.tenant_id AND m.conversation_id=$2
+      AND m.sequence_no=1 AND m.actor='assistant' AND m.content_ciphertext IS NOT NULL)
+    AND ($4 OR (
+      EXISTS (SELECT FROM scheduled_jobs j WHERE j.tenant_id=t.tenant_id AND j.conversation_id=$2
+        AND j.kind='reminder' AND j.state='completed' AND j.expected_version=$5::bigint-1)
+      AND EXISTS (SELECT FROM messages m WHERE m.tenant_id=t.tenant_id AND m.conversation_id=$2
+        AND m.sequence_no=2 AND m.actor='assistant' AND m.content_ciphertext IS NOT NULL)))`,
+  [row.tenant, row.id, row.ndr, reminder, row.version])
+  return ready.rowCount === 1
+}
+
+// Execute one trusted demo claim. Browser delivery is the local message commit.
+export function completeJob(store: Store, claim: Job, credentialFingerprint?: Buffer) {
+  if (claim.scope !== 'demo') return Promise.resolve(false)
+  const { pool, config, budget, signal } = store
+  return locked({ pool, config, budget, signal }, claim, async (client, row) => {
+    // A caller asserting a specific tenant binding must never cancel valid work if rotated mid-flight.
+    if (credentialFingerprint) {
+      const { rows: [tenantRow] } = await client.query<{ credential_fingerprint: Buffer | null }>(
+        `SELECT credential_fingerprint FROM tenants WHERE tenant_id=$1 AND scope='demo' AND disabled_at IS NULL`,
+        [row.tenant],
+      )
+      if (!tenantRow?.credential_fingerprint || tenantRow.credential_fingerprint.length !== 32
+          || credentialFingerprint.length !== 32
+          || !timingSafeEqual(tenantRow.credential_fingerprint, credentialFingerprint)) {
+        return false
+      }
+    }
+    const key = [row.tenant, row.id, claim.job, claim.lease]
+    const { rows: [job] } = await client.query<JobState>(
+      `SELECT kind,expected_version FROM scheduled_jobs WHERE ${liveClaim} FOR UPDATE`, key,
     )
-    const job = result.rows[0]
     if (!job) return false
-    if (!eligible(row) || !row.identified || row.version !== job.expected_version) {
-      await cancelJobs(client, row, 'stale')
+    if (!await canProcess(client, row, job)) {
+      const cancelled = await client.query(`UPDATE scheduled_jobs SET state='cancelled',cancel_reason='stale',
+        completed_at=clock_timestamp(),lease_token=NULL,lease_expires_at=NULL WHERE ${liveClaim}`, key)
+      if (cancelled.rowCount === 1) await event(client, row, 'reminder_cancelled')
       return false
     }
-    const update = await client.query(
-      `UPDATE scheduled_jobs SET state='completed',completed_at=clock_timestamp(),
-      lease_token=NULL,lease_expires_at=NULL WHERE tenant_id=$1 AND job_id=$2 AND lease_token=$3
-      AND lease_expires_at>clock_timestamp()`,
-      [row.tenant, claim.job, claim.lease],
+
+    if (job.kind === 'reminder') {
+      const copy = deliveryReminder(row.language)
+      await append(client, config, row, 'assistant', copy.text, undefined, copy.language)
+      await event(client, row, 'message_saved', 'assistant')
+      await event(client, row, 'reminder_recorded')
+    }
+    const { rows: [done] } = await client.query<{ completed_at: string }>(
+      `UPDATE scheduled_jobs SET state='completed',completed_at=clock_timestamp(),lease_token=NULL,lease_expires_at=NULL
+      WHERE ${liveClaim} RETURNING completed_at::text`, key,
     )
-    if (!update.rowCount) return false
+    if (!done) throw Error('Job completion unavailable')
+
     if (job.kind === 'silence_handoff') {
       await takeOver(client, row, null)
     } else {
-      await event(client, row, 'reminder_recorded')
-      await client.query(
+      const updated = await readConversation(client, row)
+      if (!updated || BigInt(updated.version) !== BigInt(row.version) + 1n || updated.sequence !== '3') {
+        throw Error('Reminder version unavailable')
+      }
+      // Replay has already been fenced by the completed job. A conflict here
+      // is unexpected and must roll back the reminder as well as the handoff.
+      const handoff = await client.query(
         `INSERT INTO scheduled_jobs
         (tenant_id,conversation_id,job_id,kind,expected_version,due_at)
-        VALUES ($1,$2,$3,'silence_handoff',$4,clock_timestamp()+$5 * interval '1 millisecond')
-        ON CONFLICT DO NOTHING`,
-        [row.tenant, row.id, randomUUID(), row.version, store.config.handoffMs],
+        VALUES ($1,$2,$3,'silence_handoff',$4,$5::timestamptz+$6 * interval '1 millisecond')`,
+        [row.tenant, row.id, randomUUID(), updated.version, done.completed_at, config.handoffMs],
       )
+      if (handoff.rowCount !== 1) throw Error('Silence handoff unavailable')
     }
     return true
   })

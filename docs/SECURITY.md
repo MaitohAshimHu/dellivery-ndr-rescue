@@ -82,6 +82,22 @@ The `/chat` React route is strictly allowlisted in `shared/ops.ts` (both Vite de
 
 The local-only `scripts/customer-demo-grant.ts` CLI requires explicit synthetic opt-in, loopback browser and database configuration, and an approved disposable database name. It verifies actual seeded identity markers under the grant transaction locks, uses the existing five-minute single-use grant lifecycle, and writes only to a user-only temporary file. Hosted recipient verification remains the responsibility of the trusted external delivery channel. See the [customer API and local workflow](customer-api.md).
 
+## Browser reminders and silence handoff · Phase 04 Commit 21A
+
+Job execution is an internal demo operation. It requires the enabled, credential-bound tenant and the identified, unrevoked conversation joined to its open supported NDR. The tenant-first lock serializes customer or shipment STOP, reply and ownership changes with completion. Pending or leased work cancelled by an earlier transaction cannot append a message. A reminder committed before a later STOP is historical. Subsequent customer history reads fail closed under the existing suppression rules.
+
+Reminder text comes from fixed templates and contains no personal details. It uses the existing authenticated encryption binding to tenant, conversation, sequence and assistant actor, with the same history allowlists and retention behavior. A browser session can expire independently of the conversation. Silence handoff changes ownership to unassigned human support and adds a system audit event. The customer sees only the existing `waiting` state. A message commit provides availability in authenticated history. There is no read or acknowledgement signal or external notification transport in this phase increment.
+
+## Automatic demo opening and background worker · Phase 04 Commit 21B
+
+`server/demo-automation.ts` runs strictly opt-in (`DEMO_AUTOMATION_ENABLED=true`, default off) and requires `DEMO_CHAT_ENABLED=true`. Malformed configuration fails closed with a sanitized JSON warning without crashing the HTTP server or adding any public automation control endpoint or browser-selectable tenant. The worker runs PostgreSQL-only with zero TMS or Gemini requests and never requires `DEMO_TMS_ENABLED=true`.
+
+- **Configured mode** validates `TMS_DEMO_TENANT_ID` and `TMS_API_KEY` via `configuredDemoCredential()` and verifies constant-time HMAC fingerprint equality against the enabled `demo` tenant row before opening or claiming. Partial or malformed credentials fail closed with zero synthetic fallback.
+- **Local synthetic mode** (`DEMO_AUTOMATION_SYNTHETIC=true`, default off) refuses `NODE_ENV` outside development/test, `EVAL_ENABLED=true`, `DEMO_TMS_ENABLED=true`, `TMS_POLL_ENABLED=true`, any `TMS_*` credentials, non-`127.0.0.1` `HOST`, non-loopback `BROWSER_AUTH_ORIGIN`, `PG_CA_FILE`, non-numeric-loopback or parameterized `DATABASE_URL`, and database names outside `rescue_demo*`/`rescue_test*`. It pins the tenant to `demo-ops-local` using `syntheticDemoFingerprint` (`server/persistence/demo-binding.ts`). Setting both synthetic and real credentials fails closed.
+- **Fingerprint and proposal fences:** `claimNextJob()` and `completeJob()` accept optional `credentialFingerprint` so mismatched or rotated workers cannot claim, exhaust or cancel another tenant's valid work (mid-flight mismatch returns `false` without cancelling). `canProcess()` adds a defense-in-depth `NOT EXISTS` check against orphan rows in `proposals` even when `current_proposal_version` is `NULL`.
+- **Sanitized observability:** Logs emit only fixed worker/mode/status/error tokens, aggregate counters, delay settings (`accelerated_timing`), and duration — never keys, database URLs, AWBs, NDR IDs, conversation UUIDs, message text or stack traces. `reminder_recorded` timeline summaries state `'Scheduled reminder saved to chat (external delivery not sent)'`.
+- **Local unopened demo tooling:** `scripts/demo-unopened-seed.ts` enforces the same numeric-loopback disposable DB and non-production/no-fetch guards and creates only unopened `ndr_events` rows (`auto-001`..`auto-004`). `scripts/customer-demo-grant.ts` extends grant issuance to `--case=auto-001..004` under the same transaction locks and `0600` private file delivery.
+
 ## Runtime Gemini privacy boundary
 
 Optional Gemini inference receives one JSON object with a language category,
@@ -443,12 +459,14 @@ progressed `opted_out: false → true → true` (STOP HTTP 200, repeat HTTP 404,
 specific provider event name established). These five action checks do not cover
 every possible NDR conversation.
 
-Remaining risks and unverified boundaries: customer-facing chat, operations
-console and takeover UI, external reminder delivery and handoff scanning, full
-300-conversation evaluation and measured accuracy, hosted AWS deployment and
-HTTPS verification, reverse-proxy access-log redaction, production retention
-scheduling and backups, and long-term provider guarantees (including
-idempotency-key retention).
+Remaining risks and unverified boundaries: external notification transport,
+live demo provider acceptance, full 300-conversation evaluation and measured
+accuracy, hosted AWS deployment and HTTPS verification, reverse-proxy
+access-log redaction, production retention scheduling and backups, and
+long-term provider guarantees (including idempotency-key retention). Opt-in
+durable reminder and handoff scanning was subsequently implemented locally in
+Commit 21B (`DEMO_AUTOMATION_ENABLED=true` with `DEMO_CHAT_ENABLED=true`;
+PostgreSQL-only, zero TMS/Gemini calls).
 
 ### Commit 15E · Evidence and write-back safety hardening
 

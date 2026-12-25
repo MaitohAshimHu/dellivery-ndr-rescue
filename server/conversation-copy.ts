@@ -45,6 +45,18 @@ export function openingCopy(reason: OpeningReason, language?: string | null) {
   return known ? openings[reason][known] : chooseLanguage
 }
 
+const deliveryReminders: Record<Language, string> = {
+  en: 'Just a reminder about your delivery. Please reply when you’re ready so we can help with the next step.',
+  hinglish: 'Aapki delivery ke baare mein ek reminder. Jab aap taiyaar hon, reply karein taaki hum aage madad kar sakein.',
+  hi: 'आपकी डिलीवरी के बारे में याद दिला रहे हैं। जब आप तैयार हों, जवाब दें ताकि हम आगे मदद कर सकें।',
+  ta: 'உங்கள் டெலிவரி குறித்த நினைவூட்டல். நீங்கள் தயாரானதும் பதிலளிக்கவும். அடுத்த படிக்கு உதவுகிறோம்.',
+}
+
+export function deliveryReminder(language: string | null) {
+  const known = storedLanguage(language)
+  return { text: known ? deliveryReminders[known] : chooseLanguage, language: known }
+}
+
 type Copy = Record<'date' | 'slot' | 'unavailable' | 'address' | 'prepaid' | 'refusal' | 'dispute' | 'phone'
   | 'commercial' | 'off_topic' | 'abuse' | 'restricted' | 'rejected' | 'cancelled' | 'noReplay' | 'review' | 'verifying', string>
   & Record<'prompt' | 'restatement' | 'reminder' | 'booked', Appointment>

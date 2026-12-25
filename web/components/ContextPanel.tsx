@@ -135,7 +135,12 @@ export function ContextPanel({
             <ul className="job-list">
               {conversation.jobs.map(job => (
                 <li key={`${job.kind}-${job.due_at}`} className="job-row">
-                  <span>{job.kind === 'reminder' ? 'Reminder' : 'Silence handoff'}</span>
+                  <span>
+                    {job.kind === 'reminder' ? 'Reminder' : 'Silence handoff'}
+                    {(job.state === 'pending' || job.state === 'leased') && (
+                      <small className="muted-note"> · Due {formatIst(job.due_at)}</small>
+                    )}
+                  </span>
                   <StatusBadge
                     label={job.cancel_reason ? `${job.state} (${job.cancel_reason})` : job.state}
                     tone={job.state === 'review' ? 'warning' : job.state === 'completed' ? 'positive' : 'neutral'}

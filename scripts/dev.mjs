@@ -2,7 +2,8 @@ import { startPolling } from '../server/tms/poll.ts'
 import { serve } from '@hono/node-server'
 import { createServer } from 'vite'
 import { createApp } from '../server/app.ts'
-import { startOptOutWorkers } from '../server/eval.ts'
+import { startDemoAutomation } from '../server/demo-automation.ts'
+import { startOptOutWorkers, stopOptOutWorkers } from '../server/eval.ts'
 import { isSpaRoute } from '../shared/ops.ts'
 
 const devAssetPrefixes = ['/web/', '/shared/', '/node_modules/', '/@vite/', '/@id/']
@@ -40,5 +41,29 @@ try {
   throw error
 }
 
-startPolling()
+const pollTimer = startPolling()
 startOptOutWorkers()
+const demoAutomation = startDemoAutomation()
+
+let shuttingDown = false
+const shutdown = () => {
+  if (shuttingDown) return
+  shuttingDown = true
+  if (pollTimer) clearInterval(pollTimer)
+  stopOptOutWorkers()
+  if ('closeIdleConnections' in api && typeof api.closeIdleConnections === 'function') {
+    api.closeIdleConnections()
+  }
+  const failsafe = setTimeout(() => process.exit(0), 5000)
+  failsafe.unref()
+  void Promise.allSettled([
+    demoAutomation?.stop(),
+    new Promise(resolve => api.close(() => resolve())),
+    vite.close(),
+  ]).finally(() => {
+    clearTimeout(failsafe)
+    process.exit(0)
+  })
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)

@@ -135,6 +135,12 @@ export function startOptOutWorkers(env: Record<string, string | undefined> = pro
 }
 export const startEvaluatorOptOutWorker = startOptOutWorkers
 
+export function stopOptOutWorkers() {
+  if (!optOutWorker) return
+  clearInterval(optOutWorker)
+  optOutWorker = undefined
+}
+
 function diagnostic(stage: string, result: string, httpStatus?: number, details?: object) {
   console.warn(JSON.stringify({ evaluator: stage, result, ...(httpStatus === undefined ? {} : { upstream_status: httpStatus }),
     ...(details ? { details } : {}) }))

@@ -151,12 +151,13 @@ export async function event(
   proposal?: number | null,
   action?: string,
 ) {
-  await client.query(
+  const inserted = await client.query(
     `INSERT INTO timeline_events
     (tenant_id,ndr_id,conversation_id,event_type,actor,proposal_version,action_id)
     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
     [row.tenant, row.ndr, row.id, type, actor, proposal, action],
   )
+  if (inserted.rowCount !== 1) throw Error('Timeline event unavailable')
 }
 
 export async function append(
@@ -170,19 +171,21 @@ export async function append(
 ) {
   if (!text.trim() || text.length > 8192) throw Error('Invalid message')
   const content = config.seal('message', [row.tenant, row.id, row.sequence, actor], text)
-  await client.query(
+  const inserted = await client.query(
     `INSERT INTO messages
     (tenant_id,conversation_id,sequence_no,actor,content_ciphertext,proposal_version,language)
     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
     [row.tenant, row.id, row.sequence, actor, content, proposal, language],
   )
-  await client.query(
+  if (inserted.rowCount !== 1) throw Error('Message unavailable')
+  const updated = await client.query(
     `UPDATE conversations SET next_message_seq=next_message_seq+1,version=version+1,
     updated_at=clock_timestamp(),language=coalesce($3,language),
     last_inbound_at=CASE WHEN $4 THEN clock_timestamp() ELSE last_inbound_at END
     WHERE tenant_id=$1 AND conversation_id=$2`,
     [row.tenant, row.id, language, actor === 'customer'],
   )
+  if (updated.rowCount !== 1) throw Error('Message sequence unavailable')
 }
 
 export async function cancelJobs(client: PoolClient, row: Conversation, reason: string) {

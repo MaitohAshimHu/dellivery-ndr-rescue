@@ -5,23 +5,30 @@ import { browserOrigin } from '../server/browser-auth.ts'
 import { poolOptions } from '../server/db.ts'
 import { customerAuth } from '../server/persistence/browser-customers.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
-import { localSyntheticTenant, syntheticDemoCase, syntheticDemoDatabase, syntheticDemoFingerprint } from './synthetic-demo.ts'
+import {
+  localSyntheticTenant,
+  syntheticAutoCase,
+  syntheticDemoCase,
+  syntheticDemoDatabase,
+  syntheticDemoFingerprint,
+} from './synthetic-demo.ts'
 
 async function issue() {
   const env = process.env
   const [allow, selected, ...extra] = process.argv.slice(2)
-  const match = /^--case=(0(?:0[1-9]|[12][0-9]|3[0-2]))$/.exec(selected ?? '')
+  const match = /^--case=(0(?:0[1-9]|[12][0-9]|3[0-2])|auto-00[1-4])$/.exec(selected ?? '')
   const number = match?.[1]
   if (allow !== '--allow-local-demo' || !number || extra.length ||
       (env.NODE_ENV && env.NODE_ENV !== 'development' && env.NODE_ENV !== 'test') ||
       env.EVAL_ENABLED === 'true' || env.DEMO_TMS_ENABLED === 'true' ||
       browserOrigin(env)?.secure !== false) throw Error()
 
-  const db = syntheticDemoDatabase(env)
-  if (!['127.0.0.1', '[::1]'].includes(db.hostname)) throw Error()
+  const db = syntheticDemoDatabase(env, true)
   const config = persistenceConfig(env)
   const tenant = localSyntheticTenant
-  const fixture = syntheticDemoCase(config, tenant, number, number === '009' || number === '010')
+  const fixture = number.startsWith('auto-')
+    ? syntheticAutoCase(config, tenant, number.slice('auto-'.length))
+    : syntheticDemoCase(config, tenant, number, number === '009' || number === '010')
   const fingerprint = syntheticDemoFingerprint(config, tenant)
   const pool = new Pool({ ...poolOptions(db.toString()), max: 1, statement_timeout: 2000, lock_timeout: 1500 })
   globalThis.fetch = async () => { throw Error('Network disabled for synthetic customer grants') }

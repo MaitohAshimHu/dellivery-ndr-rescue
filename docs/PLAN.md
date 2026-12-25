@@ -7,7 +7,7 @@ The linked checklists hold task completion and evidence. README summarizes worki
 | [01 Foundation](phases/01-foundation.md) | 21 Dec | M1, setup, sandbox contract and early deploy | Local complete; hosted pending | T9, T11 |
 | [02 TMS integration](phases/02-tms.md) | 21-22 Dec | M2, M4 and one complete confirmed re-attempt through the exact hooks | Local and live sandbox complete; hosted pending | T1–4, T9, T12, T14 |
 | [03 Conversation agent](phases/03-agent.md) | 22-23 Dec | M3, M6, four languages and both script and PIN bonuses | Local and live synthetic sandbox complete; hosted pending | T3–7, T10–11, T13 |
-| [04 Operations console](phases/04-operations.md) | 23 Dec | M4, M5, reminders and human ownership | Pending (persistence foundation in place) | T7–9, T11 |
+| [04 Operations console](phases/04-operations.md) | 23 Dec | M4, M5, reminders and human ownership | Chat, operations console, automatic opening and reminder/handoff scanning implemented locally. Desk metrics and external transport pending. | T7–9, T11 |
 | [05 Evaluation and configuration](phases/05-evaluation.md) | 23-24 Dec | G1, G2, cost, correctness and live core verification | Pending (profiler ready; 300-case replay open) | T1–14 |
 | [06 Hardening and Submission](phases/06-release.md) | 24–26 Dec | Fresh install, incognito checks, documentation, walkthrough and submission | Pending | T1–14 on appropriate environments |
 
@@ -59,6 +59,8 @@ production retention scheduling and backups, and unverified long-term provider
 guarantees. See the [Phase 03 checklist](phases/03-agent.md).
 
 **Phase 04 customer chat and backend** — Commit 20A implements authenticated customer history, terminal continuity, cross-tab consistency checks and local one-time synthetic access. Commit 20B adds the mobile-first `/chat` React interface, bound customer logout hardening and reusable headless Chromium CDP acceptance coverage (synthetic local only; live demo provider and hosted acceptance remain pending). See the [Phase 04 checklist](phases/04-operations.md) and [customer API](customer-api.md).
+
+**Phase 04 reminder execution and scanning** — Commit 21A processes demo jobs into one persisted browser reminder followed by an unassigned human handoff on continued silence. Commit 21B adds the opt-in durable opening catch-up scanner, bounded background job runner (`db/014.sql`), lifecycle/shutdown wiring, local unopened fixtures, and real loopback restart acceptance in Chromium. External notification transport, live demo provider acceptance, desk KPIs and the 300-conversation evaluation remain pending.
 
 ## Acceptance tests
 

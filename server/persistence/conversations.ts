@@ -25,12 +25,13 @@ type Start = { apiKey: string; awb: string } & ({ scope: 'evaluator' } | { scope
 export async function takeOver(client: PoolClient, row: Conversation, operator: string | null) {
   await invalidateProposal(client, row)
   await cancelJobs(client, row, 'takeover')
-  await client.query(
+  const updated = await client.query(
     `UPDATE conversations SET owner='human',owner_ref=$3,version=version+1,action_version=NULL,
     state=CASE WHEN state='awaiting_confirmation' THEN 'collecting' ELSE state END,
     updated_at=clock_timestamp() WHERE tenant_id=$1 AND conversation_id=$2`,
     [row.tenant, row.id, operator],
   )
+  if (updated.rowCount !== 1) throw Error('Takeover unavailable')
   await cancelUndispatchedDeliveryChanges(client, row)
   await event(client, row, 'human_takeover', operator ? 'human' : 'system')
 }

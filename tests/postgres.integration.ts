@@ -13,6 +13,8 @@ import { promisify } from 'node:util'
 import { Pool } from 'pg'
 import { persistenceChecks } from './persistence.integration.ts'
 import { demoOpeningChecks } from './demo-opening.integration.ts'
+import { reminderJobChecks } from './reminder-jobs.integration.ts'
+import { demoAutomationChecks } from './demo-automation.integration.ts'
 import { browserAuthChecks } from './browser-auth.integration.ts'
 import { demoAuthStopChecks, demoWorkerFairnessChecks } from './demo-auth-stop.integration.ts'
 import { customerHistoryChecks, customerReplacementChecks, syntheticGrantChecks } from './customer-history.integration.ts'
@@ -30,6 +32,7 @@ import { createTmsReliability } from '../server/tms/reliability.ts'
 const through010 = ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql', '009.sql', '010.sql']
 const through012 = [...through010, '011.sql', '012.sql']
 const through013 = [...through012, '013.sql']
+const through014 = [...through013, '014.sql']
 
 let stage = 'configuration'
 let category = 'missing_configuration'
@@ -127,7 +130,7 @@ async function testDatabase() {
     await Promise.all([migrate(pool), migrate(pool)])
     await migrate(pool)
     const files = async () => (await pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
-    assert.deepEqual(await files(), through013)
+    assert.deepEqual(await files(), through014)
     const config = persistenceConfig({
       IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
       DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
@@ -246,9 +249,9 @@ async function testDatabase() {
     assert.deepEqual(await files(), through010)
     const ledger010 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
     await Promise.all([migrate(pool), migrate(pool)])
-    const ledger013 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
-    assert.deepEqual(ledger013.slice(0, -3), ledger010)
-    assert.deepEqual(ledger013.slice(-3).map(row => row.filename), ['011.sql', '012.sql', '013.sql'])
+    const ledger014 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
+    assert.deepEqual(ledger014.slice(0, -4), ledger010)
+    assert.deepEqual(ledger014.slice(-4).map(row => row.filename), ['011.sql', '012.sql', '013.sql', '014.sql'])
     assert.deepEqual(await snapshot009(), before009)
     assert.equal((await pool.query(`SELECT FROM actions WHERE action_id=ANY($1::uuid[])
       AND NOT delivery_wire AND delivery_receipt IS NULL AND evidence_source IS NULL`, [preserved])).rowCount, 4)
@@ -267,7 +270,7 @@ async function testDatabase() {
     assert.equal(after007?.payload_version, 1)
     assert.equal(after007?.state, 'pending')
     await migrate(pool)
-    assert.deepEqual(await files(), through013)
+    assert.deepEqual(await files(), through014)
     stage = 'migrations'
     // Recreate only this disposable schema's tables in the original 001 state.
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
@@ -283,7 +286,7 @@ async function testDatabase() {
     // Exercise migration from an untracked 001 installation all the way through 013.
     await pool.query('DROP TABLE schema_migrations')
     await migrate(pool)
-    assert.deepEqual(await files(), through013)
+    assert.deepEqual(await files(), through014)
     assert.equal((await pool.query('SELECT reason_code FROM ndr_events')).rows[0].reason_code, 'original')
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
     await pool.query('CREATE SCHEMA ' + schema)
@@ -387,7 +390,7 @@ async function testDatabase() {
     )
     assert.deepEqual((await pool.query("SELECT credential_fingerprint FROM tenants WHERE tenant_id='a'")).rows[0].credential_fingerprint.equals(fingerprint), true)
     await migrate(pool)
-    assert.deepEqual(await files(), through013)
+    assert.deepEqual(await files(), through014)
     assert.equal((await pool.query("SELECT next_page FROM ndr_poll_progress WHERE tenant_id='progress-only'")).rows[0].next_page, 7)
     assert.deepEqual(await beforeUpgrade(), original)
     assert.deepEqual((await pool.query('SELECT * FROM ndr_poll_progress')).rows, progress)
@@ -584,7 +587,7 @@ async function testDatabase() {
         await mig013Pool.query(original012Delivery)
         await Promise.all([migrate(mig013Pool), migrate(mig013Pool)])
         await migrate(mig013Pool)
-        assert.deepEqual(await mig013Files(), through013)
+        assert.deepEqual(await mig013Files(), through014)
         assert((await mig013Pool.query<{ def: string }>(
           `SELECT pg_get_functiondef('reattempt_authorized(text,text,uuid,integer,bigint,text)'::regprocedure) AS def`,
         )).rows[0]!.def.includes("c.scope='demo'"))
@@ -616,6 +619,42 @@ async function testDatabase() {
           await parityPool.end()
         }
       }
+      stage = 'migration_014_rollback'
+      const mig014Schema = 'ndr_014_' + randomUUID().replaceAll('-', '')
+      const mig014Pool = new Pool({ ...testOptions, options: '-c search_path=' + mig014Schema, max: 3 })
+      let mig014Created = false
+      try {
+        await mig014Pool.query('CREATE SCHEMA ' + mig014Schema)
+        mig014Created = true
+        await mig014Pool.query('CREATE TABLE schema_migrations(filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())')
+        for (const file of through013) {
+          await mig014Pool.query(await readFile(new URL('../db/' + file, import.meta.url), 'utf8'))
+          await mig014Pool.query('INSERT INTO schema_migrations(filename) VALUES ($1)', [file])
+        }
+        const mig014Files = async () => (await mig014Pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
+        assert.deepEqual(await mig014Files(), through013)
+        // Force 014.sql to fail with a conflicting index name and confirm rollback.
+        await mig014Pool.query('CREATE INDEX ndr_events_open_eligible ON ndr_events(tenant_id)')
+        await assert.rejects(migrate(mig014Pool))
+        assert.deepEqual(await mig014Files(), through013)
+        await mig014Pool.query('DROP INDEX ndr_events_open_eligible')
+        await Promise.all([migrate(mig014Pool), migrate(mig014Pool)])
+        await migrate(mig014Pool)
+        assert.deepEqual(await mig014Files(), through014)
+        const { rows: [idx] } = await mig014Pool.query<{ indexdef: string }>(
+          `SELECT indexdef FROM pg_indexes WHERE schemaname=$1 AND indexname='ndr_events_open_eligible'`,
+          [mig014Schema],
+        )
+        assert(idx && idx.indexdef.includes('received_at') && idx.indexdef.includes('CUSTOMER_NOT_REACHABLE'))
+      } finally {
+        try {
+          if (mig014Created) await mig014Pool.query('DROP SCHEMA ' + mig014Schema + ' CASCADE')
+        } finally {
+          await mig014Pool.end()
+        }
+      }
+      await reminderJobChecks(pool, second, name => { stage = name })
+      await demoAutomationChecks(pool, second, name => { stage = name })
       stage = 'cleanup'
       assert.equal(pool.waitingCount + second.waitingCount, 0)
       assert.equal(pool.totalCount, pool.idleCount)

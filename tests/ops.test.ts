@@ -166,7 +166,8 @@ describe('operations console HTTP and policy boundaries', () => {
   })
 
   it('maps only allowlisted timeline event types to safe summaries', () => {
-    expect(timelineEventSummary('human_takeover')).toBe('Conversation taken over by an operator')
+    expect(timelineEventSummary('human_takeover')).toBe('Conversation moved to human support')
+    expect(timelineEventSummary('reminder_recorded')).toBe('Scheduled reminder saved to chat (external delivery not sent)')
     expect(timelineEventSummary('outreach_suppressed')).toBe('Outreach suppressed after STOP')
     expect(timelineEventSummary('payment_link_initiated')).toBe('Payment link initiation recorded (settlement pending)')
     expect(timelineEventSummary('unrecognized_future_event')).toBeNull()

@@ -12,7 +12,7 @@ import * as records from '../server/persistence/records.ts'
 import type { Conversation, Store } from '../server/persistence/records.ts'
 import { expect, it, vi } from 'vitest'
 import { createApp } from '../server/app.ts'
-import { openingCopy } from '../server/conversation-copy.ts'
+import { chooseLanguage, deliveryReminder, openingCopy } from '../server/conversation-copy.ts'
 import { responseLanguage } from '../server/conversation-intent.ts'
 import { openingReasons, reattemptReasons } from '../server/ndr-policy.ts'
 
@@ -25,6 +25,21 @@ const service = {
   message: vi.fn(async () => ({ messages: [{ text: 'When?' }] })),
 }
 const app = createApp(undefined, { enabled: true, service })
+
+it.each([
+  ['English', 'en', /reply/i], ['Hinglish', 'hinglish', /reply karein/],
+  ['हिंदी', 'hi', /जवाब दें/], ['தமிழ்', 'ta', /பதிலளிக்கவும்/],
+] as const)('uses deterministic reminder copy for %s', (input, language, prompt) => {
+  const copy = deliveryReminder(input)
+  expect(copy.language).toBe(language)
+  expect(copy.text).toMatch(prompt)
+})
+
+it('uses the existing language chooser for a reminder with no supported language', () => {
+  for (const input of [null, '', 'unknown']) {
+    expect(deliveryReminder(input)).toEqual({ text: chooseLanguage, language: undefined })
+  }
+})
 
 it.each([
   ['2026-12-25T23:59:59+05:30', 'in 2 days morning', undefined],
