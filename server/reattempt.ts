@@ -4,6 +4,7 @@ import { allowReattemptReplay, authorizeDispatch, authorizeImmediateReattemptRet
   listReattemptRecovery, loadReattempt, reconcile, recordOutcome, recordReconciliationPending, recoverReattempt } from './persistence/actions.ts'
 import type { PreDispatchDeferral } from './persistence/actions.ts'
 import { evaluatorTenant, recoverCredential } from './persistence/conversations.ts'
+import { resolveConversationCredential } from './persistence/credentials.ts'
 import { inTransaction } from './persistence/records.ts'
 import type { Ref, Store } from './persistence/records.ts'
 import { databaseFailure } from './tms/postgres-rate-limiter.ts'
@@ -22,8 +23,12 @@ function reserve(budget: DatabaseBudget, ms: number): DatabaseBudget {
     remainingMs: () => remainingMs(budget) - ms }
 }
 
-function credential(store: Store, ref: Ref) {
-  return inTransaction(store.pool, client => recoverCredential(ref, client, store.config), store.budget)
+async function credential(store: Store, ref: Ref) {
+  const result = await inTransaction(store.pool,
+    client => resolveConversationCredential(ref, client, store.config, store.demoCredential), store.budget)
+  if (result.kind === 'resolved') return result.key
+  if (result.kind === 'missing') return null
+  throw Error('Credential unavailable')
 }
 
 function isDeadlineError(error: unknown) {
@@ -110,8 +115,17 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
   }
 
   let key: string | null
+  let sessionAllowed = true
   try {
-    key = await credential(scoped, ref)
+    const check = await inTransaction(store.pool, async client => {
+      const resolved = await resolveConversationCredential(ref, client, store.config, store.demoCredential)
+      if (resolved.kind !== 'resolved') return { resolved, sessionAllowed: true }
+      const allowed = store.authorizePreDispatch ? await store.authorizePreDispatch(client) : true
+      return { resolved, sessionAllowed: allowed }
+    }, scoped.budget)
+    sessionAllowed = check.sessionAllowed
+    key = check.resolved.kind === 'resolved' ? check.resolved.key : null
+    if (check.resolved.kind === 'invalid') throw Error('Credential unavailable')
   } catch (error) {
     if (isAuthorizationError(error)) await blockUnauthorized()
     else if (isDeadlineError(error)) await release('deadline_deferred')
@@ -119,7 +133,7 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
     else await release('database_deferred')
     return false
   }
-  if (!key || !isValidApiKey(key)) {
+  if (!sessionAllowed || !key || !isValidApiKey(key)) {
     await blockUnauthorized()
     return false
   }

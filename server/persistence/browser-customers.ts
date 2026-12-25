@@ -121,7 +121,12 @@ export function customerAuth(store: Store) {
     })
   }
 
-  return { issueGrant, revokeGrant, exchange, resolve, logout, stop, inbound }
+  async function resolveInTransaction(db: Pool | PoolClient, token?: string, lock = false) {
+    if (!token || !browserTokenPattern.test(token)) return null
+    return findSession(db, token, lock)
+  }
+
+  return { issueGrant, revokeGrant, exchange, resolve, resolveInTransaction, logout, stop, inbound }
 }
 
 export async function pruneBrowserAuth(pool: Pool) {

@@ -2,7 +2,7 @@ import { startPolling } from '../server/tms/poll.ts'
 import { serve } from '@hono/node-server'
 import { createServer } from 'vite'
 import { createApp } from '../server/app.ts'
-import { startEvaluatorOptOutWorker } from '../server/eval.ts'
+import { startOptOutWorkers } from '../server/eval.ts'
 import { isSpaRoute } from '../shared/ops.ts'
 
 const devAssetPrefixes = ['/web/', '/shared/', '/node_modules/', '/@vite/', '/@id/']
@@ -41,4 +41,4 @@ try {
 }
 
 startPolling()
-startEvaluatorOptOutWorker()
+startOptOutWorkers()

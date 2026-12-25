@@ -254,7 +254,7 @@ it('recognizes polite confirmations without interpreting unrelated numeric text 
 
 it('fails a turn when saving the replacement draft is refused', async () => {
   const pool = {} as Pool
-  const client = {} as PoolClient
+  const client = { query: vi.fn(async () => ({ rows: [], rowCount: 0 })) } as unknown as PoolClient
   const store = { pool, config: {} as Store['config'] }
   const row: Conversation = {
     tenant: 'synthetic', scope: 'demo', id, ndr: 'fixture', reasonCode: 'CUSTOMER_NOT_REACHABLE',

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createAddressClient, decodeAddress, describeAddressReceipt, describeAddressShipment, freezeAddress, snapshotMatches } from '../server/tms/address.ts'
 import { classifyDelivery, createDeliveryClient, deliveryWire } from '../server/tms/delivery-actions.ts'
-import { isRtoConfirmedToken, sandboxAddressEvidence, sandboxDeliveryEvidence } from '../server/tms/sandbox-delivery.ts'
+import { inspectOptOutState, isRtoConfirmedToken, sandboxAddressEvidence, sandboxDeliveryEvidence } from '../server/tms/sandbox-delivery.ts'
 import { deliveryCompletion } from '../server/delivery-copy.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
 import { verifyActionEvaluator, sanitizeActionSnapshot } from '../scripts/eval-verify-actions.ts'
@@ -871,5 +871,119 @@ describe('Commit 15B sandbox runtime evidence adapters', () => {
       { ...okReceipt, body: { ...okReceipt.body, payment_link_sent: true } }, before,
       { ...okAfter, body: { ...okAfter.body, payment_link_sent: true, data: { payment_link_sent: true } } },
       sandboxDeliveryEvidence)).toMatchObject({ classification: 'confirmed', evidence_source: 'sync_corroborated' })
+  })
+
+  it('Commit 19A: rejects non-boolean suppression aliases across baselines, receipts, read-back, timelines and inspector', () => {
+    const wire = deliveryWire('opt_out', awb, key)
+    const before = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: false, timeline: [] } }
+    const receipt = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true } }
+    const after = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true, timeline: [{ event: 'opted_out' }] } }
+    const nonBooleanValues = ['false', 'true', 'no', null, 0, 1, [], {}] as const
+    const aliasFields = ['suppressed', 'is_suppressed', 'opt_out', 'is_opted_out', 'do_not_contact', 'dnc', 'dnd', 'unsubscribed'] as const
+
+    for (const value of nonBooleanValues) {
+      for (const field of aliasFields) {
+        const patch = { [field]: value }
+        expect(sandboxDeliveryEvidence.baseline!('opt_out', { ...before.body, ...patch }, awb), `baseline false ${field}=${JSON.stringify(value)}`).toBe('ineligible')
+        expect(sandboxDeliveryEvidence.baseline!('opt_out', { ...after.body, ...patch }, awb), `baseline true ${field}=${JSON.stringify(value)}`).toBe('ineligible')
+        expect(classifyDelivery('opt_out', wire, { ...receipt, body: { ...receipt.body, ...patch } },
+          before, after, sandboxDeliveryEvidence).classification, `receipt ${field}=${JSON.stringify(value)}`).toBe('unconfirmed')
+        expect(classifyDelivery('opt_out', wire, receipt,
+          before, { ...after, body: { ...after.body, ...patch } }, sandboxDeliveryEvidence).classification, `after ${field}=${JSON.stringify(value)}`).toBe('unconfirmed')
+        expect(classifyDelivery('opt_out', wire, receipt, before,
+          { ...after, body: { ...after.body, timeline: [{ event: 'opted_out', ...patch }] } },
+          sandboxDeliveryEvidence).classification, `timeline ${field}=${JSON.stringify(value)}`).toBe('unconfirmed')
+        expect(inspectOptOutState({ ...after.body, ...patch }, awb, key).remote_state,
+          `inspect true ${field}=${JSON.stringify(value)}`).toBe('contradictory')
+        expect(inspectOptOutState({ ...before.body, ...patch }, awb, key).remote_state,
+          `inspect false ${field}=${JSON.stringify(value)}`).toBe('contradictory')
+        expect(inspectOptOutState({ awb, status: 'ndr', opted_out: true, timeline: [{ event: 'ndr', ...patch }] }, awb, key).remote_state,
+          `inspect entry ${field}=${JSON.stringify(value)}`).toBe('contradictory')
+      }
+    }
+    expect(classifyDelivery('opt_out', wire, receipt, before,
+      { ...after, body: { ...after.body, suppressed: true, dnc: true } }, sandboxDeliveryEvidence))
+      .toMatchObject({ classification: 'confirmed', evidence_source: 'sync_corroborated' })
+  })
+
+  it('Commit 19A: classifies contradictory timeline suppression booleans symmetrically in inspectOptOutState', () => {
+    expect(inspectOptOutState({ awb, status: 'ndr', opted_out: true, timeline: [{ event: 'ndr', opted_out: false }] }, awb, key).remote_state)
+      .toBe('contradictory')
+    expect(inspectOptOutState({ awb, status: 'ndr', opted_out: true, timeline: [{ event: 'ndr', suppressed: false }] }, awb, key).remote_state)
+      .toBe('contradictory')
+    expect(inspectOptOutState({ awb, status: 'ndr', opted_out: false, timeline: [{ event: 'opted_out', opted_out: true }] }, awb, key).remote_state)
+      .toBe('contradictory')
+    expect(inspectOptOutState({ awb, status: 'ndr', opted_out: false, timeline: [{ event: 'ndr', suppressed: true }] }, awb, key).remote_state)
+      .toBe('contradictory')
+    expect(inspectOptOutState({ awb, status: 'ndr', timeline: [{ event: 'ndr', opted_out: true, suppressed: false }] }, awb, key).remote_state)
+      .toBe('contradictory')
+    expect(inspectOptOutState({ awb, status: 'ndr', opted_out: false, timeline: [{ event: 'delivery_failed' }] }, awb, key))
+      .toMatchObject({ remote_state: 'not_suppressed_observed', timeline_state: 'valid', causation_proven: false })
+  })
+
+  it('Commit 19A: rejects explicit suppression removal, opt-out reversal and channel-resumption events', () => {
+    const wire = deliveryWire('opt_out', awb, key)
+    const before = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: false, timeline: [] } }
+    const receipt = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true } }
+    for (const event of [
+      'suppression_removed', 'suppression_cleared', 'suppression_deleted', 'suppression_lifted',
+      'suppression_disabled', 'suppression_expired', 'remove_suppression', 'clear_suppression',
+      'delete_suppression', 'lift_suppression',
+      'opt_out_removed', 'opt_out_cleared', 'opt_out_deleted', 'opt_out_disabled',
+      'opt_out_lifted', 'opt_out_unset', 'opt_out_off', 'opt_out_expired',
+      'remove_opt_out', 'disable_opt_out', 'opted_out_removed',
+      'dnc_removed', 'dnd_cleared', 'dnc_off',
+      'outreach_enabled', 'messaging_enabled', 'contact_enabled', 'notifications_enabled',
+      'outreach_restarted', 'messaging_restarted', 'contact_unblocked', 'enable_outreach',
+      'restart_messaging',
+    ]) {
+      const badAfter = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true, timeline: [{ event }] } }
+      expect(classifyDelivery('opt_out', wire, receipt, before, badAfter, sandboxDeliveryEvidence).classification, event)
+        .toBe('unconfirmed')
+    }
+    for (const event of [
+      'outreach_suppressed', 'messaging_disabled', 'contact_stopped',
+      'dnc_enabled', 'do_not_contact_updated', 'un_subscribed',
+      'suppression_recorded', 'resume_metadata_updated',
+    ]) {
+      const okAfter = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true, timeline: [{ event }] } }
+      expect(classifyDelivery('opt_out', wire, receipt, before, okAfter, sandboxDeliveryEvidence), event)
+        .toMatchObject({ classification: 'confirmed', evidence_source: 'sync_corroborated' })
+    }
+  })
+
+  it('Commit 19A repair: rejects do_not_contact and do_not_disturb removal/reversal events', () => {
+    const wire = deliveryWire('opt_out', awb, key)
+    const before = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: false, timeline: [] } }
+    const receipt = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true } }
+    for (const event of [
+      'do_not_contact_removed',
+      'do_not_contact_cleared',
+      'do_not_contact_disabled',
+      'do_not_contact_lifted',
+      'do_not_contact_expired',
+      'do_not_contact_off',
+      'do_not_contact_deleted',
+      'do_not_contact_unset',
+      'do_not_contact_inactive',
+      'remove_do_not_contact',
+      'disable_do_not_contact',
+      'do_not_disturb_removed',
+      'do_not_disturb_disabled',
+    ]) {
+      const badAfter = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true, timeline: [{ event }] } }
+      expect(classifyDelivery('opt_out', wire, receipt, before, badAfter, sandboxDeliveryEvidence).classification, event)
+        .toBe('unconfirmed')
+    }
+    for (const event of [
+      'do_not_contact_updated',
+      'dnc_enabled',
+      'messaging_disabled',
+      'resume_metadata_updated',
+    ]) {
+      const okAfter = { kind: 'ok' as const, status: 200, body: { awb, status: 'ndr', opted_out: true, timeline: [{ event }] } }
+      expect(classifyDelivery('opt_out', wire, receipt, before, okAfter, sandboxDeliveryEvidence), event)
+        .toMatchObject({ classification: 'confirmed', evidence_source: 'sync_corroborated' })
+    }
   })
 })

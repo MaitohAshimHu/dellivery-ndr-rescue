@@ -4,17 +4,30 @@ import type { Context } from 'hono'
 import { setCookie } from 'hono/cookie'
 import { Pool } from 'pg'
 import { z } from 'zod'
+import { turnOutput } from '../shared/contracts.ts'
 import { isStop } from './conversation-intent.ts'
+import { createCustomerTurnAdapter, type DemoTurnClients } from './customer-turn.ts'
 import { poolOptions } from './db.ts'
+import { createDemoClients } from './eval.ts'
 import { opsRoutes } from './ops.ts'
 import { customerAuth, customerSessionSeconds } from './persistence/browser-customers.ts'
 import { browserTokenPattern, loginRetrySeconds, operatorAuth, operatorPassword, operatorSessionSeconds,
   operatorUsername, type OperatorSession } from './persistence/browser-operators.ts'
+import { configuredDemoCredential, demoChatEnabled, demoProviderEnabled } from './persistence/credentials.ts'
 import { persistenceConfig } from './persistence/protection.ts'
 import type { Store } from './persistence/records.ts'
+import { createDeliveryClient, type DeliveryClient } from './tms/delivery-actions.ts'
+import { sharedTmsReliability } from './tms/reliability.ts'
+import { sandboxDeliveryEvidence } from './tms/sandbox-delivery.ts'
 
 export type BrowserOrigin = { origin: string; secure: boolean }
-type BrowserOptions = BrowserOrigin & { store: Store }
+export type BrowserOptions = BrowserOrigin & {
+  store: Store
+  demoDelivery?: DeliveryClient
+  demoClients?: DemoTurnClients
+  // Disabled by default (DEMO_CHAT_ENABLED=false) to preserve the Commit 18/19A 204/409 contract.
+  automatedCustomerTurns?: boolean
+}
 type OperatorContext = { Variables: { operator: OperatorSession } }
 
 export function browserOrigin(env: NodeJS.ProcessEnv): BrowserOrigin | null {
@@ -37,7 +50,21 @@ export function configuredBrowserAuth(env = process.env): BrowserOptions | null 
     const pool = new Pool({ ...poolOptions(env.DATABASE_URL, env.PG_CA_FILE), max: 4, allowExitOnIdle: true,
       statement_timeout: 2500, lock_timeout: 1500 })
     pool.on('error', () => console.error('Browser authentication database unavailable'))
-    return { ...origin, store: { pool, config } }
+    const automatedCustomerTurns = demoChatEnabled(env)
+    const demoCredential = demoProviderEnabled(env) ? configuredDemoCredential(env) : null
+    const demoClients = demoCredential && automatedCustomerTurns
+      ? createDemoClients(fetch, sharedTmsReliability)
+      : undefined
+    const demoDelivery = demoClients?.delivery ?? (demoCredential
+      ? createDeliveryClient(fetch, sharedTmsReliability, sandboxDeliveryEvidence)
+      : undefined)
+    return {
+      ...origin,
+      store: { pool, config, ...(demoCredential ? { demoCredential } : {}) },
+      demoDelivery,
+      ...(demoClients ? { demoClients } : {}),
+      automatedCustomerTurns,
+    }
   } catch {
     return null
   }
@@ -120,10 +147,11 @@ const customerMessageInput = z.strictObject({
 })
 const emptyInput = z.strictObject({})
 
-export function browserAuthRoutes({ origin, secure, store }: BrowserOptions) {
+export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoClients, automatedCustomerTurns }: BrowserOptions) {
   const app = new Hono<OperatorContext>()
   const operators = operatorAuth(store)
   const customers = customerAuth(store)
+  const customerTurns = createCustomerTurnAdapter(store, { demoDelivery, demoClients, automatedCustomerTurns })
   const operatorCookie = secure ? '__Host-ndr_operator' : 'ndr_operator'
   const customerCookie = secure ? '__Host-ndr_customer' : 'ndr_customer'
   const operatorGuard = requireOperator(operators.resolve, operatorCookie)
@@ -197,15 +225,24 @@ export function browserAuthRoutes({ origin, secure, store }: BrowserOptions) {
   })
   app.post('/customer/stop', async c => {
     const body = await input(c, stopInput)
-    return await customers.stop(cookieToken(c, customerCookie), body.text)
+    return await customerTurns.stop(cookieToken(c, customerCookie), body.text)
       ? c.body(null, 204) : c.json({ error: 'unauthorized' }, 401)
   })
   app.post('/customer/messages', async c => {
     const body = await input(c, customerMessageInput)
-    const outcome = await customers.inbound(cookieToken(c, customerCookie), body.text)
-    if (outcome === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
-    if (outcome === 'human_required') return c.json({ error: 'human_ownership_required' }, 409)
-    return c.body(null, 204)
+    const outcome = await customerTurns.message(cookieToken(c, customerCookie), body.text)
+    if (outcome.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+    if (outcome.kind === 'human_required') return c.json({ error: 'human_ownership_required' }, 409)
+    if (outcome.kind === 'conflict') return c.json({ error: 'conflict' }, 409)
+    if (outcome.kind === 'rate_limit') {
+      if (outcome.retryAfter !== undefined) c.header('Retry-After', String(outcome.retryAfter))
+      return c.json({ error: 'rate_limit' }, 429)
+    }
+    if (outcome.kind === 'timeout') return c.json({ error: 'timeout' }, 504)
+    if (outcome.kind === 'provider') return c.json({ error: 'provider' }, 502)
+    if (outcome.kind === 'unavailable') return c.json({ error: 'unavailable' }, 503)
+    if (!automatedCustomerTurns) return c.body(null, 204)
+    return c.json(turnOutput.parse({ messages: outcome.kind === 'suppressed' ? [] : outcome.messages }), 200)
   })
   return app
 }

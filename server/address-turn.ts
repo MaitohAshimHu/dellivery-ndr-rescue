@@ -2,7 +2,8 @@ import type { PoolClient } from 'pg'
 import { addressCopy, fields, looksLikeAddressEdit, matchesConfirmation, parseAddress, type Draft } from './address.ts'
 import { addressIdentity, authorizeDispatch, blockUnmarkedAddress, claimAction, currentAddress, deferAddress,
   recoverAddress, recordOutcome } from './persistence/actions.ts'
-import { conversations, recoverCredential } from './persistence/conversations.ts'
+import { conversations } from './persistence/conversations.ts'
+import { resolveConversationCredential, validDemoBinding } from './persistence/credentials.ts'
 import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
 import { eligible, locked, readConversation, type Conversation, type Ref, type Store } from './persistence/records.ts'
 import { decodeAddress, type AddressClient } from './tms/address.ts'
@@ -10,6 +11,7 @@ import { deliveryRateLimited, type DeliveryEvidenceSource } from './tms/delivery
 import type { DatabaseBudget } from './db.ts'
 import { isValidShipmentAwb } from './tms/request-values.ts'
 import type { Intent } from './conversation-intent.ts'
+import { ConversationError } from './conversation.ts'
 
 type Transaction = Store & { transactionClient: PoolClient }
 type Snapshot = {
@@ -35,17 +37,26 @@ async function reply(store: Transaction, ref: Ref, text: string) {
 }
 
 async function identity(store: Transaction, row: Conversation) {
-  if (!eligible(row) || row.scope !== 'evaluator' || !row.identified || row.reasonCode !== 'ADDRESS_ISSUE' ||
+  const scopeAllowed = row.scope === 'evaluator' ||
+    (row.scope === 'demo' && validDemoBinding(store.demoCredential)?.tenant === row.tenant)
+  if (!eligible(row) || !scopeAllowed || !row.identified || row.reasonCode !== 'ADDRESS_ISSUE' ||
     row.ndrStatus?.toLowerCase() !== 'open' || !['open', 'collecting', 'awaiting_confirmation'].includes(row.state)) return
   const target = await addressIdentity(store.transactionClient, row, store)
   if (!target || !isValidShipmentAwb(target.awb)) return
-  const key = await recoverCredential(row, store.transactionClient, store.config)
-  if (key) return { ...target, key, ndr: row.ndr }
+  const resolved = await resolveConversationCredential(row, store.transactionClient, store.config, store.demoCredential)
+  if (resolved.kind === 'resolved') return { ...target, key: resolved.key, ndr: row.ndr }
 }
 
 export async function collectAddress(store: Transaction, row: Conversation, text: string, input: Intent, canWrite: boolean) {
   const target = await identity(store, row)
-  if (!target) return output()
+  if (!target) {
+    if (row.scope === 'demo' && eligible(row) && row.identified && row.reasonCode === 'ADDRESS_ISSUE' &&
+      row.ndrStatus?.toLowerCase() === 'open' && ['open', 'collecting', 'awaiting_confirmation'].includes(row.state) &&
+      !canWrite) {
+      return reply(store, row, addressCopy(row.language).writeUnavailable)
+    }
+    return output()
+  }
   const copy = addressCopy(row.language)
   const prior = await loadProposal(store, row)
   const active = prior?.value.kind === 'address_update' && prior.value.binding === target.customer ? prior : null
@@ -109,19 +120,22 @@ export async function checkAddress(store: Store, ref: Ref, snapshot: Snapshot, t
     const saved = await saveProposal(scoped, ref, { version: row.version, change: current.value, prompt, pinCheck })
     if (!saved?.presented) throw Error('Address presentation conflict')
     return output(prompt)
-  })
+  }, store.authorizePreDispatch ? async db => {
+    if (!await store.authorizePreDispatch!(db)) throw new ConversationError('authentication')
+  } : undefined)
 }
 
 export async function dispatchAddress(store: Store, ref: Ref, action: string, transport: AddressClient | undefined,
   budget: DatabaseBudget) {
   if (!transport?.write) return
   const setup = await locked(store, ref, async (db, row) => {
+    if (store.authorizePreDispatch && !await store.authorizePreDispatch(db)) return
     const item = await currentAddress(db, row)
     if (item?.id !== action || !eligible(row) || row.state !== 'action_pending' || row.actionVersion !== item.expected) return
-    const key = await recoverCredential(row, db, store.config)
-    if (!key) return
+    const resolved = await resolveConversationCredential(row, db, store.config, store.demoCredential)
+    if (resolved.kind !== 'resolved') return
     const { awb, body } = decodeAddress(store.config.open('action', [row.tenant, item.id, 'address_update'], item.payload))
-    return { key, target: { awb, body } }
+    return { key: resolved.key, target: { awb, body } }
   })
   if (setup) {
     const { key, target } = setup
@@ -152,15 +166,16 @@ export async function dispatchAddress(store: Store, ref: Ref, action: string, tr
         return { awb, body, idempotencyKey: marked.idempotencyKey }
       }, budget, () => locked(store, ref, async (db, row) => {
         const current = await currentAddress(db, row)
+        const resolved = await resolveConversationCredential(row, db, store.config, store.demoCredential)
         return current?.id === action && current.state === 'processing' && row.actionVersion === current.expected &&
-          eligible(row) && row.state === 'action_pending' && await recoverCredential(row, db, store.config) === key
+          eligible(row) && row.state === 'action_pending' && resolved.kind === 'resolved' && resolved.key === key
       }), async result => {
         if (deliveryRateLimited(result))
           await deferAddress(store, claim, 'quota_deferred',
             'retryAfterSeconds' in result ? result.retryAfterSeconds : undefined)
         else await deferAddress(store, claim, result.kind === 'not_dispatched' ? 'deadline_deferred' : 'dispatch_deferred')
       }, baseline, source => { evidenceSource = source })
-      if (outcome !== 'deferred') await recordOutcome(store, claim, outcome, evidenceSource)
+      if (outcome !== 'deferred') await recordOutcome({ ...store, authorizePreDispatch: undefined }, claim, outcome, evidenceSource)
     }
   }
 }

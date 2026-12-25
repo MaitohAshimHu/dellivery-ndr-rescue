@@ -8,6 +8,7 @@ import { deliveryActionAllowed, freezeDeliveryAction, type ConfirmedDeliveryActi
 import { freezeAddress } from '../tms/address.ts'
 import { freezeReattempt } from '../tms/reattempt.ts'
 import { isValidShipmentAwb } from '../tms/request-values.ts'
+import { resolveConversationCredential, validDemoBinding } from './credentials.ts'
 import { append, eligible, event, invalidateProposal, locked } from './records.ts'
 import type { Conversation, Ref, Store } from './records.ts'
 
@@ -211,12 +212,18 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
       return null
     const saved = await current(client, row)
     if (!saved) return null
-    if (input.shipmentReattempt && (ref.scope !== 'evaluator' || saved.kind !== 'reattempt' ||
+    const scopeAllowed = (scope: Ref['scope']) =>
+      scope === 'evaluator' || (scope === 'demo' && validDemoBinding(store.demoCredential)?.tenant === row.tenant)
+    if (input.shipmentReattempt && (!scopeAllowed(ref.scope) || saved.kind !== 'reattempt' ||
       !allowsReattempt(row.reasonCode) || row.ndrStatus?.toLowerCase() !== 'open')) return null
-    if (input.addressIdentity !== undefined && (!input.addressIdentity || ref.scope !== 'evaluator' || saved.kind !== 'address_update' ||
+    if (input.addressIdentity !== undefined && (!input.addressIdentity || !scopeAllowed(ref.scope) || saved.kind !== 'address_update' ||
       !row.identified || row.reasonCode !== 'ADDRESS_ISSUE' || row.ndrStatus?.toLowerCase() !== 'open')) return null
-    if (input.deliveryAction && (ref.scope !== 'evaluator' || saved.kind !== input.deliveryAction ||
+    if (input.deliveryAction && (!scopeAllowed(ref.scope) || saved.kind !== input.deliveryAction ||
       !deliveryActionAllowed(input.deliveryAction, row.reasonCode) || row.ndrStatus?.toLowerCase() !== 'open')) return null
+    if (ref.scope === 'demo' && (input.shipmentReattempt || input.addressIdentity !== undefined || input.deliveryAction)) {
+      const resolved = await resolveConversationCredential(row, client, store.config, store.demoCredential)
+      if (resolved.kind !== 'resolved') return null
+    }
     if (saved.status === 'consumed') {
       if (input.addressIdentity !== undefined) {
         const value = decode(store, row, saved)
@@ -272,7 +279,7 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     )
     const action = randomUUID()
     const awb = shipment.rows[0]!.awb
-    const versioned = input.shipmentReattempt === true && parsed.data.kind === 'reattempt' && ref.scope === 'evaluator'
+    const versioned = input.shipmentReattempt === true && parsed.data.kind === 'reattempt' && scopeAllowed(ref.scope)
     const addressWire = !!input.addressIdentity && parsed.data.kind === 'address_update'
     if ((versioned || addressWire || input.deliveryAction) && !isValidShipmentAwb(awb)) return null
     let frozen = JSON.stringify({ awb, ...parsed.data })

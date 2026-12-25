@@ -1177,3 +1177,45 @@ it('still rejects a three-field address in outgoing write and post-mutation veri
   expect(describeAddressReceipt({ awb: wire.awb, address: partial, status: 'updated' }, wire, 200).receipt_kind)
     .toBe('unconfirmed')
 })
+
+it('Commit 19B: rejects non-boolean PIN flags, invalid status types, nested envelope conflicts and additional negative statuses', () => {
+  const valid = { pincode: '600010', serviceable: true }
+  for (const bad of [
+    // Non-boolean pending / ok / success / accepted / updated flags.
+    { ...valid, pending: 'true' },
+    { ...valid, pending: 1 },
+    { ...valid, pending: null },
+    { ...valid, ok: 'false' },
+    { ...valid, success: 0 },
+    { ...valid, accepted: null },
+    { ...valid, updated: 'no' },
+    // Non-string or empty status / outcome.
+    { ...valid, status: false },
+    { ...valid, status: 0 },
+    { ...valid, status: '' },
+    { ...valid, outcome: [] },
+    { ...valid, outcome: null },
+    // Nested envelope conflicts (data / result / shipment, depth <= 2).
+    { ...valid, data: { serviceable: false } },
+    { ...valid, data: { pincode: '600099' } },
+    { ...valid, result: { error: 'unserviceable' } },
+    { ...valid, shipment: { status: 'not_serviceable' } },
+    { ...valid, data: { result: { serviceable: false } } },
+    { ...valid, result: { ok: 'false' } },
+    // Additional negative / unavailable statuses.
+    { ...valid, status: 'not_ok' },
+    { ...valid, status: 'unavailable' },
+    { ...valid, status: 'service_unavailable' },
+    { ...valid, status: 'pin_unserviceable' },
+    { ...valid, outcome: 'notServiceable' },
+    { pincode: '600010', serviceable: false, data: { serviceable: true } },
+    { pincode: '600010', serviceable: false, data: { pincode: '600099' } },
+  ]) {
+    expect(decodePinResponse(bad, '600010'), JSON.stringify(bad)).toBe('unavailable')
+  }
+  // Consistent nested duplicates and existing valid responses remain accepted.
+  expect(decodePinResponse({ ...valid, data: { pincode: '600010', serviceable: true } }, '600010')).toBe('serviceable')
+  expect(decodePinResponse({ pincode: '600010', serviceable: false, status: 'ok' }, '600010')).toBe('unserviceable')
+  expect(decodePinResponse({ pincode: '600010', serviceable: false, status: 'not_serviceable' }, '600010')).toBe('unserviceable')
+  expect(decodePinResponse({ ...valid, error: null, errors: [], pending: false, status: 'ok' }, '600010')).toBe('serviceable')
+})

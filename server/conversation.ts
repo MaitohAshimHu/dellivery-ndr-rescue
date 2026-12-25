@@ -13,6 +13,7 @@ import { permitsClarification, prepareSchedulingHint } from './interpretation-in
 import { allowsReattempt, supportsOpening } from './ndr-policy.ts'
 import { addressResult, currentAddress, currentDeliveryAction, deliveryActionResult, loadReattempt, reattemptResult } from './persistence/actions.ts'
 import { conversations } from './persistence/conversations.ts'
+import { validDemoBinding } from './persistence/credentials.ts'
 import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
 import { close, eligible, invalidateProposal, locked, readConversation } from './persistence/records.ts'
 import type { Conversation, Ref, Store } from './persistence/records.ts'
@@ -27,6 +28,20 @@ import { deliveryActionAllowed, type ConfirmedDeliveryAction, type DeliveryClien
 export { interpret } from './conversation-intent.ts'
 
 export type TurnBudget = DatabaseBudget
+export interface TurnHooks {
+  // Run after acquiring the tenant lock and before reading/locking conversation rows.
+  beforeRowLock?: (db: PoolClient) => Promise<void>
+  // Optional pre-dispatch session recheck for demo browser turns (never applied to opt_out or post-dispatch receipts).
+  authorizePreDispatch?: (db: PoolClient) => Promise<boolean>
+  // Return silently when STOP hits an already-suppressed conversation (demo browser contract).
+  idempotentStop?: boolean
+  // Restrict non-STOP turns to human-owned conversations when automated demo turns are disabled.
+  requireHumanOwner?: boolean
+}
+
+function demoScopeAllowed(store: Store, scope: Ref['scope'], tenant: string) {
+  return scope === 'evaluator' || (scope === 'demo' && validDemoBinding(store.demoCredential)?.tenant === tenant)
+}
 
 type Failure = 'missing' | 'conflict' | 'authentication' | 'rate_limit' | 'timeout' | 'provider' | 'unavailable'
 
@@ -111,7 +126,7 @@ async function answer(store: TurnStore, row: Conversation, text: string,
     )
   }
   const actionCopy = deliveryCopy(language)
-  const canPresent = deliveryEnabled && row.scope === 'evaluator' && eligible(row)
+  const canPresent = deliveryEnabled && demoScopeAllowed(store, row.scope, row.tenant) && eligible(row)
   const activeKind = current?.value.kind === 'prepaid' || current?.value.kind === 'rto' ? current.value.kind : undefined
   const confirmation = deliveryConfirmation(text)
   async function present(kind: ConfirmedDeliveryAction) {
@@ -217,7 +232,7 @@ async function answer(store: TurnStore, row: Conversation, text: string,
     const { date, slot } = input.choice
     if ((date && date !== previous.date) || (slot && slot !== previous.slot) || (current.corrected && (!date || !slot)))
       return reply(copy.restatement(previous.date, previous.slot))
-    if (dispatchEnabled && ref.scope === 'evaluator') {
+    if (dispatchEnabled && demoScopeAllowed(store, ref.scope, ref.tenant)) {
       const action = await confirmProposal(store, ref, { version, proposal: current.version, decision: 'confirm', shipmentReattempt: true })
       if (action) return { action }
     }
@@ -251,11 +266,13 @@ function canAskForClarification(row: Conversation) {
 
 export function conversationService(store: Store, tms: TmsClient, client?: ReattemptClient, address?: AddressClient,
   delivery?: DeliveryClient, interpreter?: InterpretationClient) {
-  async function resolveAction(ref: Ref, action: string, budget: TurnBudget, advance: boolean) {
+  async function resolveAction(ref: Ref, action: string, budget: TurnBudget, advance: boolean,
+    authorizePreDispatch?: (db: PoolClient) => Promise<boolean>) {
     const scoped = { ...store, budget, signal: budget.signal }
+    const preDispatchStore = authorizePreDispatch ? { ...scoped, authorizePreDispatch } : scoped
     if (client && advance) {
       try {
-        await advanceReattempt(scoped, ref, action, client, budget)
+        await advanceReattempt(preDispatchStore, ref, action, client, budget)
       } catch {
         // A marked action survives transport, finalization and ambiguous commit failures.
       }
@@ -264,10 +281,12 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     return output(await reattemptResult(scoped, ref, action) ?? undefined)
   }
 
-  async function resolveAddress(ref: Ref, action: string, budget: TurnBudget) {
+  async function resolveAddress(ref: Ref, action: string, budget: TurnBudget,
+    authorizePreDispatch?: (db: PoolClient) => Promise<boolean>) {
     const scoped = { ...store, budget, signal: budget.signal }
+    const preDispatchStore = authorizePreDispatch ? { ...scoped, authorizePreDispatch } : scoped
     try {
-      await dispatchAddress(scoped, ref, action, address, budget)
+      await dispatchAddress(preDispatchStore, ref, action, address, budget)
     } catch {
       // A committed marker still fences any later attempt after a failed evidence read.
     }
@@ -275,25 +294,39 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     return output(await addressResult(scoped, ref, action) ?? undefined)
   }
 
-  async function turn(ref: Ref, text: string, budget: TurnBudget) {
+  async function turn(ref: Ref, text: string, budget: TurnBudget, hooks?: TurnHooks) {
+    const stopMessage = isStop(text)
     const sessions = conversations(store.pool, store.config, { budget })
     const before = await sessions.load(ref)
     if (!before) throw new ConversationError('missing')
-    const beforeTime = interpreter && !store.transactionClient && canAskForClarification(before) ?
-      store.businessClock?.() ?? before.databaseTime : undefined
+    const beforeTime = interpreter && !stopMessage && !hooks?.requireHumanOwner && !store.transactionClient &&
+      canAskForClarification(before) ? store.businessClock?.() ?? before.databaseTime : undefined
     const hint = beforeTime ? prepareSchedulingHint(text, beforeTime) : undefined
     // The snapshot read has committed. STOP, takeover and other turns can proceed during inference.
     const suggestion = hint ? await interpreter?.suggest(hint, budget).catch(() => undefined) : undefined
     budget.signal.throwIfAborted()
     const result = await locked({ ...store, signal: budget.signal, budget }, ref, async (db, row) => {
-      if (!row.authorized || row.suppressed) throw new ConversationError('missing')
+      if (!row.authorized) throw new ConversationError('missing')
       const scoped = { ...store, transactionClient: db, signal: budget.signal, budget }
       const chat = conversations(store.pool, store.config, scoped)
-      if (isStop(text)) {
-        if (row.closeReason === 'stop') throw new ConversationError('missing')
+      if (stopMessage) {
+        if (row.suppressed || row.closeReason === 'stop') {
+          if (hooks?.idempotentStop) return { alreadySuppressed: true as const }
+          throw new ConversationError('missing')
+        }
         await chat.inbound(ref, text)
         return { stopNdr: row.ndr }
       }
+      if (row.suppressed) throw new ConversationError('missing')
+      if (hooks?.requireHumanOwner) {
+        if (row.closed || !row.identified) throw new ConversationError('missing')
+        if (row.owner !== 'human') throw new ConversationError('conflict', undefined, 'human_ownership_required')
+        const inbound = await chat.inbound(ref, text)
+        if (inbound.suppressed) return { alreadySuppressed: true as const }
+        if (!inbound.accepted) throw new ConversationError('missing')
+        return output()
+      }
+      if (hooks?.idempotentStop && !row.identified) throw new ConversationError('missing')
       if (row.reasonCode === 'ADDRESS_ISSUE' && !row.closed) {
         if (row.version !== before.version) throw new ConversationError('conflict')
         if (!text.trim()) return output()
@@ -375,10 +408,15 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         return collectAddress(scoped, updated, text, input, !!address?.write)
       return answer(scoped, updated, text, input, language, store.businessClock?.() ?? updated.databaseTime,
         !!client?.dispatchEnabled, !!delivery)
-    })
+    }, hooks?.beforeRowLock)
+    if ('alreadySuppressed' in result) return output()
     const scoped = { ...store, budget, signal: budget.signal }
+    const preDispatchStore = hooks?.authorizePreDispatch
+      ? { ...scoped, authorizePreDispatch: hooks.authorizePreDispatch }
+      : scoped
     if ('stopNdr' in result && result.stopNdr) {
-      if (delivery && ref.scope === 'evaluator') {
+      const demoAllowed = ref.scope === 'demo' && validDemoBinding(store.demoCredential)?.tenant === ref.tenant
+      if (delivery && (ref.scope === 'evaluator' || demoAllowed)) {
         // Suppression already committed. Bound remote work separately from the local STOP transaction.
         const deadlineMs = Math.min(Date.now() + 5000, budget.deadlineMs - 150)
         const remote = { signal: AbortSignal.any([budget.signal, AbortSignal.timeout(Math.max(1, deadlineMs - Date.now()))]),
@@ -394,7 +432,7 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     if ('deliveryAction' in result && result.deliveryAction && result.deliveryKind) {
       if (delivery && !('resolved' in result && result.resolved)) {
         try {
-          await dispatchDeliveryAction(scoped, { ...ref, kind: result.deliveryKind }, result.deliveryAction, delivery)
+          await dispatchDeliveryAction(preDispatchStore, { ...ref, kind: result.deliveryKind }, result.deliveryAction, delivery)
         } catch {
           // The immutable action is recoverable before the marker and fenced afterward.
         }
@@ -403,14 +441,16 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       return output(await deliveryActionResult(scoped, ref, result.deliveryAction) ?? undefined)
     }
     if ('lookup' in result && result.lookup) {
-      const checked = await checkAddress(scoped, ref, result.lookup, address, budget)
+      const checked = await checkAddress(preDispatchStore, ref, result.lookup, address, budget)
       if ('addressAction' in checked && checked.addressAction)
-        return resolveAddress(ref, checked.addressAction, budget)
+        return resolveAddress(ref, checked.addressAction, budget, hooks?.authorizePreDispatch)
       return checked
     }
     if ('addressAction' in result && result.addressAction)
-      return resolveAddress(ref, result.addressAction, budget)
-    return 'action' in result && result.action ? resolveAction(ref, result.action, budget, !('resolved' in result)) : result
+      return resolveAddress(ref, result.addressAction, budget, hooks?.authorizePreDispatch)
+    return 'action' in result && result.action
+      ? resolveAction(ref, result.action, budget, !('resolved' in result), hooks?.authorizePreDispatch)
+      : result
   }
   return {
     turn,

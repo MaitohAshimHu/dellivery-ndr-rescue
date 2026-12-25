@@ -14,6 +14,8 @@ import { Pool } from 'pg'
 import { persistenceChecks } from './persistence.integration.ts'
 import { demoOpeningChecks } from './demo-opening.integration.ts'
 import { browserAuthChecks } from './browser-auth.integration.ts'
+import { demoAuthStopChecks, demoWorkerFairnessChecks } from './demo-auth-stop.integration.ts'
+import { demoParityChecks } from './demo-parity.integration.ts'
 import { opsChecks } from './ops.integration.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import { conversations } from '../server/persistence/conversations.ts'
@@ -26,6 +28,7 @@ import { createTmsReliability } from '../server/tms/reliability.ts'
 
 const through010 = ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.sql', '007.sql', '008.sql', '009.sql', '010.sql']
 const through012 = [...through010, '011.sql', '012.sql']
+const through013 = [...through012, '013.sql']
 
 let stage = 'configuration'
 let category = 'missing_configuration'
@@ -123,7 +126,7 @@ async function testDatabase() {
     await Promise.all([migrate(pool), migrate(pool)])
     await migrate(pool)
     const files = async () => (await pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
-    assert.deepEqual(await files(), through012)
+    assert.deepEqual(await files(), through013)
     const config = persistenceConfig({
       IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
       DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
@@ -242,9 +245,9 @@ async function testDatabase() {
     assert.deepEqual(await files(), through010)
     const ledger010 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
     await Promise.all([migrate(pool), migrate(pool)])
-    const ledger012 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
-    assert.deepEqual(ledger012.slice(0, -2), ledger010)
-    assert.deepEqual(ledger012.slice(-2).map(row => row.filename), ['011.sql', '012.sql'])
+    const ledger013 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
+    assert.deepEqual(ledger013.slice(0, -3), ledger010)
+    assert.deepEqual(ledger013.slice(-3).map(row => row.filename), ['011.sql', '012.sql', '013.sql'])
     assert.deepEqual(await snapshot009(), before009)
     assert.equal((await pool.query(`SELECT FROM actions WHERE action_id=ANY($1::uuid[])
       AND NOT delivery_wire AND delivery_receipt IS NULL AND evidence_source IS NULL`, [preserved])).rowCount, 4)
@@ -263,7 +266,7 @@ async function testDatabase() {
     assert.equal(after007?.payload_version, 1)
     assert.equal(after007?.state, 'pending')
     await migrate(pool)
-    assert.deepEqual(await files(), through012)
+    assert.deepEqual(await files(), through013)
     stage = 'migrations'
     // Recreate only this disposable schema's tables in the original 001 state.
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
@@ -276,10 +279,10 @@ async function testDatabase() {
     assert.equal((await pool.query('SELECT * FROM schema_migrations')).rowCount, 1)
     assert.equal((await pool.query('SELECT * FROM ndr_events')).fields.length, 6)
     await pool.query(`DROP TABLE ${schema}.ndr_poll_progress`)
-    // Exercise migration from an untracked 001 installation all the way through 012.
+    // Exercise migration from an untracked 001 installation all the way through 013.
     await pool.query('DROP TABLE schema_migrations')
     await migrate(pool)
-    assert.deepEqual(await files(), through012)
+    assert.deepEqual(await files(), through013)
     assert.equal((await pool.query('SELECT reason_code FROM ndr_events')).rows[0].reason_code, 'original')
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
     await pool.query('CREATE SCHEMA ' + schema)
@@ -381,13 +384,9 @@ async function testDatabase() {
       (await pool.query("SELECT applied_at FROM schema_migrations WHERE filename='003.sql'")).rows[0],
       applied,
     )
-    assert(
-      (
-        await pool.query("SELECT credential_fingerprint FROM tenants WHERE tenant_id='a'")
-      ).rows[0].credential_fingerprint.equals(fingerprint),
-    )
+    assert.deepEqual((await pool.query("SELECT credential_fingerprint FROM tenants WHERE tenant_id='a'")).rows[0].credential_fingerprint.equals(fingerprint), true)
     await migrate(pool)
-    assert.deepEqual(await files(), through012)
+    assert.deepEqual(await files(), through013)
     assert.equal((await pool.query("SELECT next_page FROM ndr_poll_progress WHERE tenant_id='progress-only'")).rows[0].next_page, 7)
     assert.deepEqual(await beforeUpgrade(), original)
     assert.deepEqual((await pool.query('SELECT * FROM ndr_poll_progress')).rows, progress)
@@ -528,7 +527,91 @@ async function testDatabase() {
       await checkEvaluatorCli(pool, input)
       await demoOpeningChecks(pool, second, name => { stage = name })
       await browserAuthChecks(pool, second, name => { stage = name })
+      await demoAuthStopChecks(pool, second, name => { stage = name })
+      const fairSchema = 'ndr_fair_' + randomUUID().replaceAll('-', '')
+      const fairOpts = { ...testOptions, options: '-c search_path=' + fairSchema }
+      const fairPool = new Pool({ ...fairOpts, max: 5 })
+      const fairSecond = new Pool({ ...fairOpts, max: 2 })
+      let fairCreated = false
+      try {
+        await fairPool.query('CREATE SCHEMA ' + fairSchema)
+        fairCreated = true
+        await migrate(fairPool)
+        await demoWorkerFairnessChecks(fairPool, fairSecond, name => { stage = name })
+      } finally {
+        try {
+          if (fairCreated) await fairPool.query('DROP SCHEMA ' + fairSchema + ' CASCADE')
+        } finally {
+          await fairSecond.end()
+          await fairPool.end()
+        }
+      }
       await opsChecks(pool, second, name => { stage = name }, testOptions)
+      stage = 'migration_013_rollback'
+      // Verify 012 -> 013 upgrade, forced mid-file rollback of 013, and concurrent/repeat application.
+      const mig013Schema = 'ndr_013_' + randomUUID().replaceAll('-', '')
+      const mig013Pool = new Pool({ ...testOptions, options: '-c search_path=' + mig013Schema, max: 3 })
+      let mig013Created = false
+      try {
+        await mig013Pool.query('CREATE SCHEMA ' + mig013Schema)
+        mig013Created = true
+        await mig013Pool.query('CREATE TABLE schema_migrations(filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())')
+        for (const file of through012) {
+          await mig013Pool.query(await readFile(new URL('../db/' + file, import.meta.url), 'utf8'))
+          await mig013Pool.query('INSERT INTO schema_migrations(filename) VALUES ($1)', [file])
+        }
+        const mig013Files = async () => (await mig013Pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
+        assert.deepEqual(await mig013Files(), through012)
+        // Force 013.sql to fail on its 4th CREATE OR REPLACE FUNCTION (return-type conflict on delivery_action_authorized).
+        const original012Reattempt = (await mig013Pool.query<{ def: string }>(
+          `SELECT pg_get_functiondef('reattempt_authorized(text,text,uuid,integer,bigint,text)'::regprocedure) AS def`,
+        )).rows[0]!.def
+        const original012Delivery = (await mig013Pool.query<{ def: string }>(
+          `SELECT pg_get_functiondef('delivery_action_authorized(text,text,uuid,integer,bigint,text,text)'::regprocedure) AS def`,
+        )).rows[0]!.def
+        await mig013Pool.query('DROP FUNCTION delivery_action_authorized(text,text,uuid,integer,bigint,text,text)')
+        await mig013Pool.query(
+          `CREATE FUNCTION delivery_action_authorized(text,text,uuid,integer,bigint,text,text)
+           RETURNS text LANGUAGE sql AS $$ SELECT 'conflict' $$`,
+        )
+        await assert.rejects(migrate(mig013Pool))
+        assert.deepEqual(await mig013Files(), through012)
+        assert.equal((await mig013Pool.query<{ def: string }>(
+          `SELECT pg_get_functiondef('reattempt_authorized(text,text,uuid,integer,bigint,text)'::regprocedure) AS def`,
+        )).rows[0]!.def, original012Reattempt)
+        await mig013Pool.query('DROP FUNCTION delivery_action_authorized(text,text,uuid,integer,bigint,text,text)')
+        await mig013Pool.query(original012Delivery)
+        await Promise.all([migrate(mig013Pool), migrate(mig013Pool)])
+        await migrate(mig013Pool)
+        assert.deepEqual(await mig013Files(), through013)
+        assert((await mig013Pool.query<{ def: string }>(
+          `SELECT pg_get_functiondef('reattempt_authorized(text,text,uuid,integer,bigint,text)'::regprocedure) AS def`,
+        )).rows[0]!.def.includes("c.scope='demo'"))
+      } finally {
+        try {
+          if (mig013Created) await mig013Pool.query('DROP SCHEMA ' + mig013Schema + ' CASCADE')
+        } finally {
+          await mig013Pool.end()
+        }
+      }
+      const paritySchema = 'ndr_parity_' + randomUUID().replaceAll('-', '')
+      const parityOpts = { ...testOptions, options: '-c search_path=' + paritySchema }
+      const parityPool = new Pool({ ...parityOpts, max: 5 })
+      const paritySecond = new Pool({ ...parityOpts, max: 2 })
+      let parityCreated = false
+      try {
+        await parityPool.query('CREATE SCHEMA ' + paritySchema)
+        parityCreated = true
+        await migrate(parityPool)
+        await demoParityChecks(parityPool, paritySecond, name => { stage = name })
+      } finally {
+        try {
+          if (parityCreated) await parityPool.query('DROP SCHEMA ' + paritySchema + ' CASCADE')
+        } finally {
+          await paritySecond.end()
+          await parityPool.end()
+        }
+      }
       stage = 'cleanup'
       assert.equal(pool.waitingCount + second.waitingCount, 0)
       assert.equal(pool.totalCount, pool.idleCount)

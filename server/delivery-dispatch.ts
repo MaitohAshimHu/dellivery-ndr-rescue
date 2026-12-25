@@ -1,6 +1,6 @@
 import { remainingMs } from './db.ts'
 import { blockUnmarkedDelivery, claimAction, deferUnmarkedWireAction, expiredDeliveryTargets, optOutTargets,
-  prepareDeliveryDispatch, recordOutcome, recoverDeliveryAction } from './persistence/actions.ts'
+  prepareDeliveryDispatch, recordOutcome, recoverDeliveryAction, type DeliveryWorkerScopes } from './persistence/actions.ts'
 import { classifyPreDispatchFailure } from './reattempt.ts'
 import type { Ref, Store, Tenant } from './persistence/records.ts'
 import { classifyDelivery, deliveryFinalizationMs, deliveryRateLimited, describeDeliveryResponse, type DeliveryAction,
@@ -104,19 +104,20 @@ async function finishBatch(work: Promise<unknown>[]) {
     throw Error('Delivery maintenance incomplete')
 }
 
-export async function optOutDispatch(store: Store, client: DeliveryClient, ref?: Ref & { ndr: string }) {
-  const targets = await optOutTargets(store, ref)
+export async function optOutDispatch(store: Store, client: DeliveryClient, ref?: Ref & { ndr: string },
+  scopes?: DeliveryWorkerScopes) {
+  const targets = await optOutTargets(store, ref, scopes)
   await finishBatch(targets.map(target => dispatchDeliveryAction(targetBudget(store, 5000),
     { ...target, kind: 'opt_out' }, target.action, client, ref ? 'interactive' : 'background')))
 }
 
-async function recoverMarkedDelivery(store: Store) {
-  const targets = await expiredDeliveryTargets(store)
+async function recoverMarkedDelivery(store: Store, scopes?: DeliveryWorkerScopes) {
+  const targets = await expiredDeliveryTargets(store, scopes)
   await finishBatch(targets.map(target => recoverDeliveryAction(targetBudget(store, 2000), target, target.kind, target.action)))
 }
 
-export async function deliveryWorkerPass(store: Store, client: DeliveryClient) {
-  await finishBatch([recoverMarkedDelivery(store), optOutDispatch(store, client)])
+export async function deliveryWorkerPass(store: Store, client: DeliveryClient, scopes?: DeliveryWorkerScopes) {
+  await finishBatch([recoverMarkedDelivery(store, scopes), optOutDispatch(store, client, undefined, scopes)])
 }
 
 export function startOptOutWorker(run: () => Promise<void>, onFailure: () => void) {

@@ -6,6 +6,7 @@ import { deliveryWorkerPass, startOptOutWorker } from './delivery-dispatch.ts'
 import { createGeminiInterpreter, type InterpretationClient } from './gemini.ts'
 import { createDeliveryClient } from './tms/delivery-actions.ts'
 import { createPool } from './db.ts'
+import { configuredDemoCredential, demoProviderEnabled, type DemoCredentialBinding } from './persistence/credentials.ts'
 import { ConfigurationError, persistenceConfig } from './persistence/protection.ts'
 import type { Store } from './persistence/records.ts'
 import { createAddressClient } from './tms/address.ts'
@@ -29,7 +30,7 @@ const statuses = {
   timeout: 504, provider: 502, unavailable: 503,
 } as const
 
-function createDefaultRuntime() {
+function defaultStore() {
   const config = persistenceConfig()
   if (!process.env.DATABASE_URL?.trim()) throw new ConfigurationError(['DATABASE_URL'], true)
   let pool
@@ -39,7 +40,26 @@ function createDefaultRuntime() {
     throw new ConfigurationError(['DATABASE_URL', 'PG_CA_FILE'])
   }
   pool.on('error', () => console.error('Conversation database unavailable'))
-  return createEvaluatorRuntime({ pool, config }, fetch, sharedTmsReliability, createGeminiInterpreter())
+  return { pool, config }
+}
+
+function createDefaultDeliveryRuntime() {
+  const store = defaultStore()
+  const delivery = createDeliveryClient(fetch, sharedTmsReliability, sandboxDeliveryEvidence)
+  return { store, delivery }
+}
+
+function createDefaultRuntime() {
+  const { store, delivery } = defaultDeliveryRuntime()
+  return { ...createEvaluatorRuntime(store, fetch, sharedTmsReliability, createGeminiInterpreter()), delivery }
+}
+
+export function createDemoClients(request: typeof fetch, reliability: SandboxReliability) {
+  return {
+    reattempt: createReattemptClient({ fetch: request, reliability, evidence: sandboxEvidence, report: diagnostic }),
+    address: createAddressClient(request, reliability, { evidence: sandboxAddressEvidence, reportPin: diagnostic }),
+    delivery: createDeliveryClient(request, reliability, sandboxDeliveryEvidence),
+  }
 }
 
 export function createEvaluatorRuntime(store: Store, request: typeof fetch, reliability: SandboxReliability,
@@ -54,23 +74,66 @@ export function createEvaluatorRuntime(store: Store, request: typeof fetch, reli
   return { store, service, delivery }
 }
 
+let deliveryRuntime: ReturnType<typeof createDefaultDeliveryRuntime> | undefined
+function defaultDeliveryRuntime() {
+  return deliveryRuntime ??= createDefaultDeliveryRuntime()
+}
+
 let runtime: ReturnType<typeof createDefaultRuntime> | undefined
 function defaultRuntime() {
   return runtime ??= createDefaultRuntime()
 }
 
+export interface OptOutWorkerPlan {
+  evaluator: boolean
+  demo: boolean
+  demoCredential: DemoCredentialBinding | null
+  demoConfigError?: 'missing_configuration' | 'invalid_configuration'
+}
+
+export function resolveOptOutWorkerPlan(
+  env: Record<string, string | undefined> = process.env,
+): OptOutWorkerPlan {
+  const evaluator = env.EVAL_ENABLED === 'true'
+  if (!demoProviderEnabled(env)) return { evaluator, demo: false, demoCredential: null }
+  const missingDemo = !env.TMS_DEMO_TENANT_ID?.trim() || !env.TMS_API_KEY?.trim()
+  const demoCredential = configuredDemoCredential(env)
+  if (!demoCredential) {
+    return {
+      evaluator,
+      demo: false,
+      demoCredential: null,
+      demoConfigError: missingDemo ? 'missing_configuration' : 'invalid_configuration',
+    }
+  }
+  return { evaluator, demo: true, demoCredential }
+}
+
 let optOutWorker: ReturnType<typeof startOptOutWorker> | undefined
-export function startEvaluatorOptOutWorker() {
-  if (process.env.EVAL_ENABLED !== 'true' || optOutWorker) return
+export function startOptOutWorkers(env: Record<string, string | undefined> = process.env) {
+  if (optOutWorker) return
+  const plan = resolveOptOutWorkerPlan(env)
+  if (plan.demoConfigError) {
+    console.warn(JSON.stringify({ worker: 'demo_opt_out', result: plan.demoConfigError }))
+  }
+  if (!plan.evaluator && !plan.demo) return
   optOutWorker = startOptOutWorker(async () => {
-    const { store, delivery } = defaultRuntime()
+    const { store, delivery } = plan.evaluator ? defaultRuntime() : defaultDeliveryRuntime()
     const timeout = 12000
     const signal = AbortSignal.timeout(timeout)
     const deadlineMs = Date.now() + timeout
     const budget = { signal, deadlineMs, remainingMs: () => deadlineMs - Date.now() }
-    await deliveryWorkerPass({ ...store, signal, budget }, delivery)
-  }, () => diagnostic('delivery_worker', 'unavailable'))
+    await deliveryWorkerPass(
+      { ...store, demoCredential: plan.demo ? plan.demoCredential : undefined, signal, budget },
+      delivery,
+      { evaluator: plan.evaluator, demo: plan.demo },
+    )
+  }, () => {
+    if (plan.evaluator) diagnostic('delivery_worker', 'unavailable')
+    else console.warn(JSON.stringify({ worker: 'demo_opt_out', result: 'unavailable' }))
+  })
 }
+export const startEvaluatorOptOutWorker = startOptOutWorkers
 
 function diagnostic(stage: string, result: string, httpStatus?: number, details?: object) {
   console.warn(JSON.stringify({ evaluator: stage, result, ...(httpStatus === undefined ? {} : { upstream_status: httpStatus }),

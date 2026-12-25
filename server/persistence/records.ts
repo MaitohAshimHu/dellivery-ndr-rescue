@@ -3,6 +3,7 @@ import { budgetedTransaction, checkBudget, transaction } from '../db.ts'
 import type { DatabaseBudget } from '../db.ts'
 import { policy } from './protection.ts'
 import type { Config } from './protection.ts'
+import type { DemoCredentialBinding } from './credentials.ts'
 
 export interface Tenant {
   tenant: string
@@ -18,6 +19,9 @@ export interface Store {
   transactionClient?: PoolClient
   signal?: AbortSignal
   budget?: DatabaseBudget
+  demoCredential?: DemoCredentialBinding | null
+  // Optional pre-dispatch browser-session recheck (never applied to post-dispatch reconciliation/receipts or opt_out).
+  authorizePreDispatch?: (client: PoolClient) => Promise<boolean>
 }
 export type Actor = 'assistant' | 'human' | 'customer' | 'system'
 export interface Conversation extends Ref {
@@ -112,11 +116,13 @@ export async function locked<T>(
   store: Store,
   ref: Ref,
   work: (client: PoolClient, row: Conversation) => Promise<T>,
+  beforeRowLock?: (client: PoolClient) => Promise<void>,
 ) {
   async function run(client: PoolClient) {
     checkBudget(store.budget)
     store.signal?.throwIfAborted()
     await lockTenant(client, ref)
+    if (beforeRowLock) await beforeRowLock(client)
     const row = await readConversation(client, ref, true)
     if (!row) throw Error('Conversation unavailable')
     store.signal?.throwIfAborted()

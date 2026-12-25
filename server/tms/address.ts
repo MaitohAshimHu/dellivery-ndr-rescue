@@ -38,8 +38,13 @@ const pendingStatuses = new Set(['pending', 'queued', 'in_progress', 'processing
 const positiveAddressStatuses = new Set([
   'ok', 'success', 'succeeded', 'applied', 'updated', 'confirmed', 'address_updated',
 ])
-const negativePinStatuses = new Set([...negativeStatuses, ...pendingStatuses])
-const unserviceableStatuses = new Set(['unserviceable', 'un_serviceable', 'not_serviceable', 'non_serviceable', 'nonserviceable'])
+const unserviceableStatuses = new Set([
+  'unserviceable', 'un_serviceable', 'not_serviceable', 'notserviceable',
+  'non_serviceable', 'nonserviceable', 'pin_unserviceable', 'pin_not_serviceable',
+])
+const negativePinStatuses = new Set([
+  ...negativeStatuses, ...pendingStatuses, 'not_ok', 'unavailable', 'service_unavailable',
+])
 const incompatibleAddressPostStatuses = new Set([
   'rto_confirmed', 'rto_cancelled', 'rto_canceled', 'rto_failed', 'rto_rejected', 'rto_completed', 'rto_initiated', 'rto_pending',
   'return_confirmed', 'return_cancelled', 'return_canceled', 'return_failed', 'return_rejected', 'return_completed',
@@ -95,18 +100,30 @@ export function addressStatusCategory(value: unknown): AddressStatusCategory {
   return 'unrecognized'
 }
 
-function hasPinConflict(body: object, serviceable: boolean) {
-  if (own(body, 'pending') === true) return true
-  if (['ok', 'success', 'accepted', 'updated'].some(field => own(body, field) === false)) return true
-  if (['error', 'errors'].some(field => hasErrorValue(own(body, field)))) return true
-  return ['status', 'outcome'].some(field => {
-    const parts = splitConflictTokenParts(own(body, field))
-    const status = parts ? parts.join('_') : sandboxEnum(own(body, field))?.replace(/[\s_]+/gu, '_')
-    if (!status) return false
-    if (negativePinStatuses.has(status)) return true
-    // A successful lookup can still report an unserviceable destination.
-    return serviceable ? unserviceableStatuses.has(status) : status === 'serviceable'
-  })
+function hasPinConflict(body: object, candidate: string, serviceable: boolean) {
+  for (const { path, row } of collectEnvelopeRows(body)) {
+    if (path !== 'root') {
+      if (Object.hasOwn(row, 'pincode') && own(row, 'pincode') !== candidate) return true
+      if (Object.hasOwn(row, 'serviceable') && own(row, 'serviceable') !== serviceable) return true
+    }
+    const pending = own(row, 'pending')
+    if (pending !== undefined && pending !== false) return true
+    if (['ok', 'success', 'accepted', 'updated'].some(field =>
+      Object.hasOwn(row, field) && own(row, field) !== true)) return true
+    if (['error', 'errors'].some(field => hasErrorValue(own(row, field)))) return true
+    if (['status', 'outcome'].some(field => {
+      if (!Object.hasOwn(row, field)) return false
+      const raw = own(row, field)
+      if (typeof raw !== 'string') return true
+      const parts = splitConflictTokenParts(raw)
+      const status = parts ? parts.join('_') : sandboxEnum(raw)?.replace(/[\s_]+/gu, '_')
+      if (!status) return true
+      if (negativePinStatuses.has(status)) return true
+      // A successful lookup can still report an unserviceable destination.
+      return serviceable ? unserviceableStatuses.has(status) : status === 'serviceable'
+    })) return true
+  }
+  return false
 }
 
 function hasIncompatibleAddressPostStatus(rows: EnvelopeRow[]): boolean {
@@ -339,7 +356,7 @@ function inspectPinResponse(body: unknown, candidate: string):
     return { result: 'unavailable', reason: invalidPin ? 'invalid_pincode' : 'invalid_serviceability' }
   }
   if (parsed.data.pincode !== candidate) return { result: 'unavailable', reason: 'pincode_mismatch' }
-  if (hasPinConflict(body, parsed.data.serviceable)) return { result: 'unavailable', reason: 'conflicting_response' }
+  if (hasPinConflict(body, candidate, parsed.data.serviceable)) return { result: 'unavailable', reason: 'conflicting_response' }
   return { result: parsed.data.serviceable ? 'serviceable' : 'unserviceable' }
 }
 

@@ -198,6 +198,11 @@ function hasSuppressionAliasValue(rows: EnvelopeRow[], target: boolean): boolean
   return rows.some(({ row }) => optOutAliasFields.some(field => ownField(row, field) === target))
 }
 
+function hasInvalidSuppressionAlias(rows: EnvelopeRow[]): boolean {
+  return rows.some(({ row }) => optOutAliasFields.some(field =>
+    Object.hasOwn(row, field) && typeof ownField(row, field) !== 'boolean'))
+}
+
 function singleTimeline(rows: EnvelopeRow[]): unknown[] | null {
   let found: unknown = undefined
   let count = 0
@@ -370,6 +375,17 @@ const optOutChannelTargetParts = new Set([
   'communication', 'communications', 'notification', 'notifications',
 ])
 const optOutResumptionParts = new Set(['resume', 'resumed', 'resuming', 'resumption'])
+const optOutChannelResumptionParts = new Set([
+  ...optOutResumptionParts,
+  'restart', 'restarted', 'restarting', 'enable', 'enabled', 'unblock', 'unblocked',
+])
+const optOutSuppressionTargetParts = new Set([
+  'suppression', 'suppress', 'suppressed', 'optout', 'dnc', 'dnd', 'unsubscribe', 'unsubscribed',
+])
+const optOutSuppressionRemovalParts = new Set([
+  'remove', 'removed', 'removal', 'clear', 'cleared', 'delete', 'deleted', 'deletion',
+  'lift', 'lifted', 'disable', 'disabled', 'unset', 'expire', 'expired', 'inactive', 'off',
+])
 const optOutUndoTargetParts = new Set([
   'suppressed', 'suppress', 'suppression', 'dnc', 'dnd', 'opted', 'opt', 'optout', 'applied', 'confirmed',
 ])
@@ -393,8 +409,25 @@ function hasOptOutEventConflict(raw: unknown): boolean {
     if (optOutSubscribeParts.has(curr) && prev !== 'un' && prev !== 'non') return true
     if (prev === 're' && optOutReactivateParts.has(curr)) return true
     if (prev !== undefined && (
-      (optOutChannelTargetParts.has(prev) && optOutResumptionParts.has(curr)) ||
-      (optOutResumptionParts.has(prev) && optOutChannelTargetParts.has(curr))
+      (optOutChannelTargetParts.has(prev) && optOutChannelResumptionParts.has(curr)) ||
+      (optOutChannelResumptionParts.has(prev) && optOutChannelTargetParts.has(curr))
+    )) return true
+    if (prev !== undefined && (
+      (optOutSuppressionTargetParts.has(prev) && optOutSuppressionRemovalParts.has(curr)) ||
+      (optOutSuppressionRemovalParts.has(prev) && optOutSuppressionTargetParts.has(curr))
+    )) return true
+    const prev2 = parts[i - 2]
+    const prev3 = parts[i - 3]
+    const isOptOutPair = (first?: string, second?: string) => (first === 'opt' || first === 'opted') && second === 'out'
+    if (prev2 !== undefined && prev !== undefined && (
+      (isOptOutPair(prev2, prev) && optOutSuppressionRemovalParts.has(curr)) ||
+      (optOutSuppressionRemovalParts.has(prev2) && isOptOutPair(prev, curr))
+    )) return true
+    const isDoNotTargetTriple = (first?: string, second?: string, third?: string) =>
+      first === 'do' && second === 'not' && (third === 'contact' || third === 'disturb')
+    if (prev3 !== undefined && prev2 !== undefined && prev !== undefined && (
+      (isDoNotTargetTriple(prev3, prev2, prev) && optOutSuppressionRemovalParts.has(curr)) ||
+      (optOutSuppressionRemovalParts.has(prev3) && isDoNotTargetTriple(prev2, prev, curr))
     )) return true
     if ((prev === 'un' || prev === 'de') && optOutUndoTargetParts.has(curr)) return true
     if ((prev === 'not' || prev === 'non' || prev === 'no') && optOutNegatedTargetParts.has(curr)) return true
@@ -410,7 +443,8 @@ function validateOptOutNewEntries(entries: unknown[], wire: ReattemptWire): 'mat
     if (hasInvalidReturnBoolean(entryRows) || hasAnyReturnBooleanTrue(entryRows) || !returnStatusesInert(entryRows)) return null
     if (matchEnvelopeAwb(entryRows, wire.awb) === false) return null
     const entryOptedOut = strictOptedOutValue(entryRows)
-    if (entryOptedOut === false || entryOptedOut === null || hasSuppressionAliasValue(entryRows, false)) return null
+    if (entryOptedOut === false || entryOptedOut === null || hasInvalidSuppressionAlias(entryRows) ||
+      hasSuppressionAliasValue(entryRows, false)) return null
     let seenDiscriminator = false
     for (const { row } of entryRows) {
       const values = entryDiscriminatorValues(row)
@@ -597,7 +631,7 @@ function checkDeliveryBaseline(kind: DeliveryAction, body: unknown, awb: string)
     if (singleTimeline(rows) === null) return 'ineligible'
     return 'eligible'
   }
-  if (hasAnyReturnBooleanTrue(rows)) return 'ineligible'
+  if (hasAnyReturnBooleanTrue(rows) || hasInvalidSuppressionAlias(rows)) return 'ineligible'
   const optedOut = strictOptedOutValue(rows)
   if (optedOut === true) {
     if (!statusesAllowed(rows, optOutAlreadyAppliedStatuses) || hasSuppressionAliasValue(rows, false)) return 'ineligible'
@@ -681,6 +715,7 @@ export const sandboxDeliveryEvidence: DeliveryEvidence = {
     if (hasAnyReturnBooleanTrue(receiptRows) || hasAnyReturnBooleanTrue(afterRows)) return null
     if (!statusesAllowed(receiptRows, optOutAfterStatuses) || !statusesAllowed(afterRows, optOutAfterStatuses)) return null
     if (strictOptedOutValue(receiptRows) !== true || strictOptedOutValue(afterRows) !== true) return null
+    if (hasInvalidSuppressionAlias(receiptRows) || hasInvalidSuppressionAlias(afterRows)) return null
     if (hasSuppressionAliasValue(receiptRows, false) || hasSuppressionAliasValue(afterRows, false)) return null
     const timelines = comparableTimelines(beforeRows, afterRows)
     if (!timelines) return null
@@ -734,8 +769,12 @@ export function inspectOptOutState(body: unknown, awb: string, idempotencyKey?: 
     if (matchEnvelopeAwb(entryRows, awb) === false) return true
     if (idempotencyKey && envelopeKeyStatus(entryRows, idempotencyKey, true) === 'mismatch') return true
     const entryOptedOut = strictOptedOutValue(entryRows)
-    if (entryOptedOut === null) return true
-    if (optedOut === true && (entryOptedOut === false || hasSuppressionAliasValue(entryRows, false))) return true
+    const entryHasTrue = entryOptedOut === true || hasSuppressionAliasValue(entryRows, true)
+    const entryHasFalse = entryOptedOut === false || hasSuppressionAliasValue(entryRows, false)
+    if (entryOptedOut === null || hasInvalidSuppressionAlias(entryRows)) return true
+    if (entryHasTrue && entryHasFalse) return true
+    if (optedOut === true && entryHasFalse) return true
+    if (optedOut === false && entryHasTrue) return true
     return false
   })
 
@@ -744,6 +783,7 @@ export function inspectOptOutState(body: unknown, awb: string, idempotencyKey?: 
     timelineState === 'invalid_or_ambiguous' ||
     timelineConflict ||
     optedOut === null ||
+    hasInvalidSuppressionAlias(rows) ||
     hasOutcomeConflict(rows) ||
     hasInvalidReturnBoolean(rows) ||
     hasAnyReturnBooleanTrue(rows) ||
