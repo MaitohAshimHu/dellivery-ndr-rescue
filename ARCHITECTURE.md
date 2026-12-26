@@ -1,6 +1,6 @@
 # Dellivery NDR Rescue architecture
 
-**Phase 04 · 26 December 2026** · [Setup and verification](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md)
+**26 December 2026** · [Setup and verification](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md) · [Acceptance](docs/verification.md)
 
 The first design question came from the TMS team. If the courier system accepts a booking and the response goes missing, what should a second confirmation do? The service saves the exact request before dispatch, checks the shipment for evidence and keeps uncertain outcomes available for review. This lets the desk distinguish a request that never left the application from one that may already have reached the courier.
 
@@ -33,7 +33,7 @@ flowchart TD
   R <--> T["Sandbox TMS"]
 ```
 
-The landing page links to customer chat at `/chat`, operator sign-in at `/ops/login` and a standalone scheduling preview at `/preview`. The desk supports `/ops`, `/ops#overview` and conversation links at `/ops/conversations/:uuid`. Browser sessions are restricted to demo data. Evaluator credentials establish a separate scope. See [authentication boundaries](docs/SECURITY.md#browser-authentication--phase-04).
+The landing page links to customer chat at `/chat`, operator sign-in at `/ops/login` and a standalone scheduling preview at `/preview`. The desk supports `/ops`, `/ops#overview` and conversation links at `/ops/conversations/:uuid`. Browser sessions are restricted to demo data. Evaluator credentials establish a separate scope. See [authentication boundaries](docs/SECURITY.md#browser-authentication).
 
 ## Implemented evaluator lifecycle
 
@@ -192,11 +192,7 @@ The workspace polls PostgreSQL-backed reads every three seconds while active and
 
 Overview fetches `GET /api/ops/metrics` separately at sign-in and every 60 seconds while visible. One aggregate statement counts distinct demo NDR cases as of the query time. The rescue rate uses contacted rescues over contacted cases. Confirmed RTO takes precedence. The median includes only valid attempt-to-resolution intervals. The console validates both rates and the sample size, marks the last valid snapshot stale on transient failure and clears session data on expiry. See [metric definitions and exclusions](docs/ops-metrics.md).
 
-A customer exchanges a short-lived grant for a fixed conversation reference. Exchange locks the demo tenant, rechecks the conversation, consumes the grant, and inserts the session in one transaction. The cookie names, digest domains and PostgreSQL tables for the two browser roles are independent. Evaluator routes keep their own authentication and deadlines.
-
-The customer STOP endpoint rechecks the session after acquiring the tenant lock and holds the session row through the shared suppression transaction. An otherwise valid customer session can record STOP after closure or human takeover. Active customer session lookup requires an open, unsuppressed conversation. Both `POST /api/customer/stop` and `POST /api/customer/messages` delegate through `server/customer-turn.ts` to the shared `conversationService.turn()` without Gemini inference. With `DEMO_CHAT_ENABLED=false` (default), `POST /api/customer/messages` preserves the Commit 18/19A contract (`204` on human-owned inbound, `409 human_ownership_required` on bot-owned turns). With `DEMO_CHAT_ENABLED=true`, `POST /api/customer/messages` executes deterministic bot turns and returns `200 { messages }` (mapping `rate_limit` → `429` with `Retry-After`, `timeout` → `504`, `provider` → `502`, `unavailable` → `503`), while `POST /api/customer/stop` remains `204`. When `DEMO_CHAT_ENABLED=true` and `DEMO_TMS_ENABLED=false`, deterministic replies and reattempt proposals work with zero provider calls and zero actions; confirmation and address/prepaid/RTO mutation paths return honest unavailable messages. Demo credential resolution (`server/persistence/credentials.ts`) binds strictly to the server-configured `TMS_DEMO_TENANT_ID` and matching `TMS_API_KEY` fingerprint (never substituting for evaluator credentials and never reading browser-supplied keys), verified independently at address identity lookup, confirmation (`confirmProposal()`), action claiming (non-`opt_out`), dispatch (`authorizeDispatch()`, `authorizeImmediateReattemptRetry()`, `prepareDeliveryDispatch()`), and recovery (`listReattemptRecovery()`). Pre-dispatch session rechecks (`authorizePreDispatch`) block session revocation occurring during lock waits, PIN lookups, or baseline reads before marking dispatch, without blocking committed `opt_out` execution or post-dispatch reconciliation/receipts.
-
-`GET /api/customer/messages` resolves the customer session, suppression, current state and bounded visible page in one PostgreSQL statement snapshot. It serves retained transcript entries to still-authorized sessions after ordinary closure, including verified receipts already saved by settlement. Only customer, assistant and human messages enter the page. The existing sequence indexes support forward and backward keyset scans, and ownership changes (including `waiting` unassigned handoff vs `human` assigned support, without exposing operator identities) appear even when a poll returns an empty page. The conversation UUID acts as a consistency header for bound history, send and STOP requests. Bound ordinary sends require an open conversation and use the existing locked turn and pre-dispatch checks. See the [customer API and local synthetic access guide](docs/customer-api.md).
+The [customer API](docs/customer-api.md) documents grant exchange, session binding, transcript pagination and sign-out. The [security guide](docs/SECURITY.md#browser-authentication) covers revocation and cross-tab changes.
 
 ### STOP and background work
 
@@ -288,4 +284,4 @@ The probe scripts describe the provider’s behavior. Runtime authorization and 
 
 ## Remaining deployment work
 
-Remaining work includes fresh sandbox checks, external notification transport, the 300-conversation evaluation, cost reporting, brand configuration and [release checks](docs/phases/06-release.md). Hosted acceptance requires HTTPS, proxy log redaction, scheduled retention and validated backups. Provider evidence still leaves gaps around payment settlement, physical return and refund, named opt-out events, independent re-attempt date/slot/key read-back and key retention. Measuring actual recovery requires delivery outcomes.
+Remaining work includes fresh sandbox checks, external notification transport, the 300-conversation evaluation, cost reporting, brand configuration and [release checks](docs/verification.md#pending-evaluation-and-release-checks). Hosted acceptance requires HTTPS, proxy log redaction, scheduled retention and validated backups. Provider evidence still leaves gaps around payment settlement, physical return and refund, named opt-out events, independent re-attempt date/slot/key read-back and key retention. Measuring actual recovery requires delivery outcomes.

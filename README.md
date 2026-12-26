@@ -2,7 +2,7 @@
 
 After a failed delivery, the operations desk has a short window to learn what the customer wants before a shipment starts its return. Dellivery NDR Rescue turns a non-delivery report (NDR) into a multilingual web conversation, checks the customer’s choice and records the confirmed instruction in the transport management system (TMS).
 
-**Core development through Phase 04 is complete and locally verified.** Combined Commit 22A and 22B received independent local acceptance. The [Phase 04 evidence](docs/phases/04-operations.md) covers the web interfaces, durable reminders, human takeover, operational metrics and restart recovery.
+**Core development through Phase 04 is complete and locally verified.** The [local acceptance baseline](docs/verification.md#local-acceptance-baseline) covers the web interfaces, durable reminders, human takeover, operational metrics and restart recovery.
 
 [Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Limitations](#known-limitations) · [AI usage](#ai-usage-log)
 
@@ -46,6 +46,8 @@ Operators can search and filter queues, inspect shipment history and action evid
 
 ## Run locally
 
+The loopback addresses below work only on the machine running the corresponding server.
+
 Run commands from the public repository root (the directory containing `package.json`, called `repo/` in the surrounding workspace). Use Node.js 24 and npm. Start with a clean checkout and no provider settings. Several npm scripts load a local `.env` if present.
 
 ### Preview without a database
@@ -57,7 +59,7 @@ npm run smoke
 npm run dev
 ```
 
-Open [the landing page](http://127.0.0.1:5173/) or [the scheduling preview](http://127.0.0.1:5173/preview). Vite proxies API requests to port 3000 by default. `GET /api/health` always reports preview mode. Stop the dev server before reusing its ports.
+Open the landing page at `http://127.0.0.1:5173/` or the scheduling preview at `http://127.0.0.1:5173/preview`. Vite proxies API requests to port 3000 by default. `GET /api/health` always reports preview mode. Stop the dev server before reusing its ports.
 
 ### Demonstrate both browser roles
 
@@ -69,8 +71,8 @@ node scripts/browser-auth-admin.ts provision demo-ops-local demo.operator
 
 Enter a unique 16–128 character password at the hidden prompts. Use two windows on the same local origin.
 
-1. Open [operator sign-in](http://127.0.0.1:3100/ops/login), inspect **Overview**, then open **Unassigned handoffs**.
-2. Request case `005` in the terminal. Enter its code at [customer chat](http://127.0.0.1:3100/chat) within five minutes. Keep codes out of URLs, screenshots and logs.
+1. Open operator sign-in at `http://127.0.0.1:3100/ops/login`, inspect **Overview**, then open **Unassigned handoffs**.
+2. Request case `005` in the terminal. Enter its code in customer chat at `http://127.0.0.1:3100/chat` within five minutes. Keep codes out of URLs, screenshots and logs.
 3. Take over the conversation and reply from the desk. Observe the ownership change and reply in chat. Use case `001` for a bot-led conversation. The synthetic setup keeps remote writes off.
 
 ### Set up browser authentication
@@ -142,13 +144,13 @@ Inspect uncertain opt-outs with `npm run --silent tms:optout-inspect` for the te
 
 Independent local acceptance on Node 24.24.0 and disposable PostgreSQL 17 passed 1,210 unit tests across 25 files, strict TypeScript, production build, smoke, database integration, both browser suites, restart verification and 19 independent Chromium assertions.
 
-The [25 December sandbox checks](docs/phases/03-agent.md) exercised five actions and two-way tenant isolation before later hardening. Fresh live verification remains open. See [Phase 04](docs/phases/04-operations.md) for final local evidence and earlier environment limitations.
+The [25 December sandbox checks](docs/verification.md#historical-sandbox-evidence) exercised five actions and two-way tenant isolation before later hardening. Fresh live verification remains open. See [verification and acceptance](docs/verification.md) for local evidence, T1–T14 and pending checks.
 
 ## Documentation
 
 - [Architecture and recovery](ARCHITECTURE.md) · [Operator tools](ARCHITECTURE.md#operator-tools) · [Engineering decisions](docs/DECISIONS.md)
 - [Customer API](docs/customer-api.md) · [Operations metrics](docs/ops-metrics.md) · [Security and isolation](docs/SECURITY.md)
-- [Build plan and acceptance tests](docs/PLAN.md) · [Evaluation](docs/phases/05-evaluation.md) · [Release checklist](docs/phases/06-release.md)
+- [Pilot discovery](docs/discovery.md) · [Acceptance tests (T1–T14)](docs/verification.md#acceptance-test-matrix) · [Evaluation and release checks](docs/verification.md#pending-evaluation-and-release-checks)
 
 ## Known limitations
 
@@ -159,7 +161,7 @@ The [25 December sandbox checks](docs/phases/03-agent.md) exercised five actions
 
 ## AI Usage Log
 
-Development assistance by calendar day in India Standard Time (IST).
+Primary tools by day in India Standard Time (IST).
 
 | Date | Primary AI tools | Contribution |
 | --- | --- | --- |

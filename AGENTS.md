@@ -1,30 +1,26 @@
-# Working agreement
+# Repository guidelines
 
-Use the same project rules with any coding assistant. Start with this file, README.md, docs/PLAN.md and the active phase only. Read relevant parts of ARCHITECTURE.md, docs/DECISIONS.md and docs/SECURITY.md as needed.
+Start with this file, [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/verification.md](docs/verification.md). Consult [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/SECURITY.md](docs/SECURITY.md) as needed.
 
-## Resume
+## Engineering rules
 
-- Use a handoff supplied by the operator. Read or edit an external handoff file only when the operator or launcher explicitly provides it. A standalone clone needs only Git, test results and the public phase checklists.
-- Run `git status --short --branch`, inspect staged and unstaged changes and the latest commits if any. Check the implementation against the handoff. Preserve local changes and flag disagreements.
-- Name the next unchecked outcome, its relevant files and a small failing test. In review mode, give findings only. When asked to implement, keep one outcome in scope.
+- Keep TypeScript strict and prefer small functions. Do not add frameworks for a single task.
+- Preserve the evaluator routes and keys exactly. UI and evaluator routes must share one conversation service.
+- Validate proposals in code, confirm business actions explicitly and persist one immutable action before retries.
+- STOP suppresses further outreach immediately, including during human ownership.
+- Never silently substitute a date or announce a successful booking without provider confirmation. Uncertain writes belong in the operations review queue.
 
-## Work
+## Safety and privacy
 
-- Explain the state transition, external effects and failure handling. Keep TypeScript strict and prefer small functions. Do not add frameworks for a single task.
-- Use synthetic fixtures. Never read .env, private pilot records, chat logs or credentials into a model. Never expose a key in a URL, error, browser bundle, screenshot or log. Skip real TMS calls, external posting and Git pushes unless explicitly requested.
-- Preserve the evaluator routes and keys exactly. UI and eval must use one conversation service. Validate proposals in code, confirm business actions and persist one immutable action before retries. STOP suppresses further outreach immediately.
-- Never silently substitute a date or announce a successful booking without confirmation from the transport system. Uncertain writes belong in the ops queue for reconciliation.
+- Use synthetic fixtures only. Never read `.env`, private datasets, chat logs or credentials into a model.
+- Never expose a key in a URL, error, browser bundle, screenshot or log.
+- Do not make real TMS calls, external posts or Git pushes unless explicitly requested.
 
-## Documentation
+## Documentation and verification
 
-- Keep public documentation aligned with actual implementation and verified evidence. Update relevant docs whenever behavior changes.
-- Separate planned, implemented, locally tested, sandbox-verified and hosted functionality. Distinguish automated/synthetic tests from operator-run live checks.
-- Keep AI usage disclosures factual and concise. Clearly distinguish development assistance from runtime AI functionality.
-- Maintain one concise README AI usage entry per calendar day in `Asia/Kolkata` (IST), approximately 15–20 words describing the contribution. Keep detailed implementation and verification history in the relevant phase documentation.
-- Never include raw pilot records, credentials, customer PII or internal handoff content in public docs. Use synthetic examples and aggregate evidence only.
-- Do not make unsupported claims about historical data handling, authorship, regulatory compliance or unmeasured accuracy.
-- Preserve the two-page limit on `docs/discovery.md`.
-
-## Finish
-
-Run the focused tests, then `npm run check` and `npm run smoke` when appropriate. Give actual results and untested limits. Update the phase checklist with evidence, README feature status and AI log when affected. Log material changes of approach in docs/DECISIONS.md. Update the supplied private handoff if write access was granted. Otherwise return a short replacement handoff in chat. Never create a second status file in the repo. Leave the commit decision to the operator unless instructed.
+- Keep public docs aligned with actual implementation and verified evidence. Clearly distinguish local, synthetic, sandbox-verified and hosted behavior.
+- Maintain one concise AI Usage Log entry per IST calendar day in [README.md](README.md#ai-usage-log), keeping development assistance separate from runtime Gemini usage.
+- Preserve the two-page limit on [docs/discovery.md](docs/discovery.md). Log material changes of approach in [docs/DECISIONS.md](docs/DECISIONS.md).
+- Never include credentials, raw records, customer PII or internal notes in public documentation.
+- Run focused tests, then `npm run check` and `npm run smoke` when appropriate. Report actual results and untested limits.
+- Leave commit decisions to the operator unless instructed.
