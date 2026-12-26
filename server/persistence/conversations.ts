@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg'
 import { isStop } from '../conversation-intent.ts'
 import type { TmsClient } from '../tms/client.ts'
 import { isValidApiKey, isValidAwb } from '../tms/request-values.ts'
+import { reviewerTenant } from './demo-binding.ts'
 import type { Config } from './protection.ts'
 import {
   append,
@@ -144,7 +145,7 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         input.scope === 'demo'
           ? input.tenant
           : evaluatorTenant(config, apiKey)
-      if (!tenant.trim() || tenant !== tenant.trim() || tenant === apiKey) return null
+      if (tenant === reviewerTenant || !tenant.trim() || tenant !== tenant.trim() || tenant === apiKey) return null
       store.signal?.throwIfAborted()
       const result = await tms.lookupNdr({ apiKey, awb, identity: { tenant, config } })
       if (result.kind !== 'found' || result.ndr.awb !== awb || result.ndr.status.toLowerCase() !== 'open')

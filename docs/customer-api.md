@@ -134,6 +134,89 @@ The seeder reports 32 synthetic cases on a fresh database. Case `001` is an open
 
 Open `http://127.0.0.1:3100/chat` (or `http://127.0.0.1:5173/chat` under `npm run dev` with `BROWSER_AUTH_ORIGIN=http://127.0.0.1:5173`). Use a private local editor to read the designated file and paste its single line into the customer access code form within five minutes. The input clears immediately upon submit; delete the file after exchange. Keep the value out of URLs, terminal transcripts, browser storage and diagnostic reports. Enter the case number again if the grant is lost or expires. Enter a blank line or press Ctrl-C to stop the server and delete this disposable cluster and the grant files. Production delivery still requires verified recipients and a trusted private delivery channel.
 
+## Hosted synthetic reviewer access
+
+Use this procedure only for a supervised synthetic demonstration. The [local scripts](#local-synthetic-access) remain restricted to disposable databases. The reviewer account never selects imported sandbox or evaluator shipments. A grant gives access to a web chat only. There is no external delivery channel, provider lookup, booking, payment, return or real customer contact.
+
+### Prepare the desk
+
+Use a reviewed application image containing `scripts/hosted-reviewer.ts` and `scripts/hosted-reviewer-store.ts`, with migrations through `014`. Check [database permissions](SECURITY.md#reviewer-database-preflight) first. The service name `app`, SSH alias `review-host` and directory `/path/to/compose-project` below are placeholders for your approved deployment. Run administration from the application working directory as the container's normal non-root user.
+
+| Setting | Requirement |
+| --- | --- |
+| `HOSTED_REVIEWER_ADMIN_ENABLED` | Unset by default. Set to `true` only for the CLI process. Each operation also requires `--allow-hosted-reviewer`. |
+| `DATABASE_URL`, `PG_CA_FILE` | Use the application's verified TLS database connection. The CA file must be readable if configured. Otherwise the system trust chain must validate the certificate. Plain local connections are refused. |
+| `IDENTITY_HMAC_KEY`, `DATA_ENCRYPTION_KEY` | Use the same stable, independent 32-byte keys in padded Base64 as the application. Never put their values in commands. |
+| `BROWSER_AUTH_ORIGIN` | One exact HTTPS origin without a trailing slash. Leave `BROWSER_AUTH_ALLOW_LOOPBACK_HTTP` off. |
+| `DEMO_CHAT_ENABLED` | Defaults off. The running browser service needs `true` for deterministic bot turns. Human-owned chat and STOP remain available independently. |
+| `TMS_DEMO_TENANT_ID`, `TMS_API_KEY` | Unneeded for reviewers. Never configure the reserved name as the TMS tenant. Keep any imported tenant's own settings separate. |
+| `DEMO_TMS_ENABLED`, `DEMO_AUTOMATION_ENABLED`, `TMS_POLL_ENABLED`, `EVAL_ENABLED`, `GEMINI_ENABLED` | Default off. No changes are needed for this demonstration. Keep local-only seed and synthetic automation options off. |
+
+From the authorized host's Compose project, run the following once. Confirm `enabled` before provisioning. Use the two hidden prompts for a unique 16–128 character password. Keep the operator account with the demonstrator.
+
+```bash
+docker compose exec -T -e HOSTED_REVIEWER_ADMIN_ENABLED=true app node scripts/hosted-reviewer.ts seed --allow-hosted-reviewer
+docker compose exec -T -e HOSTED_REVIEWER_ADMIN_ENABLED=true app node scripts/hosted-reviewer.ts status --allow-hosted-reviewer
+docker compose exec app node scripts/browser-auth-admin.ts provision demo-reviewer-synthetic reviewer.operator
+```
+
+Seed creates the tenant, eight synthetic NDRs, encrypted openings and timeline events in one transaction. Retrying validates the existing set without changing messages, ownership, closure or STOP. If a command is interrupted, check status and retry seed only on the intended database. If provisioning alone failed, verify the account name and retry provisioning only. An existing incomplete or conflicting set is refused. Stop and have the owner verify the target, key continuity and provenance. Never fix a conflict by rebinding, resetting, deleting or importing into this tenant.
+
+| Case | Exercise |
+| --- | --- |
+| `001`–`004` | Scheduling in English, Hinglish, Hindi and Tamil respectively |
+| `005` | Waiting for an operator to take over |
+| `006` | STOP and permanent local suppression |
+| `007` | Address correction request with changes unavailable |
+| `008` | COD and prepaid discussion without a payment link |
+
+### Transfer one code privately
+
+Assign each case to one verified reviewer for the demonstration. Keep the assignment outside the application. Never recycle a used case. Only an unassigned, untouched original opening with no active grant or session is eligible. Granting does not require a restart. An unredeemed lost grant expires after five minutes. Retry only for the same person if the conversation is still untouched. A customer session lasts up to two hours.
+
+Use the following **on the trusted local workstation** with Bash, an authenticated SSH alias and a previously verified host key. Use an unrecorded channel, disable tracing, clipboard history and screen sharing, and exclude request bodies and cookies from logs. The remote `grant` operation writes a new 0600 file under a private 0700 directory and prints only the path. SSH carries the contents directly into an exclusive local file. Replace the placeholders and choose one case before running the complete block. Never run the streaming step separately.
+
+```bash
+(
+  set +x
+  set -euo pipefail
+  umask 077
+  local_dir=$(mktemp -d /tmp/reviewer-transfer-XXXXXX)
+  trap 'rm -f -- "$local_dir/grant"; rmdir -- "$local_dir"' EXIT
+  set -C
+  ssh -T -o StrictHostKeyChecking=yes review-host 'bash -se' > "$local_dir/grant" <<'REMOTE'
+set +x
+set -euo pipefail
+cd /path/to/compose-project
+path=$(docker compose exec -T -e HOSTED_REVIEWER_ADMIN_ENABLED=true app node scripts/hosted-reviewer.ts grant --allow-hosted-reviewer --case=001 </dev/null)
+[[ $path =~ ^/tmp/ndr-reviewer-[a-zA-Z0-9]{6}/grant$ ]]
+cleanup() {
+  docker compose exec -T app rm -f -- "$path" </dev/null
+  docker compose exec -T app rmdir -- "${path%/grant}" </dev/null
+}
+trap cleanup EXIT
+docker compose exec -T app cat -- "$path" </dev/null
+REMOTE
+  [[ $(wc -c < "$local_dir/grant") -eq 44 ]]
+  LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{43}$' "$local_dir/grant"
+  printf 'Private local file %s\n' "$local_dir/grant"
+  read -r -p 'Press Enter immediately after exchange to remove the file. ' </dev/tty
+)
+```
+
+At the verified HTTPS origin open `/chat` in a separate browser profile. Use a private local editor without backups or sync to paste the one line into the access form, then clear the clipboard, close the editor and press Enter immediately. Never send or save the value in a URL, argument, message, ticket, terminal or screenshot. Use only invented details in chat. If transfer is interrupted, verify removal of both temporary files. Remove only the specific grant file and its empty directory. If custody is uncertain, disable the desk immediately. A failed file write triggers revocation and cleanup. A crash or lost database connection can still leave an unredeemed grant until expiry.
+
+### Retire the desk
+
+After the [browser checks](verification.md#synthetic-reviewer-acceptance), retire the entire reviewer tenant and confirm `disabled`. Sign out of both roles first unless you are testing revocation of live sessions. This is permanent. There is no reset operation.
+
+```bash
+docker compose exec -T -e HOSTED_REVIEWER_ADMIN_ENABLED=true app node scripts/hosted-reviewer.ts disable --allow-hosted-reviewer
+docker compose exec -T -e HOSTED_REVIEWER_ADMIN_ENABLED=true app node scripts/hosted-reviewer.ts status --allow-hosted-reviewer
+```
+
+Repeated disable is safe. It revokes grants and both kinds of session, disables reviewer operators and the tenant, and cancels pending, leased or review jobs. It preserves conversation history and suppressions. Remove any remaining private files separately.
+
 ## Customer chat interface (`/chat`)
 
 - **Entry & access:** `/chat` is allowlisted in `shared/ops.ts` for both Vite dev and production serving; `/chat/*` subpaths return HTTP 404. Grants, conversation IDs and customer details never enter the URL or persistent browser storage (`localStorage`, `sessionStorage`, `IndexedDB`).

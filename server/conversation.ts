@@ -14,6 +14,7 @@ import { allowsReattempt, supportsOpening } from './ndr-policy.ts'
 import { addressResult, currentAddress, currentDeliveryAction, deliveryActionResult, loadReattempt, reattemptResult } from './persistence/actions.ts'
 import { conversations } from './persistence/conversations.ts'
 import { validDemoBinding } from './persistence/credentials.ts'
+import { reviewerTenant } from './persistence/demo-binding.ts'
 import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
 import { close, eligible, invalidateProposal, locked, readConversation } from './persistence/records.ts'
 import type { Conversation, Ref, Store } from './persistence/records.ts'
@@ -301,7 +302,8 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     const sessions = conversations(store.pool, store.config, { budget })
     const before = await sessions.load(ref)
     if (!before) throw new ConversationError('missing')
-    const beforeTime = interpreter && !stopMessage && !hooks?.requireHumanOwner && !store.transactionClient &&
+    const reviewer = ref.tenant === reviewerTenant
+    const beforeTime = !reviewer && interpreter && !stopMessage && !hooks?.requireHumanOwner && !store.transactionClient &&
       canAskForClarification(before) ? store.businessClock?.() ?? before.databaseTime : undefined
     const hint = beforeTime ? prepareSchedulingHint(text, beforeTime) : undefined
     // The snapshot read has committed. STOP, takeover and other turns can proceed during inference.
@@ -407,9 +409,9 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       const confirmsAppointment = input.kind === 'confirm' && (input.choice.date || input.choice.slot)
       if (updated.reasonCode === 'ADDRESS_ISSUE' && !confirmsAppointment &&
         ['address', 'unknown', 'confirm', 'ack', 'status', 'choose_language', 'invalid'].includes(input.kind))
-        return collectAddress(scoped, updated, text, input, !!address?.write)
+        return collectAddress(scoped, updated, text, input, !reviewer && !!address?.write)
       return answer(scoped, updated, text, input, language, store.businessClock?.() ?? updated.databaseTime,
-        !!client?.dispatchEnabled, !!delivery)
+        !reviewer && !!client?.dispatchEnabled, !reviewer && !!delivery)
     }, hooks?.beforeRowLock)
     if ('alreadySuppressed' in result) return output()
     const scoped = { ...store, budget, signal: budget.signal }

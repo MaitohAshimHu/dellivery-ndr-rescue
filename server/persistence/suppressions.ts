@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { policy } from './protection.ts'
+import { reviewerTenant } from './demo-binding.ts'
 import type { Config } from './protection.ts'
 import { append, close, event, locked, readConversation } from './records.ts'
 import type { Ref, Store } from './records.ts'
@@ -68,6 +69,8 @@ export async function applySuppression(client: PoolClient, config: Config, targe
         await event(client, row, 'outreach_suppressed', 'customer')
       }
     }
+    // Reviewer shipments exist only here. Local suppression is complete without a remote queue entry.
+    if (tenant === reviewerTenant) continue
     const action = randomUUID()
     const body = config.seal(
       'action',

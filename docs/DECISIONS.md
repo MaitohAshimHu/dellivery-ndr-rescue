@@ -16,6 +16,10 @@ Serviceability can change between presenting an address and confirming it. Reche
 
 The operator session selects the demo tenant. Customer grants bind to one conversation. Evaluator continuations use a separate scope and expiring credential. Sharing one auth scope would reduce provisioning work but risk mixing evaluator traffic into the operations desk. See [security controls](SECURITY.md).
 
+## Why reserve a separate reviewer tenant?
+
+The local seed and grant tools deliberately reject hosted use. Issuing access against an imported shipment would expose its history and could authorize a provider action. A CLI creates eight fixed cases atomically under a separate keyed binding. Only an untouched opening is eligible for a new code. The reserved name is excluded from ingestion, provider credentials and inference. STOP stays local. Existing session, takeover and metric rules still apply. Retirement is permanent, so the desk trades fixture reuse for isolation without adding another public authentication path.
+
 ## Why use PostgreSQL for reminders?
 
 Storing scheduled work beside conversations lets reply, STOP and takeover cancel work transactionally. Leases support restart recovery. A separate queue service would avoid polling delay but complicate atomic cancellation and deployment. Web history still cannot prove external delivery.

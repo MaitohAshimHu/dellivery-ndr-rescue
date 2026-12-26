@@ -1,6 +1,7 @@
 import type { Config } from './protection.ts'
 
 export const localSyntheticTenant = 'demo-ops-local'
+export const reviewerTenant = 'demo-reviewer-synthetic'
 const disposableDatabasePattern = /^\/rescue_(?:demo|test)(?:_[a-z0-9_]+)?$/
 
 export function validateSyntheticDatabaseUrl(raw: string | undefined, requireNumericLoopback = false): URL {

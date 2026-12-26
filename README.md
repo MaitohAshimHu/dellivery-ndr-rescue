@@ -75,6 +75,12 @@ Enter a unique 16–128 character password at the hidden prompts. Use two window
 2. Request case `005` in the terminal. Enter its code in customer chat at `http://127.0.0.1:3100/chat` within five minutes. Keep codes out of URLs, screenshots and logs.
 3. Take over the conversation and reply from the desk. Observe the ownership change and reply in chat. Use case `001` for a bot-led conversation. The synthetic setup keeps remote writes off.
 
+### Hosted synthetic reviewer access
+
+The [administrator runbook](docs/customer-api.md#hosted-synthetic-reviewer-access) covers eight isolated cases, private grant transfer, operator takeover and retirement. The CLI requires per-invocation opt-in and verified database TLS. It uses the existing browser login and customer exchange. The reviewer desk contains synthetic data only. Its cases cannot reach providers or contribute to the imported sandbox tenant’s metrics.
+
+Use the [local demo](#demonstrate-both-browser-roles) for disposable practice and the [evaluator](#verify-the-evaluator) for API verification. Imported sandbox work stays with its configured operator. External customer messaging and hosted acceptance remain unverified.
+
 ### Set up browser authentication
 
 For an existing installation, supply `DATABASE_URL`, `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` in the server environment. Use separate stable 32-byte random keys in padded Base64. Verify the database target before running `node scripts/db-init.ts` through migration `014`.
@@ -170,4 +176,4 @@ Primary tools by day in India Standard Time (IST).
 | 23 Dec 2026 | Codex, Antigravity | Assisted with quota handling, ingestion, encrypted persistence, evaluator routes, testing and review. |
 | 24 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with multilingual reattempt and address workflows, migrations, diagnostics, review and documentation. |
 | 25 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with delivery workflows, multilingual chat, operations tooling, security and acceptance testing. |
-| 26 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with reminders, escalation, operational metrics, interface refinement, documentation and independent acceptance testing. |
+| 26 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with automation, metrics, interface refinement, isolated reviewer access, documentation and local acceptance testing. |

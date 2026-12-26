@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg'
 import { extractCustomer } from './client.ts'
 import { bindTenant } from '../persistence/records.ts'
+import { reviewerTenant } from '../persistence/demo-binding.ts'
 import { applySuppression } from '../persistence/suppressions.ts'
 import type { Config } from '../persistence/protection.ts'
 import { databaseFailure } from './postgres-rate-limiter.ts'
@@ -226,6 +227,7 @@ export async function scanOpenNdrs(pool: Pool, options: ScanOptions): Promise<Su
   }
 
   try {
+    if (options.tenant === reviewerTenant) return failure('configuration', 'invalid_configuration', summary)
     if (!isValidApiKey(options.apiKey) || !options.tenant.trim() || options.tenant !== options.tenant.trim() || options.tenant === options.apiKey) return failure('configuration', 'invalid_configuration', summary)
     if (!Number.isInteger(options.maxPages) || options.maxPages < 1 || options.maxPages > pageLimit
       || (options.wait && (!Number.isInteger(waitBudget) || waitBudget < 1 || waitBudget > maxWaitBudgetMs))) {

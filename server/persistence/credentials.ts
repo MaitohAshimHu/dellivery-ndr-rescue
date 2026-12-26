@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { isValidApiKey } from '../tms/request-values.ts'
 import { recoverCredential } from './conversations.ts'
+import { reviewerTenant } from './demo-binding.ts'
 import type { Config } from './protection.ts'
 import type { Ref, Tenant } from './records.ts'
 
@@ -16,7 +17,7 @@ export type CredentialResolution =
   | { kind: 'invalid' }
 
 export function validDemoBinding(binding: DemoCredentialBinding | null | undefined): DemoCredentialBinding | null {
-  if (!binding) return null
+  if (!binding || binding.tenant === reviewerTenant) return null
   const { tenant, apiKey } = binding
   if (!tenant || !tenant.trim() || tenant !== tenant.trim() || tenant === apiKey) return null
   if (!isValidApiKey(apiKey)) return null

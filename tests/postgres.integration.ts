@@ -1,4 +1,5 @@
 import { sandboxWritebackChecks } from './sandbox-writeback.integration.ts'
+import { reviewerChecks } from './hosted-reviewer.integration.ts'
 import { deliveryActionChecks } from './delivery-actions.integration.ts'
 import { geminiChecks } from './gemini.integration.ts'
 import { conversationChecks } from './conversation.integration.ts'
@@ -142,6 +143,7 @@ async function testDatabase() {
     })
     assert.equal(fresh.status, 'complete')
     assert.equal((await pool.query("SELECT 1 FROM ndr_poll_progress WHERE tenant_id='fresh'")).rowCount, 1)
+    await reviewerChecks(pool, name => { stage = name })
     // Seed a version-1 action on the installed 006 definitions before applying 007.
     stage = 'upgrade_006'
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')

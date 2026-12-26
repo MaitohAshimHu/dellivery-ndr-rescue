@@ -21,6 +21,20 @@ Scope covered by local acceptance:
 - **Overview metrics:** [All-time demo aggregates](ops-metrics.md) with explicit denominators, sample sizes, stale-snapshot handling and session-change clearing.
 - **Responsive layout:** Browser checks covered 320–1920 px viewports. English, Hindi and Tamil transcripts remained accessible at 320 and 390 px with the handoff banner visible. Physical mobile keyboards and hosted behavior still need testing.
 
+## Synthetic reviewer acceptance
+
+**26 December 2026 · local only.** Node 24.24.0 passed 1,215 tests across 26 files, strict TypeScript, production build and smoke. Disposable PostgreSQL 17.12 integration passed, including [reviewer checks](../tests/hosted-reviewer.integration.ts), local demo and evaluator regressions. Both existing Chromium suites and all eight restart checks passed. Those browser suites exercise the existing local interfaces.
+
+The reviewer tests cover concurrent initialization and rollback, binding conflicts, exclusive grant creation, failed-write cleanup, expiry, concurrent redemption, private history, language changes, human takeover, STOP and retirement. With other tenants' remote capabilities configured, the synthetic reviewer produced zero provider calls and zero action rows. Imported control metrics and evaluator records were unchanged. A separate loopback TLS rehearsal ran all four CLI operations and the operator provisioning primitive with restricted column permissions and refused an untrusted certificate. Hosted permissions, SSH transfer, proxy settings and HTTPS behavior remain unverified.
+
+For hosted acceptance, follow the [administrator runbook](customer-api.md#hosted-synthetic-reviewer-access) with authorized synthetic participants only.
+
+1. Record imported desk counts in its own browser profile. Seed twice. Sign in at `/ops/login` as the reviewer operator in a separate profile. Expect eight synthetic cases on a fresh desk and no imported shipments. Check the imported desk excludes reviewer cases.
+2. In a separate customer profile exchange case `001` at `/chat`. Check secure HttpOnly cookies and same-origin enforcement without recording values. Switch language, request an eligible date and slot, then confirm. Expect a truthful unavailable reply and no booking. Sign out. A used case must refuse another grant.
+3. Exchange `005` before claiming it. In **Unassigned handoffs**, take over, reply from the desk and verify the customer sees the reply. Send a customer turn and check the bot stays silent. Send STOP during human ownership. Confirm further operator replies and reissue are blocked. Repeat seed and verify suppression persists.
+4. Use spare dedicated cases to check multilingual scheduling, bot-owned STOP, address and prepaid fallback. Check aggregate monitoring for zero reviewer provider requests, no provider actions and no confirmed outcomes. Compare imported queues and metrics allowing for independent activity and time windows.
+5. Leave one unused grant and active sessions for the revocation check. Disable twice, verify exchange and protected requests fail for the reviewer, and verify the imported desk still works. Delete temporary files and close the test profiles.
+
 ## Historical sandbox evidence
 
 On 25 December 2026, an operator exercised five workflows with synthetic shipments through the local evaluator against the live sandbox:
