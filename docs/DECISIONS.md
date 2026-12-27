@@ -2,7 +2,7 @@
 
 ## How do we avoid a second booking after a timeout?
 
-The TMS may have accepted the request before the connection failed. Persist the request bytes, idempotency key and dispatch state before sending. Check evidence before reporting success. Restrict replay to the one eligible reattempt path. Blind retries risk duplicate instructions; preserving uncertain cases for review costs operator time but keeps courier instructions safe.
+The TMS may have accepted the request before the connection failed. Persist the request bytes, idempotency key and dispatch state before sending. Check evidence before reporting success. On loss or timeout, use read-only recovery. The sandbox cannot prove that an unobserved booking was never applied. Preserve that uncertainty for review.
 
 ## Who can authorize a change?
 
@@ -44,7 +44,7 @@ The desk opens one document per sample UUID. Each document pins its case and the
 
 ## Why handle delivery questions locally?
 
-The NDR reason and IST delivery window already supply the facts needed for these questions. Tracking questions cannot reconcile or dispatch actions. Only explicit assistance requests can transfer a browser chat to the unassigned queue. Gemini remains limited to schema-checked scheduling hints for eligible evaluator turns and separately opted-in connected guest turns. Free text and history stay outside that boundary.
+The NDR reason and IST delivery window already supply the facts needed for these questions. Tracking questions cannot reconcile or dispatch actions. Only explicit assistance requests can transfer a browser chat to the unassigned queue. Gemini receives schema-checked scheduling hints or finite intent cues for eligible evaluator, automated customer, staff and separately opted-in connected guest turns. Free text and history stay outside that boundary.
 
 ## Why use PostgreSQL for reminders?
 
@@ -59,3 +59,11 @@ The inbox needs frequent updates. The Overview aggregates all demo cases and ref
 Count each NDR once. A confirmed reattempt or address correction is provisional. Confirmed RTO takes precedence and resolves the case without a rescue. Payment initiation provides no settlement evidence. Treating HTTP 200 responses as rescues would overstate impact; the rate uses only contacted recoveries, so its numerator can differ from total rescues. See [metric definitions](ops-metrics.md).
 
 The [architecture](../ARCHITECTURE.md) describes the implementation and recovery flows.
+
+## Why return a waiting handoff directly to the bot?
+
+Silence jobs can leave a large queue with no assigned operator. A versioned transition under the tenant, session and conversation locks lets staff restore bot handling without an intermediate takeover. It creates no new outreach, restores no superseded proposal and cannot override another operator, STOP or a pending or review state.
+
+## How do we keep the replay independent?
+
+The harness passes one turn at a time and uses a synthetic identity for each shipment. Only the scorer sees gold. The fake provider never infers confirmations from labels. This verifies language handling, confirmation gating and abstention behavior without leaking gold labels into the runtime.

@@ -12,6 +12,12 @@
 | `resolved_cases` | A qualifying confirmed recovery or RTO instruction, even if ownership changed before the receipt could be shown. |
 | `provisionally_rescued_cases` | Confirmed reattempt booking or address correction without conflicting RTO evidence. Physical delivery remains unknown. |
 | `confirmed_rto_cases` | Confirmed return instruction. It takes precedence over recovery. An RTO label alone vetoes a conflicting recovery but cannot establish resolution. |
+| `prepaid_links_sent` | Count dispatched prepaid actions with confirmed success and evidence. Links alone establish neither settlement nor rescue. |
+| `needs_review_cases` | Cases with review state or jobs, or blocked or uncertain actions. |
+| `unassigned_handoff_cases` | Active human-owned cases without an assigned operator, excluding suppression. |
+| `suppressed_cases` | Unique cases covered by shipment or linked customer suppression. |
+| `by_language`, `by_reason` | NDR preference buckets (unknowns count as missing) and supported reasons plus OTHER. Each reason has total, contacted, resolved and rescued counts. |
+| `estimated_cost_per_rescue_inr` | `ESTIMATED_COST_PER_CONTACT_INR` × contacted cases / provisional rescues, rounded to paise. Set a blended per-contact allowance for messaging, inference and allocated hosting. Invalid or unset cost and zero rescues yield null. Process-wide Gemini token totals span tenants and are excluded. |
 | `provisional_rescue_rate` | Rescued **and** contacted cases divided by all contacted cases. |
 | `median_resolution` | Continuous median of elapsed `seconds` from failed attempt (`attempted_at`) to first qualifying action completion (`completed_at`) for the selected outcome. Use absolute instants across time zones. Omit missing, nonfinite, negative or future intervals from `sample_size`. Empty samples return null seconds. |
 | `pending_cases` | Unresolved, identified, open NDRs in the [five supported reasons](../server/ndr-policy.ts) with no conversation yet or an active, unrevoked conversation. Exclude customer and NDR suppressions under `delivery-chat`. Includes bot, human, review and silence handoff work. |
@@ -21,7 +27,7 @@ Both rates expose `numerator`, `denominator` and `percentage` (0–100, rounded 
 
 **Confirmation evidence.** Require a dispatched `succeeded` action with `outcome_code='confirmed'`. Reattempts use `payload_version=1` and [reconciliation](../server/persistence/actions.ts), which can leave `evidence_source` null. Address updates require `address_wire` and RTO requires `delivery_wire`, each with `keyed_receipt`, `keyed_readback` or `sync_corroborated` evidence. Ignore legacy unverified actions, proposals, failures, uncertain or blocked writes, reminders, handoffs and opt-outs. Prepaid success records link initiation and `payment_pending`. No settlement evidence exists.
 
-**Console integration.** Fetch after sign-in, then roughly every 60 seconds while visible, separately from conversation polling. Validate before display. Reject query parameters with 400. On 401 clear the desk and return to login. On 503 or a network failure mark the prior snapshot stale with its timestamp and back off. Show unavailable for missing values. Never replace failures with zeroes.
+**Console integration.** Fetch after sign-in, then roughly every 60 seconds while visible, separately from conversation polling. Validate before display. Reject query parameters with 400. On 401 clear the desk and return to login. On 503 or a network failure mark the prior snapshot stale with its timestamp and retry after 5, 15, 30 and then 60 seconds. Show unavailable for missing values. Never replace failures with zeroes.
 
 **Human handoffs.** The Unassigned handoffs queue counts conversations awaiting an operator. Claiming a case changes its ownership. Neither an automatic silence handoff nor a manual claim establishes resolution. Review workspaces use their own temporary tables and the same aggregate definitions. Their counts never join the imported tenant.
 

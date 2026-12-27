@@ -11,7 +11,7 @@ One Node.js 24 process serves a Hono API and the built React application. Vite s
 ```mermaid
 flowchart TD
   E["Evaluator client"] --> H["Hono evaluator routes"]
-  H -.->|Optional clarification| G["Gemini scheduling hint"]
+  H -.->|Optional clarification| G["Gemini clarification and intent hints"]
   H --> C["Conversation service and deterministic policy"]
   U["React and Vite customer chat"] --> B["Hono browser authentication"]
   O["React and Vite operations console"] --> B
@@ -147,8 +147,6 @@ flowchart TD
   E -->|Definitive rejection| F["Record failure"]
   E -->|Inconclusive| R["Preserve uncertainty and check read-back"]
   R -->|Verified| C
-  R -->|Eligible reattempt only| Y["One guarded same-turn replay with identical key and bytes"]
-  Y --> E
   R -->|Still unclear| U["Review or later read-only reconciliation"]
 ```
 
@@ -159,7 +157,7 @@ flowchart TD
 | Success verified | Persist the evidence and eligible customer receipt. A repeat can read that result without issuing another write. |
 | Customer changes their mind during dispatch | Cancel any remaining authorization where possible. If the request may have left, preserve its history and avoid a stale success reply. |
 
-**Re-attempt exception.** After a retryable transport failure or HTTP 500, 502, 503 or 504, the original turn first checks for action-specific evidence. If still unresolved, it can authorize one replay using the same serialized body and idempotency key. This requires a fresh quota slot, the original lease, remaining time, valid consent and a current appointment. A negative replay response cannot rule out success on the first request. Later recovery reads the shipment without repeating the POST. Long-term key retention remains unverified.
+**Re-attempt recovery.** Response loss, timeout and 5xx responses never authorize a second POST. Recovery checks the shipment. The generic retry mechanism requires explicit provider proof of non-application and a verified key-retention interval. The sandbox supplies neither. A missing or unkeyed event after response loss leaves the outcome uncertain.
 
 **Address, prepaid, RTO and opt-out** each allow one mutation attempt with no automatic replay of uncertain mutations. The PIN retry policy only applies to reads. A marked write with an inconclusive response stays uncertain. Already-suppressed `opted_out: true` baselines skip duplicate POSTs and record `action_already_suppressed`. The operator can inspect the action and timeline without resending the customer’s request.
 
@@ -199,9 +197,14 @@ Hono mounts operator routes under `/api/ops` and customer routes under `/api/cus
 | `GET /conversations/:id/timeline` | Allowlisted shipment events |
 | `POST /conversations/:id/takeover` | Claim an eligible conversation through `takeOver()` |
 | `POST /conversations/:id/messages` | Send a localized template or policy-checked text through `conversations.reply()` |
+| `POST /conversations/:id/unassign` | Versioned release to the human queue or return to the bot from an assigned or unassigned human case |
+| `POST /conversations/:id/reconcile` | One read-only shipment check with session, case version and action checks before recording evidence |
+| `POST /sync` | Manual poll for the bound staff tenant, two pages at most, one admission per minute per process plus shared database quota |
 | `GET /metrics` | All-time demo aggregates for the session tenant |
 
 Mutations acquire the demo tenant lock, verify the session again with `FOR SHARE OF o, s`, then lock the NDR and conversation. Takeover rejects suppressed, closed, revoked and already-assigned human conversations even with a fresh version.
+
+The release body uses a decimal string `expected_version` and `target` of `unassigned_human` or `bot`. Only the assigned operator can release an assigned case. Returning an unassigned handoff to the bot needs no claim. Ownership changes reuse the `human_takeover` event and never restart reminders. Reconciliation accepts only `expected_version`. It uses a separate transaction after the GET and may settle a keyed reattempt or address change. The other operations need receipt evidence. Pending and blocked actions stay undispatched. Manual sync accepts an empty JSON object. Both provider controls are restricted to authenticated staff.
 
 The workspace polls PostgreSQL-backed reads every three seconds while active and every ten seconds when idle. It backs off on errors and pauses when hidden. Refreshes consume no TMS quota.
 
@@ -234,7 +237,7 @@ The demo opening transaction schedules one reminder using `REMINDER_DELAY_MS` (d
 
 The customer and operator history APIs can read the persisted reminder. A scheduled job is pending work, and a persisted message establishes availability in chat without establishing a read or acknowledgement. Reply, STOP and takeover cancel outstanding jobs. If the customer remains silent, handoff execution uses the existing takeover path with an unassigned human owner. Customer polls can report `waiting` without a new message, and the desk can claim the case. The existing lease recovery policy sends a job to review after three expired claims.
 
-The opt-in PostgreSQL-only background worker (`server/demo-automation.ts`) is wired into both `server/index.ts` and `scripts/dev.mjs` with chained non-overlapping `setTimeout` ticks (`DEMO_AUTOMATION_INTERVAL_MS`, default `15000`, bounded `1000..300000`), a dedicated `max: 3` connection pool, exponential outage backoff (capped at `max(intervalMs, 60000)`), and idempotent `SIGINT`/`SIGTERM` shutdown (also clearing `startPolling()` and calling `stopOptOutWorkers()`). Each tick enforces a 12-second budget with fixed non-starving sub-batches: expired leased jobs (max `2`, using `jobs_expired`), due pending jobs (max `4`, using `jobs_due`), and durable opening catch-up (max `4`, using `ndr_events_open_eligible` from `db/014.sql` with a rolling microsecond `(received_at, ndr_id)` keyset cursor wrapping to `NULL` after reaching the tail). When a sub-batch reaches its configured limit and makes progress, even with some skips or item failures, the next pause is the smaller of 2 seconds and the configured interval. A short tail or no progress restores the idle interval. Fatal errors and deadlines prohibit catch-up. This leaves the TMS poller, checkpoints, quota and transactional `openDemoConversation()` unchanged. See [capacity evidence](docs/verification.md#current-local-checks). While disabled (`DEMO_AUTOMATION_ENABLED=false` or `DEMO_CHAT_ENABLED=false`), pending jobs stay untouched and resume under current guards after re-enablement; expired leases wait for natural recovery. External notification transport remains pending.
+The opt-in PostgreSQL-only background worker (`server/demo-automation.ts`) is wired into both `server/index.ts` and `scripts/dev.mjs` with chained non-overlapping `setTimeout` ticks (`DEMO_AUTOMATION_INTERVAL_MS`, default `15000`, bounded `1000..300000`), a dedicated `max: 3` connection pool, exponential outage backoff (capped at `max(intervalMs, 60000)`), and idempotent `SIGINT`/`SIGTERM` shutdown (also clearing `startPolling()` and calling `stopOptOutWorkers()`). Each tick enforces a 12-second budget with fixed non-starving sub-batches: expired leased jobs (max `2`, using `jobs_expired`), due pending jobs (max `4`, using `jobs_due`), and durable opening catch-up (max `4`, using `ndr_events_open_eligible` from `db/014.sql` with a rolling microsecond `(received_at, ndr_id)` keyset cursor wrapping to `NULL` after reaching the tail). When a sub-batch reaches its configured limit and makes progress, even with some skips or item failures, the next pause is the smaller of 2 seconds and the configured interval. A short tail or no progress restores the idle interval. Fatal errors and deadlines prohibit catch-up. This leaves the TMS poller, checkpoints, quota and transactional `openDemoConversation()` unchanged. See [capacity evidence](docs/verification.md#current-local-checks). While disabled (`DEMO_AUTOMATION_ENABLED=false` or `DEMO_CHAT_ENABLED=false`), pending jobs stay untouched and resume under current guards after re-enablement; expired leases wait for natural recovery. External WhatsApp/SMS transport is outside scope; web chat persists reminder availability directly.
 
 ### Configuration and retention
 
@@ -245,21 +248,30 @@ The opt-in PostgreSQL-only background worker (`server/demo-automation.ts`) is wi
 | `SANDBOX_DESK_ENABLED`, `SANDBOX_DESK_API_KEY` | Off by default. Dedicated isolated synthetic TMS tenant for preprovisioned guest desks. Admission also requires the independent `TMS_API_KEY`. |
 | `SANDBOX_DESK_ADMIN` | Off. CLI-only switch. Provisioning additionally requires `--allow-write`, a batch UUID and the existing `TMS_API_KEY` for negative lookups. |
 | `SANDBOX_DESK_SYNTHETIC_CONFIRMED` | Off. CLI-only confirmation of authorized synthetic inventory for `--source=preseeded`. |
-| `SANDBOX_CHAT_OPERATOR_IDS` or legacy `SANDBOX_CHAT_OPERATOR_ID` | Unset. Comma-separated distinct operator UUIDs without spaces or a single legacy UUID. Setting both or any invalid entry disables staff chat. Use only with `DEMO_CHAT_ENABLED`, `DEMO_TMS_ENABLED` and the configured synthetic sandbox tenant and key. Never set for private or production data. |
+| `SANDBOX_CHAT_OPERATOR_IDS` or legacy `SANDBOX_CHAT_OPERATOR_ID` | Unset. Comma-separated distinct operator UUIDs without spaces or a single legacy UUID. Blank (`""`) values are treated as unset; setting both to non-empty values or any invalid entry disables staff chat. Use only with `DEMO_CHAT_ENABLED`, `DEMO_TMS_ENABLED` and the configured synthetic sandbox tenant and key. Never set for private or production data. |
 | `SANDBOX_DESK_GEMINI` | Off. Requires `GEMINI_ENABLED` and the existing model configuration. Eligible guest scheduling clarifications share the evaluator’s process limits. |
 | `PUBLIC_DEMO_ENABLED` | Disabled by default. Literal `true` enables passwordless synthetic exercises lasting up to 30 minutes with browser configuration and a session-preserving database connection. |
 | `REMINDER_DELAY_MS`, `HANDOFF_DELAY_MS` | 900,000 ms each. |
 | `TMS_POLL_ENABLED`, `TMS_POLL_INTERVAL_MS` | Disabled by default, 60,000 ms between ticks when enabled. |
 | `DEMO_TMS_ENABLED` | Disabled by default. Literal `true` enables remote demo TMS execution (opt-out worker and, when `DEMO_CHAT_ENABLED=true`, automated demo shipment mutations) for `TMS_DEMO_TENANT_ID` and matching `TMS_API_KEY` only. |
-| `DEMO_CHAT_ENABLED` | Disabled by default. Literal `true` enables automated deterministic customer turns on `POST /api/customer/messages` (`200 { messages }` without Gemini inference). When `false`, preserves `204` human-owned / `409 human_ownership_required` behavior. |
+| `DEMO_CHAT_ENABLED` | Disabled by default. Literal `true` enables automated customer turns on `POST /api/customer/messages` (`200 { messages }` with optional restricted Gemini hints). When `false`, preserves `204` human-owned / `409 human_ownership_required` behavior. |
 | `DEMO_AUTOMATION_ENABLED` | Disabled by default. Literal `true` enables durable demo opening catch-up, reminder persistence and silence handoff scanning. Requires `DEMO_CHAT_ENABLED=true`; independent of `DEMO_TMS_ENABLED`. |
 | `DEMO_AUTOMATION_INTERVAL_MS` | `15,000` ms default between ordinary ticks, with up to 2,000 ms between full successful batches. Strict integer bounded to `1,000..300,000` ms. |
 | `DEMO_AUTOMATION_SYNTHETIC` | Disabled by default. Local-only synthetic browser mode (`demo-ops-local`); refuses production, evaluator, `DEMO_TMS_ENABLED`, `TMS_POLL_ENABLED`, `TMS_*` credentials, non-loopback `HOST`/`BROWSER_AUTH_ORIGIN`, `PG_CA_FILE` and non-`rescue_demo*`/`rescue_test*` DBs. |
+| `ESTIMATED_COST_PER_CONTACT_INR` | Optional blended amount per contacted case. See [cost assumptions](docs/ops-metrics.md). |
+| `BRAND_ACTION_OVERRIDES` | Unset. Optional JSON map narrowing allowed actions per brand; all four core actions default to enabled. |
+| `TMS_WEBHOOK_ENABLED`, `TMS_WEBHOOK_SECRET` | Off by default. Use an independent secret and restrict ingress. Polling remains primary. |
 | `GEMINI_ENABLED`, `GEMINI_MODEL`, `GEMINI_API_KEY` | Disabled by default. The configured model defaults to `gemini-3.5-flash-lite` and live use requires a server-only key. |
+
+The optional `POST /api/webhooks/tms` accepts one open TMS record (directly or inside a one-element `data` array) up to 64 KiB. Include the same fields as the poller, including explicit open status. With a configured secret, send `X-TMS-Signature` containing the hexadecimal HMAC-SHA256 of the exact request bytes, optionally prefixed with `sha256=`. Without a secret the receiver is unsigned. Expose that mode only behind independently authenticated ingress. The server uses its configured demo binding, persists the NDR and any trusted customer reference through shared deduplication, then returns 200. It leaves the poll cursor untouched. No provider call or conversation opening occurs in the request.
 
 ## AI and business logic
 
-The service first interprets each turn locally. In the evaluator flow with Gemini enabled, a fully recognized but ambiguous scheduling phrase can qualify in a bot-owned unreachable or future-delivery conversation without an active proposal. The following example shows every dynamic field in a request.
+`gemini-3.5-flash-lite` uses the verified `responseFormat` payload. `gemini-3.1-flash-lite` and `gemini-2.5-flash-lite` use JSON MIME type and JSON Schema. The generation cap is 256 tokens. The 3.x models request minimal thinking and 2.5 uses a zero thinking budget. Failure warnings contain only outcome, HTTP status, allowlisted model and latency.
+
+Eligible evaluator, automated customer and staff turns share one interpreter. The connected guest desk also requires `SANDBOX_DESK_GEMINI=true`. Unknown turns can supply a set of fixed cue names for a reviewed information reply. No raw message, address, phone number, name or shipment identifier is supplied. Neither model path can confirm, dispatch, select a date or change ownership. Brand policy is checked when creating and confirming a proposal and before dispatch (all four core actions are enabled by default; `BRAND_ACTION_OVERRIDES` can narrow them per brand). STOP always bypasses inference and brand restrictions.
+
+The service first interprets each turn locally. With Gemini enabled, a fully recognized but ambiguous scheduling phrase can qualify in a bot-owned unreachable or future-delivery conversation without an active proposal. The following example shows every dynamic field in a request.
 
 ```json
 {"language":"en","cue":"alternatives","relativeDays":[1],"slots":["morning","evening"]}
@@ -303,6 +315,6 @@ The probe scripts describe the provider’s behavior. Runtime authorization and 
 
 </details>
 
-## Remaining deployment work
+## Scope and external boundaries
 
-Remaining work includes fresh sandbox checks, external notification transport, the 300-conversation evaluation, cost reporting, brand configuration and [release checks](docs/verification.md#pending-evaluation-and-release-checks). Hosted acceptance requires HTTPS, proxy log redaction, scheduled retention and validated backups. Provider evidence still leaves gaps around payment settlement, physical return and refund, named opt-out events, independent re-attempt date/slot/key read-back and key retention. Measuring actual recovery requires delivery outcomes.
+Upstream TMS execution owns payment link settlement, physical delivery, physical return and refund completion, named opt-out events, independent re-attempt date/slot/key read-back and long-term idempotency-key retention. Customer outreach runs through the persisted web chat interface; external WhatsApp/SMS transport and read receipts are outside scope. Deployment environments own HTTPS termination, reverse-proxy log redaction, scheduled retention cleanup and backup validation. Operational cost tracking and brand-owner policy overrides (`BRAND_ACTION_OVERRIDES`) are configured per deployment; see [release checks](docs/verification.md#pending-evaluation-and-release-checks).

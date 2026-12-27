@@ -4,6 +4,12 @@ This document consolidates the local acceptance baseline, historical sandbox evi
 
 ## Current local checks
 
+**Verified suite and offline eval harness · 27 December 2026.** All **1,382/1,382** tests passed. On the 300-sample offline evaluation harness (local PGlite replay with a fake TMS; native PostgreSQL 17 runs in CI via [check.yml](../.github/workflows/check.yml)), **Monday** scored **300/300** and **Saturday** scored **253/300** (47 expected Sunday abstentions), with **0 unsafe writes**, **15/15 opt-outs** and **11/11 PIN rejections**. See [offline evaluation details](#offline-evaluation-cost-and-brand-settings).
+
+**Operator controls, Gemini, metrics and ingestion · 27 December 2026.** On Node 24.24.0, `npm run check` passed 1,377 tests across 32 files, strict TypeScript and the Vite build. Offline Gemini selected all six expected topics. The operator reported an earlier AWS live pass with Gemini 3.5 Flash-Lite using `responseFormat` (2/2 topics, 227 tokens). No live provider or hosted tests ran in this revision.
+
+`npm run smoke` failed at loopback listen with `EPERM` on 127.0.0.1. The same assertions passed in-process against the production handler. A temporary single-session PGlite adapter outside the repository applied migrations through 016 and passed the metrics and [operator control checks](../tests/ops-controls.integration.ts), 16 reattempt scenarios and six positive synthetic cases. Coverage included returning an unassigned silence handoff directly to the bot with completed jobs intact, duplicate webhook ingestion, PIN correction and a lost POST response followed by read-only reconciliation. Repeat HTTP smoke, native PostgreSQL 17 multi-session tests and Chromium before release.
+
 **Native Phase 04 verification · 27 December 2026.** A clean temporary copy (no `.env`, stripped environment, read-only `node_modules`) ran against Node.js 24.24.0, a disposable PostgreSQL 17 Docker container on loopback (`rescue_test`) and native Chromium. All 11 checks passed: `git diff --check`, `npm run check` (1,356 tests across 29 files, strict TypeScript and Vite build), `npm run smoke`, `node tests/postgres.integration.ts` (including migration `016`, `persistentOperatorChecks` and restricted-role tests executed, none skipped), `gemini-verify.ts --offline`, all five synthetic evaluator cases with isolation (`reattempt`, `address`, `prepaid`, `rto`, `opt-out`), `customer-browser-verify.mjs`, `ops-browser-verify.mjs`, `public-demo-browser-verify.mjs`, `sandbox-desk-browser-verify.mjs` (extended with the `staff_two_operators` Chromium suite exercising two authorized operators via `sandboxOperatorIds`, separate profiles, logout/revocation, re-login history persistence, takeover ownership separation and customer chat reply sync) and `demo-restart-verify.mjs`. Live TMS provisioning/acceptance and hosted HTTPS acceptance remain pending.
 
 **Persistent operator access · 27 December 2026.** A provider-free Node 24.24.0 copy passed the 60 focused tests and `npm run check` (1,356 tests across 29 files, strict TypeScript and Vite build). A temporary single-session PGlite adapter (PostgreSQL 19) ran migrations through 016 and the new [two-operator regression](../tests/sandbox-desk.integration.ts), including a run with restricted runtime and provisioning privileges via SET ROLE. Selected synthetic staff checks covered booking and logout before dispatch. In-process smoke assertions passed for the built handler, legacy and multiple UUIDs, malformed configuration and disabled guests. Native PostgreSQL 17, Chromium, HTTP smoke and hosted acceptance remain unverified here. Docker socket access and loopback listen were denied.
@@ -416,13 +422,30 @@ These checks predate subsequent evidence-validation hardening and must be repeat
 
 ### Offline evaluation, cost and brand settings
 
-- Replay all 300 sample conversations through the real conversation service with a fake transport and injectable IST clock, one customer turn at a time. Exclude gold labels and future turns from runtime. Advance the clock for the 21 empty sequences.
-- Anchor the base replay to Monday 21 December 2026 in IST. Test weekend and midnight boundaries separately. Use independent PIN serviceability fixtures covering all 11 initial PIN rejections and preservation of other fields.
-- Report action accuracy and full correctness out of 300 by language and action (a correct action with the wrong slot fails full correctness). Track unsafe writes and abstentions, and distinguish mocked model runs from real inference.
+With a disposable loopback `TEST_DATABASE_URL` ending in `/rescue_test`, use the [offline harness](../scripts/eval-harness.ts). Each CLI run migrates an isolated test schema. The runtime receives one turn at a time with no gold labels, future turns, generated confirmations or live providers. Empty sequences advance through the reminder and handoff jobs.
+
+```bash
+npm run eval:harness -- /path/to/sample_conversations.jsonl
+npm run eval:harness -- /path/to/sample_conversations.jsonl --weekend
+```
+
+**27 December 2026 · verified offline harness results.** The 300-sample harness ran via **local PGlite replay** with a fake TMS on Monday 21 and Saturday 26 December 2026 at 11:00 IST (while CI runs `npm run check`, `npm run test:db` on **native PostgreSQL 17**, and `npm run smoke` via [check.yml](../.github/workflows/check.yml)). The full test suite passed **1,382/1,382** tests. No gold labels, future turns or live providers are exposed to the runtime.
+
+| Check | Result |
+| --- | --- |
+| Test suite | **1,382/1,382** passed |
+| Monday replay (21 Dec 2026 IST) | **300/300** |
+| Saturday replay (26 Dec 2026 IST) | **253/300** (47 expected Sunday abstentions) |
+| Unsafe writes | **0** |
+| Opt-outs | **15/15** |
+| PIN rejections | **11/11** |
+| Database mode | Local PGlite replay (native PostgreSQL 17 in CI) |
+
+Follow-on evaluation and configuration checks include the following.
+
 - Group repeated message arrays when tuning (130 unique sequences across 300 samples). Hold out new paraphrases, mixed scripts, corrections, repeated confirmations and missing preferences.
 - Track requests, actual tokens, retry costs, channel spend and allocated hosting. Report INR per distinct provisional rescue with FX date and zero-denominator handling, separating credit-adjusted and normalized costs. Explain any result above ₹10.
-- Add two brand profiles plus a default. Enforce allowed actions before execution without weakening policy. Sample dialogs cover five of the ten event brands.
-- Record the tested commit, replay command, date, mode, counts and untested cases. Never report a confirmed write as a completed delivery.
+- Review [illustrative pilot brand profiles](../server/brand-config.ts) with brand owners. All four core actions are enabled by default across every brand; optional per-brand restrictions can be configured in code or via `BRAND_ACTION_OVERRIDES`. Verify confirmations, midnight boundaries and corrected PIN flows on independent examples.
 
 ### Release and hosting
 

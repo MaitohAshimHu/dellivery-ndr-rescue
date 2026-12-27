@@ -4,7 +4,7 @@ After a failed delivery, the operations desk has a short window to learn what th
 
 The [local acceptance baseline](docs/verification.md#local-acceptance-baseline) covers the web interfaces, durable reminders, human takeover, operational metrics and restart recovery.
 
-[Test logins](#test-logins) · [Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Limitations](#known-limitations) · [AI usage](#ai-usage-log)
+[Test logins](#test-logins) · [Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Scope and boundaries](#scope-and-boundaries) · [AI usage](#ai-usage-log)
 
 ## Recovery workflow
 
@@ -30,7 +30,7 @@ STOP takes priority throughout the conversation, including during human ownershi
 
 ## Implemented capabilities
 
-Customer chat supports English, Hinglish, Hindi and Tamil. Customers can ask about the failed attempt, choose a weekday in the IST window, switch languages, correct a proposal, reply to an operator or stop contact. Live tracking and arrival estimates are unavailable.
+Customer chat supports English, Hinglish, Hindi and Tamil. Customers can ask about the failed attempt, choose a weekday in the IST window, switch languages, correct a proposal, reply to an operator or stop contact. Live courier tracking and arrival estimates are outside scope.
 
 | NDR reason | Customer path | Before the TMS changes |
 | --- | --- | --- |
@@ -40,9 +40,9 @@ Customer chat supports English, Hinglish, Hindi and Tamil. Customers can ask abo
 | `COD_NOT_READY` | Request a prepaid link or another attempt | Confirm the selected action. The TMS handles the payment link. |
 | `CUSTOMER_REFUSED` | Clarify a disputed order once or request a return to origin (RTO) | Require an explicit return confirmation for the current proposal. |
 
-Operators can search and filter queues, inspect shipment history and action evidence, take over conversations and send reviewed templates or policy-checked replies. **Overview** shows [all-time demo metrics](docs/ops-metrics.md) with explicit rate denominators and median sample size.
+Operators can search and filter queues, inspect shipment history and action evidence, take over conversations, return waiting handoffs to the bot, trigger bounded reconciliation or sync, and send reviewed templates or policy-checked replies. **Overview** shows [all-time demo metrics](docs/ops-metrics.md) with explicit rate denominators, category breakdowns and median sample size.
 
-**Stack** · Node.js 24, TypeScript, Hono, PostgreSQL 17, Zod, React, Vite and Vitest. Optional Gemini interpretation can suggest a scheduling clarification from a restricted set of categories. Local policy controls every action. Offline and regular staff chat use deterministic interpretation. Restricted scheduling hints require separate opt-in for the connected evaluation desk.
+**Stack** · Node.js 24, TypeScript, Hono, PostgreSQL 17, Zod, React, Vite and Vitest. Optional Gemini interpretation uses only predefined scheduling and intent categories, keeping customer text and PII out of prompts. Local policy guards every action, immutable action records protect idempotent write-backs, and PostgreSQL coordinates the 30/min TMS rate limit. Automated customer, authorized staff and evaluator chat share a quota. The connected guest desk needs separate opt-in. Offline and supervised reviewer cases exclude providers.
 
 ## Run locally
 
@@ -59,7 +59,7 @@ npm run smoke
 npm run dev
 ```
 
-Open the landing page at `http://127.0.0.1:5173/` or the scheduling preview at `http://127.0.0.1:5173/preview`. Vite proxies API requests to port 3000 by default. `GET /api/health` always reports preview mode. Stop the dev server before reusing its ports.
+Open the landing page at `http://127.0.0.1:5173/` or the scheduling preview at `http://127.0.0.1:5173/preview`. Vite proxies API requests to port 3000 by default. `GET /api/health` exposes non-secret configuration flags (database, browser auth, evaluator, webhook, polling, demo chat/TMS and Gemini readiness). Preview mode is the default without a database. Stop the dev server before reusing its ports.
 
 ### Test logins
 
@@ -73,7 +73,7 @@ Open the landing page at `http://127.0.0.1:5173/` or the scheduling preview at `
 
 The primary hosted setup disables both guest modes. For separate guest testing, the configured server determines which secondary option appears.
 
-1. Under **Hackathon evaluation**, choose **Continue as operator**. A **TMS sandbox** badge identifies a 30-minute desk with six exclusive shipments. Admission checks the provider before opening the chats. If busy, wait at least a minute. Stock is finite. Hosted and live acceptance are pending.
+1. Under **Hackathon evaluation**, choose **Continue as operator**. A **TMS sandbox** badge identifies a 30-minute desk with six exclusive shipments. Admission checks the provider before opening the chats. If busy, wait at least a minute. Stock is finite and single-use per assignment.
 2. Select a case and choose **Open customer chat**. Keep the operations tab open. Ask why delivery failed, switch languages with “Please continue in English”, or choose a delivery day and slot. Change morning to evening before confirming the complete updated appointment.
 3. Try address correction in Hindi, payment in Tamil, future delivery in Hinglish and a disputed order in English. Switch languages in chat if the provider preference differs. Supply each requested field. Follow the exact confirmation shown. A payment link leaves payment pending. Use the unassigned case to **Take over**, send a human reply and test **STOP**. A real sandbox opt-out can affect related shipments.
 4. Inspect the messages, timeline and **Overview**. **End review** ends access in every tab. Re-entry during an active session resumes it. Ended and expired shipments never return to the pool.
@@ -104,7 +104,7 @@ Enter a unique 16–128 character password at the hidden prompts. Use two window
 
 The [administrator runbook](docs/customer-api.md#hosted-synthetic-reviewer-access) covers eight isolated cases, private grant transfer, operator takeover and retirement. The CLI requires per-invocation opt-in and verified database TLS. It uses the existing browser login and customer exchange. The reviewer desk contains synthetic data only. Its cases cannot reach providers or contribute to the imported sandbox tenant’s metrics.
 
-Use the [local demo](#demonstrate-both-browser-roles) for disposable practice and the [evaluator](#verify-the-evaluator) for API verification. Imported sandbox work stays with its configured operators. External customer messaging and hosted acceptance remain unverified.
+Use the [local demo](#demonstrate-both-browser-roles) for disposable practice and the [evaluator](#verify-the-evaluator) for API verification. Imported sandbox work stays with its configured operators. Web chat models customer outreach without claiming external WhatsApp/SMS delivery receipts.
 
 ### Set up browser authentication
 
@@ -112,7 +112,13 @@ For an existing installation, supply `DATABASE_URL`, `IDENTITY_HMAC_KEY` and `DA
 
 - Set `BROWSER_AUTH_ORIGIN` to one exact HTTPS origin without a trailing slash. For local Vite, use `BROWSER_AUTH_ORIGIN=http://127.0.0.1:5173`, `BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true` and `HOST=127.0.0.1`. Match the built server’s port when using `npm start`.
 - Provision an enabled, credential-bound demo tenant’s operator with `node scripts/browser-auth-admin.ts provision DEMO_TENANT OPERATOR_NAME`. Replace both identifiers. Names are ASCII, case-insensitive and unique across the installation. Use `node scripts/browser-auth-admin.ts prune` for bounded cleanup.
-- `DEMO_CHAT_ENABLED=true` enables deterministic turns. `DEMO_AUTOMATION_ENABLED=true` additionally enables opening, reminders and silence handoff for a configured tenant. `REMINDER_DELAY_MS` and `HANDOFF_DELAY_MS` each default to `900000`. See [worker settings](ARCHITECTURE.md#configuration-and-retention) for synthetic mode. Remote demo writes require `DEMO_TMS_ENABLED=true`, `TMS_DEMO_TENANT_ID` and a matching `TMS_API_KEY`.
+- `DEMO_CHAT_ENABLED=true` enables bot turns. `DEMO_AUTOMATION_ENABLED=true` additionally enables opening, reminders and silence handoff for a configured tenant. `REMINDER_DELAY_MS` and `HANDOFF_DELAY_MS` each default to `900000`. See [worker settings](ARCHITECTURE.md#configuration-and-retention) for synthetic mode. Remote demo writes require `DEMO_TMS_ENABLED=true`, `TMS_DEMO_TENANT_ID` and a matching `TMS_API_KEY`.
+
+## Desk controls
+
+In **Unassigned handoffs**, choose **Return to bot** directly. The bot can answer the next customer turn with automated chat enabled. Completed reminders stay completed. An operator who owns a case can also **Release to queue** for another operator. Pending and review states cannot be handed back to the bot.
+
+**Re-check TMS status** requests shipment evidence only. **Sync TMS** requests up to two pages with a one-minute cooldown. Optional `POST /api/webhooks/tms` accepts signed single-NDR events when enabled. See [configuration and limits](ARCHITECTURE.md#configuration-and-retention) and [pilot brand settings](server/brand-config.ts) (all four core actions enabled by default, with optional `BRAND_ACTION_OVERRIDES`).
 
 ## Verify the evaluator
 
@@ -174,25 +180,35 @@ Inspect uncertain opt-outs with `npm run --silent tms:optout-inspect` for the te
 
 ## Verification and evidence
 
-See [current verification](docs/verification.md#current-local-checks) for the latest native Node.js 24, disposable PostgreSQL 17, Chromium and restart verification results. Hosted and live acceptance remain pending.
+Automated CI ([check.yml](.github/workflows/check.yml)) runs `npm run check`, `npm run test:db` against **native PostgreSQL 17**, and `npm run smoke` on every push and pull request. See [current verification](docs/verification.md#current-local-checks) for local Node.js 24, PostgreSQL 17, Chromium and restart results.
+
+Latest verified suite and offline replay (27 December 2026): **1,382/1,382** tests passed. On the 300-sample offline evaluation harness (local PGlite replay with a fake TMS; native PostgreSQL 17 runs in CI), **Monday** scored **300/300** and **Saturday** scored **253/300** (47 expected Sunday abstentions), with **0 unsafe writes**, **15/15 opt-outs** and **11/11 PIN rejections**. See [evaluation details](docs/verification.md#offline-evaluation-cost-and-brand-settings).
 
 Independent local acceptance on Node 24.24.0 and disposable PostgreSQL 17 passed 1,210 unit tests across 25 files, strict TypeScript, production build, smoke, database integration, both browser suites, restart verification and 19 independent Chromium assertions.
 
-The [25 December sandbox checks](docs/verification.md#historical-sandbox-evidence) exercised five actions and two-way tenant isolation before later hardening. Fresh live verification remains open. See [verification and acceptance](docs/verification.md) for local evidence, T1–T14 and pending checks.
+The [25 December sandbox checks](docs/verification.md#historical-sandbox-evidence) exercised five actions and two-way tenant isolation before later hardening. See [verification and acceptance](docs/verification.md) for local evidence, T1–T14 and release checks.
 
-## Documentation
+## Documentation map
 
-- [Architecture and recovery](ARCHITECTURE.md) · [Operator tools](ARCHITECTURE.md#operator-tools) · [Engineering decisions](docs/DECISIONS.md)
-- [Customer API](docs/customer-api.md) · [Operations metrics](docs/ops-metrics.md) · [Security and isolation](docs/SECURITY.md)
-- [Pilot discovery](docs/discovery.md) · [Acceptance tests (T1–T14)](docs/verification.md#acceptance-test-matrix) · [Evaluation and release checks](docs/verification.md#pending-evaluation-and-release-checks)
+Live deployment: [https://rescue-dellivery.ashim.dev](https://rescue-dellivery.ashim.dev)
 
-## Known limitations
+| Document | Covers |
+| --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System boundaries, evaluator and dispatch lifecycles, PostgreSQL persistence, webhook ingestion, Gemini guardrails and operator tools |
+| [docs/discovery.md](docs/discovery.md) | Pilot brief, users, recovery workflow, target metrics, scope/non-scope and risks |
+| [docs/ops-metrics.md](docs/ops-metrics.md) | Operations Overview metric definitions, denominators, evidence rules and import reconciliation |
+| [docs/customer-api.md](docs/customer-api.md) | Customer session binding, history pagination, STOP behavior, UI controls and reviewer access runbooks |
+| [docs/SECURITY.md](docs/SECURITY.md) | Browser auth, tenant isolation, PII-masked inference, input validation, role preflights and hosting controls |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Key engineering trade-offs behind recovery, confirmation, isolation, handoffs and offline evaluation |
+| [docs/verification.md](docs/verification.md) | Latest test and eval harness results, T1–T14 acceptance matrix, sandbox evidence and operational runbooks |
 
-- Anonymous sandbox access requires a dedicated key with isolated, distinct synthetic customer identities, supported shipment fields and sufficient independently verified stock. The administrator reported one successful preseeded assignment and an empty pool after it ended. Hosted capacity remains unverified. The [release checks](docs/verification.md#phase-03c-and-04d-runbook) include an authenticated alternative and explicit stop conditions.
-- Web outreach counts persisted chat openings. External WhatsApp or SMS transport, delivery receipts and read acknowledgements remain open.
-- A confirmed booking or address correction counts as a provisional rescue unless conflicting RTO evidence takes precedence. Physical delivery remains unknown. A payment link leaves payment pending. Confirmed RTO resolves the case without a rescue.
-- The 300-conversation replay, cost reporting, brand configuration and business outcome measurement remain pending. Demo figures include historical seeds.
-- Hosted deployment, HTTPS verification, proxy log redaction, scheduled retention and backup validation remain open.
+## Scope and boundaries
+
+- **External messaging:** Web chat models customer outreach and records persisted chat openings; external WhatsApp/SMS transport, delivery receipts and read acknowledgements are outside scope.
+- **Upstream TMS execution:** Payment links leave payment settlement with the TMS, confirmed bookings or address corrections count as provisional rescues (physical delivery stays unknown), and confirmed RTO resolves the case without verifying physical return or refund.
+- **Anonymous sandbox capacity:** Connected guest desks require a dedicated isolated synthetic key and finite single-use six-case batches; authenticated reviewer accounts provide persistent access across eligible synthetic tenant conversations.
+- **Metrics and costs:** Demo metrics include historical seed imports unless scoped to a fresh workspace. Estimated cost per rescue uses configured `ESTIMATED_COST_PER_CONTACT_INR`; real RTO reduction and unit-cost outcomes require production follow-up measurement.
+- **Deployment operations:** Hosted HTTPS termination, reverse-proxy log redaction, scheduled retention cleanup and backup restoration belong to the deployment environment.
 
 ## AI Usage Log
 
@@ -206,4 +222,4 @@ Primary tools by day in India Standard Time (IST).
 | 24 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with multilingual reattempt and address workflows, migrations, diagnostics, review and documentation. |
 | 25 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with delivery workflows, multilingual chat, operations tooling, security and acceptance testing. |
 | 26 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with automation, metrics, UI refinement, supervised reviewer access, passwordless synthetic exercises, documentation and local verification. |
-| 27 Dec 2026 | Codex, Antigravity | Assisted with multilingual intent and scheduling, STOP, worker limits, chat timing, sandbox inventory and revalidation, persistent evaluator access, native testing, Chromium checks and documentation. |
+| 27 Dec 2026 | Codex, Antigravity | Assisted with multilingual intent and scheduling, STOP, worker limits, chat timing, sandbox inventory and revalidation, persistent evaluator access, Gemini integration, desk controls, metrics, ingestion, pilot policies, offline evaluation, native testing, Chromium checks, and documentation polish and link verification. |

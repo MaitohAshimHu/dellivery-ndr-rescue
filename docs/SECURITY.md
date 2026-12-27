@@ -1,6 +1,6 @@
 # Security and privacy
 
-This document covers the local pilot. Hosted controls still need deployment checks.
+This document covers application security controls; deployment-level controls are listed under [Before hosting](#before-hosting).
 Report sensitive findings privately to the repository owner. Use synthetic examples and omit credentials, customer data and session identifiers.
 
 ## Browser authentication
@@ -67,7 +67,7 @@ For provider-preseeded data the administrator must explicitly attest to an autho
 
 The reserved `sandbox-desk-` namespace uses a key-derived tenant ID and the existing tenant credential fingerprint. Normal ingestion, staff provisioning and customer grant exchange cannot target it. A dedicated `__Host-ndr_sandbox` cookie follows the same origin, session and tab checks as offline exercises. A serial tenant lock protects allocation. Six unique shipment, NDR and customer bindings must still match. Any previous customer in this inventory, including a suppressed customer, prevents reuse. Foreign identifiers cannot expand desk access. STOP takes effect locally before remote work. A previously committed opt-out can finish after access ends. Existing marker and evidence rules govern uncertain writes.
 
-Use **only** a verified synthetic tenant for [persistent operator access](https://github.com/MaitohAshimHu/dellivery-ndr-rescue/blob/main/docs/verification.md#authorized-access-to-every-eligible-sandbox-conversation). Set `SANDBOX_CHAT_OPERATOR_IDS` to distinct comma-separated UUIDs without spaces, or keep `SANDBOX_CHAT_OPERATOR_ID` for one UUID. Both variables defined (even if one is blank), duplicates ignoring case or any malformed entry disable staff chat. This additional privilege authorizes each listed, signed-in operator to act as the customer for all eligible cases under the matching `TMS_DEMO_TENANT_ID` and `TMS_API_KEY`. Other staff, guests, evaluator tokens and customer cookies cannot use it. Enabling this for a tenant containing actual customer data would be unsafe. Customer-level STOP may affect several cases in that tenant. Use a separately isolated fixture for opt-out acceptance. Unset both variables and restart to disable the privilege. Revoke operator sessions on suspected exposure.
+Use **only** a verified synthetic tenant for [persistent operator access](https://github.com/MaitohAshimHu/dellivery-ndr-rescue/blob/main/docs/verification.md#authorized-access-to-every-eligible-sandbox-conversation). Set `SANDBOX_CHAT_OPERATOR_IDS` to distinct comma-separated UUIDs without spaces, or keep `SANDBOX_CHAT_OPERATOR_ID` for one UUID. Blank (`""`) values are treated as unset; setting both variables to non-empty values, duplicates ignoring case or any malformed entry disable staff chat. This additional privilege authorizes each listed, signed-in operator to act as the customer for all eligible cases under the matching `TMS_DEMO_TENANT_ID` and `TMS_API_KEY`. Other staff, guests, evaluator tokens and customer cookies cannot use it. Enabling this for a tenant containing actual customer data would be unsafe. Customer-level STOP may affect several cases in that tenant. Use a separately isolated fixture for opt-out acceptance. Unset both variables and restart to disable the privilege. Revoke operator sessions on suspected exposure.
 
 Guest admission has the same 24 ordinary and four reserve slots in connected mode. At ordinary saturation (`24` in-flight requests), the typed-withdrawal emergency path checks for a syntactically valid guest session cookie before consuming a reserve slot or parsing the message body; full server-side authorization still runs before any customer operation. The server allows at most 24 new allocations per minute per process (valid workspace resumes do not consume allocation capacity, while empty-inventory, full-capacity, invalid and failed non-resume start attempts remain capped at 24 per minute), 16 active assignments per tenant, 20 ordinary write attempts per minute and 120 over a 30-minute assignment. Without an in-memory credential cache, verifying an arbitrary syntactically valid `previous` cookie requires a database read; `start()` runs that read-only lookup outside `lockTenant`, reserves failed-start slots synchronously before awaiting, and bounds post-saturation resume checks separately at 12 per minute (0 tenant locks) so invalid-cookie floods cannot saturate PostgreSQL. (Trade-off: during a sustained invalid-cookie flood, `POST /api/demo/start` may return 429 once the 12/min post-saturation check allowance is exhausted, while `GET /api/demo/session` remains available for active tabs.) STOP and End bypass write counts. A trusted proxy should limit starts and oversized or slow requests, preserve Origin and binding headers, redact paths, queries, headers, bodies and cookies, and keep emergency capacity available. Guest credentials must never appear in URLs, browser storage or logs.
 
@@ -331,7 +331,7 @@ The running application still needs its existing browser permissions. In additio
 | Storage | Record-bound AES-256-GCM protects credentials, messages, proposals and immutable action bodies. Keyed references support identity matching. |
 | Keys | Keep `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` independent, stable and server-only. Plan recovery before rotation. |
 | Browser | Render messages as text. Keep transcripts in memory. Customer history excludes internal identities and omits expired content. |
-| Optional Gemini inference | Only allowlisted scheduling categories and relative offsets leave the server. Customer text, identifiers, contact information, PINs and history stay out of prompts. A hint can select a clarification only. |
+| Optional Gemini inference | Only allowlisted scheduling categories, relative offsets and intent cues leave the server. Customer text, identifiers, contact information, PINs and history stay out of prompts. Hints select reviewed clarification or information templates only. |
 | TMS | Use the fixed sandbox origin, reject redirects and validate provider responses. |
 | Diagnostics | Use allowlisted events, counts and error classes. Keep secrets, addresses, customer text and shipment identifiers out of diagnostic output. |
 
@@ -348,13 +348,13 @@ Strict Zod object schemas reject unexpected fields and enforce media types and s
 
 1. Validate the current proposal, ownership, eligibility, suppression and action-specific confirmation under lock. Recheck scheduling in IST and PIN serviceability where applicable.
 2. Persist the immutable request and idempotency key before dispatch. Revalidate authorization before sending.
-3. Require action-specific evidence before reporting success. Only the eligible same-turn reattempt path permits one replay with identical bytes and key. Reconcile uncertain outcomes or send them for review.
+3. Require action-specific evidence before reporting success. A lost response or HTTP error never authorizes a replay. Reconcile uncertain outcomes or send them for review.
 
 See [dispatch and recovery](https://github.com/MaitohAshimHu/dellivery-ndr-rescue/blob/main/ARCHITECTURE.md#dispatch-retries-and-uncertainty) for the write lifecycle. A payment link does not establish settlement.
 
 **STOP and takeover.** Explicit opt-out commits local suppression and cancels queued outreach before remote synchronization. A provider failure cannot restore permission. Human takeover pauses automation. Free-form operator replies cannot authorize shipment changes. Pattern checks can miss unusual wording, so reviewed templates and operator training remain important.
 
-**Reminders.** The opt-in worker checks tenant binding and conversation eligibility before completing work. Persisting a reminder makes it available in web chat. External delivery and read receipts remain unverified.
+**Reminders.** The opt-in worker checks tenant binding and conversation eligibility before completing work. Persisting a reminder makes it available in web chat; external WhatsApp/SMS delivery and read receipts are outside scope.
 
 ## Before hosting
 
@@ -363,13 +363,12 @@ See [dispatch and recovery](https://github.com/MaitohAshimHu/dellivery-ndr-rescu
 - Test proxy rate limits, credential revocation and privacy sentinels. Review dependencies and repository history before release.
 - Schedule retention cleanup, define backup lifetimes and test restoration. Preserve evidence needed to reconcile uncertain actions.
 
-## Known limitations
+## Scope and external boundaries
 
-- Pattern checks on free-form operator replies can miss unusual phrasing; reviewed templates and operator training remain important.
-- Web reminders establish availability in chat only; external delivery receipts and read acknowledgements are unverified.
-- Payment links leave settlement unverified, and confirmed RTO leaves physical return and refund unverified.
-- General inbound customer messages have no per-submission idempotency key, so exact-once retries of identical text are not guaranteed.
-- Long-term provider idempotency-key retention remains unverified.
-- Hosted HTTPS, reverse-proxy log redaction, scheduled retention cleanup and backup restoration still require deployment verification.
+- Pattern checks on free-form operator replies complement reviewed templates and operator training rather than replacing them.
+- Web reminders establish availability in chat; external WhatsApp/SMS delivery receipts and read acknowledgements are outside scope.
+- Upstream TMS owns payment settlement, physical delivery, physical return and refund completion, and long-term idempotency-key retention.
+- General inbound customer messages do not carry a per-submission idempotency key, so identical repeated submissions create separate entries.
+- Hosted HTTPS termination, reverse-proxy log redaction, scheduled retention cleanup and backup restoration belong to the deployment environment.
 
 See the [acceptance test matrix](https://github.com/MaitohAshimHu/dellivery-ndr-rescue/blob/main/docs/verification.md#acceptance-test-matrix) and [pending evaluation and release checks](https://github.com/MaitohAshimHu/dellivery-ndr-rescue/blob/main/docs/verification.md#pending-evaluation-and-release-checks).

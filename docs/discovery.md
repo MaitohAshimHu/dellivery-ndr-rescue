@@ -32,6 +32,6 @@ Delivery changes require confirmation. Opt-out takes effect immediately. Show un
 
 Compare against a matched manual group by brand, failure reason and language. Separate response rate from messages sent. Track wrong and duplicate writes, opt-out violations, handoff backlog and failed TMS requests. Keep historical seed records out of live latency reporting.
 
-**Open decisions.** Confirm the RTO cohort, slot cutoffs, reminder delay and whether legal allows the single acknowledgement in the opt-out examples. A timeout can hide a successful change, so retry with the same key and check the timeline. Keep raw contact details out of prompts and logs. Escalate uncertainty instead of guessing.
+**Decisions and risks.** Confirm the RTO cohort definition, slot cutoffs, reminder delay and legal approval for the single opt-out acknowledgement. Key operational risks include uncertain outcomes after request timeouts (mitigated by durable actions, same-key idempotency and read-only reconciliation), PII exposure in prompts or logs (mitigated by closed-vocabulary cues and encryption), and unverified external delivery or payment settlement (kept outside automated success claims).
 
 *These proposals draw on the client brief, kickoff transcript, pilot v1.1 aggregate counts and sandbox API reference. Targets above are business objectives, not achieved production results; no RTO reduction or delivery improvement has been measured from sandbox bookings.*
