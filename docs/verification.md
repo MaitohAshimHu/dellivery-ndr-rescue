@@ -4,13 +4,23 @@ This document consolidates the local acceptance baseline, historical sandbox evi
 
 ## Current local checks
 
-**Phase 03C and 04D · 27 December 2026.** Node 24.24.0 passed 1,337 tests in 27 files, strict TypeScript, the Vite production build and `git diff --check`. The focused five-file regression passed 475 tests. Simulated Gemini passed all six scheduling topics, conflict and abstention fallback. The offline address, prepaid, RTO and opt-out probes passed. No live provider access or tenant creation was attempted.
+**Native Phase 04 verification · 27 December 2026.** A clean temporary copy (no `.env`, stripped environment, read-only `node_modules`) ran against Node.js 24.24.0, a disposable PostgreSQL 17 Docker container on loopback (`rescue_test`) and native Chromium. All 11 checks passed: `git diff --check`, `npm run check` (1,356 tests across 29 files, strict TypeScript and Vite build), `npm run smoke`, `node tests/postgres.integration.ts` (including migration `016`, `persistentOperatorChecks` and restricted-role tests executed, none skipped), `gemini-verify.ts --offline`, all five synthetic evaluator cases with isolation (`reattempt`, `address`, `prepaid`, `rto`, `opt-out`), `customer-browser-verify.mjs`, `ops-browser-verify.mjs`, `public-demo-browser-verify.mjs`, `sandbox-desk-browser-verify.mjs` (extended with the `staff_two_operators` Chromium suite exercising two authorized operators via `sandboxOperatorIds`, separate profiles, logout/revocation, re-login history persistence, takeover ownership separation and customer chat reply sync) and `demo-restart-verify.mjs`. Live TMS provisioning/acceptance and hosted HTTPS acceptance remain pending.
+
+**Persistent operator access · 27 December 2026.** A provider-free Node 24.24.0 copy passed the 60 focused tests and `npm run check` (1,356 tests across 29 files, strict TypeScript and Vite build). A temporary single-session PGlite adapter (PostgreSQL 19) ran migrations through 016 and the new [two-operator regression](../tests/sandbox-desk.integration.ts), including a run with restricted runtime and provisioning privileges via SET ROLE. Selected synthetic staff checks covered booking and logout before dispatch. In-process smoke assertions passed for the built handler, legacy and multiple UUIDs, malformed configuration and disabled guests. Native PostgreSQL 17, Chromium, HTTP smoke and hosted acceptance remain unverified here. Docker socket access and loopback listen were denied.
+
+The administrator reported a successful local migration 016 and a separate anonymous sandbox scan of 2,002 open NDRs over 41 pages with 2,000 distinct customer identities and six verified scenarios. One preseeded assignment ended and the next attempt found no stock. That result does not establish eligibility for the [persistent tenant](#authorized-access-to-every-eligible-sandbox-conversation).
+
+**Inventory correction · 27 December 2026, synthetic only.** A clean provider-free Node 24.24.0 copy passed `npm run check` with 1,355 tests across 29 files, strict TypeScript and the production build. Offline Gemini and the four offline action probes passed. A temporary single-session PGlite adapter exercised migrations through 016, rollback and reservation preservation, aggregate selection, fake-provider assignments and all six outcomes, changed baselines, suppression during admission, denial on quota exhaustion, assignment-relative timers, staff access and linked STOP. Restricted grants were exercised with SET ROLE. In-process checks passed the five synthetic evaluator cases with isolation, six offline samples with no provider calls and the production smoke assertions.
+
+Loopback listen failed with EPERM and the Docker socket was inaccessible. The native database and connected Chromium commands stopped at the disposable database prerequisite. Native PostgreSQL 17 multi-session races, LOGIN roles, HTTP, browser and restart verification remain to be repeated for this revision. No live or hosted acceptance is claimed.
+
+**Previous Phase 03C and 04D build · 27 December 2026.** Node 24.24.0 passed 1,337 tests in 27 files, strict TypeScript, the Vite production build and `git diff --check`. The focused five-file regression passed 475 tests. Simulated Gemini passed all six scheduling topics, conflict and abstention fallback. The offline address, prepaid, RTO and opt-out probes passed. No live provider access or tenant creation was attempted.
 
 A temporary, single-connection PGlite adapter (reported server version 19.0) applied all 15 migrations. The [connected integration](../tests/sandbox-desk.integration.ts) passed with fake TMS credentials and transport. It exercised two six-case allocations, denied foreign requests, repeated identity and cross-key failures, PIN replacement, booking correction, lost receipt, prepaid, RTO, takeover, STOP, one reminder and silence handoff, expiry before dispatch, read-back conflicts, retirement and nine staff cases including linked suppression. The delivery-action suite also completed with this adapter. Separate temporary-schema checks passed for six offline samples, language switching, provider exclusion, dispute, address and STOP. All five synthetic evaluator cases passed with isolation enabled using the same in-process HTTP handlers.
 
 `npm run smoke` could not listen on `127.0.0.1` (EPERM). All smoke assertions passed in-process against the built Hono handler. A temporary Happy DOM run of the production bundle covered selection races, errors, empty timelines, immediate echo, delayed and slow replies, human takeover during typing, STOP and deduplication. Docker socket access and Chromium startup were blocked. PostgreSQL 17, real concurrency, HTTP, Chromium, restart, live TMS and hosted acceptance remain release gates. The conversation and demo parity suites reached multi-connection tests that the in-memory adapter cannot simulate. These supplemental adapters are outside the repository. Use the standard checks below for independent acceptance.
 
-Step 3B/3C acceptance suites have been added and wired without altering runtime business logic: migration `014`→`015` upgrade/rollback preservation in [postgres.integration.ts](../tests/postgres.integration.ts), ten deterministic multi-connection PostgreSQL concurrency scenarios plus restricted `LOGIN`-role preflight and operational validation in [sandbox-desk-concurrency.integration.ts](../tests/sandbox-desk-concurrency.integration.ts), and loopback connected guest plus authenticated staff Chromium verification in [sandbox-desk-browser-verify.mjs](../scripts/sandbox-desk-browser-verify.mjs). The provisioner preflight in [SECURITY.md](SECURITY.md#connected-sandbox-database-preflight-migration-015) was updated to include `suppressions` (`suppression_id`, `created_at`, `ack_reserved_at`) required by `ingestNdrRecords()` / `applySuppression()`, and the runtime `must_deny` row count was corrected from `7` to `8`. These native PostgreSQL 17 and connected Chromium suites were **not executed** in this sandbox (no PostgreSQL server or Docker daemon socket); run them using the commands below.
+Step 3B/3C acceptance suites have been added and wired without altering runtime business logic: migration `014`→`015` upgrade/rollback preservation in [postgres.integration.ts](../tests/postgres.integration.ts), ten deterministic multi-connection PostgreSQL concurrency scenarios plus restricted `LOGIN`-role preflight and operational validation in [sandbox-desk-concurrency.integration.ts](../tests/sandbox-desk-concurrency.integration.ts), and loopback connected guest plus authenticated staff Chromium verification in [sandbox-desk-browser-verify.mjs](../scripts/sandbox-desk-browser-verify.mjs). The provisioner preflight in [SECURITY.md](SECURITY.md#connected-sandbox-database-preflight-migration-016) was updated to include `suppressions` (`suppression_id`, `created_at`, `ack_reserved_at`) required by `ingestNdrRecords()` / `applySuppression()`, and the runtime `must_deny` row count was corrected from `7` to `8`. These native PostgreSQL 17 and connected Chromium suites were **not executed** in this sandbox (no PostgreSQL server or Docker daemon socket); run them using the commands below.
 
 **Earlier 27 December 2026 build · synthetic only.** Node 24.24.0 in a provider-free working copy passed `npm run check` with 1,279 unit tests in 27 files, strict TypeScript and the Vite build. This includes the Saturday 18:57 IST conversation, weekday corrections, read-only questions, languages, guest tab bindings, disabled access and the automation simulation. The offline Gemini verifier selected the six expected topics with safe abstention and conflict fallback. Offline address, prepaid, RTO and opt-out probes passed. The socket sandbox blocked `npm run smoke` and the operations Chromium harness at loopback listen. The built assets, SPA paths, preview and disabled guest routes passed separate in-process Hono assertions. No Chromium workflow or PostgreSQL-backed result is claimed for this revision.
 
@@ -77,38 +87,54 @@ In another terminal open `xdg-open http://127.0.0.1:3100/ops/login`. Select **Of
 
 ### Authorized connected acceptance
 
-These steps require independent review and explicit live authorization. Use a private test origin first. Provisioning creates real sandbox fixtures. Browser confirmations, PIN checks and STOP use the provider. Do not run any of these commands against production or pilot records. Use only known synthetic identities. Confirm that the administrator has a **dedicated**, independently scoped tenant with distinct customer identities. The application never creates a tenant.
+**Live and hosted behavior remains unverified.** Run from `repo/` on a private loopback origin first. The guest desk requires administrator-confirmed synthetic data, an independent tenant with exclusive mutation access and authorization for every action including customer-wide opt-out. Keep pilot, imported operational and grader records out of the desk. The service creates no provider tenants.
 
-Use a protected shell with stable `DATABASE_URL`, `IDENTITY_HMAC_KEY`, `DATA_ENCRYPTION_KEY`, `TMS_API_KEY`, `TMS_DEMO_TENANT_ID` and `SANDBOX_DESK_API_KEY` injected by the administrator. Supply `PG_CA_FILE` when required for verified database TLS. The existing imported key performs only negative NDR lookups during provisioning. Keep the desk key separate from all evaluator and verification keys. Start with an empty desk inventory, no other visitors and no concurrent replenishment. Do not enable `SANDBOX_DESK_ADMIN` on the server.
+Keep stable `DATABASE_URL`, `IDENTITY_HMAC_KEY`, `DATA_ENCRYPTION_KEY`, the independent control `TMS_API_KEY` and dedicated `SANDBOX_DESK_API_KEY` server-side. Preserve the two separate verifier keys. Use `PG_CA_FILE` when needed. The commands below use the administrator's protected local environment file. Use an injected environment and omit `--env-file=.env` in a container. Never set administrative flags on the server. Use the same trusted database and keys throughout, switching database roles as appropriate. Check [role permissions](SECURITY.md#connected-sandbox-database-preflight-migration-016) and apply the forward migration with the schema owner before provisioning.
 
 ```bash
 set +x
-node scripts/db-init.ts &&
-SANDBOX_DESK_ADMIN=true node scripts/sandbox-desk.ts status
+node --env-file=.env scripts/db-init.ts &&
+SANDBOX_DESK_ADMIN=true node --env-file=.env scripts/sandbox-desk.ts status
 ```
 
-If the ready count is zero and no incomplete earlier request needs investigation, reserve one batch. Keep the non-secret UUID for read-back. Run the following from the same shell and wait for `provisioned`.
+The earlier `shared_or_reused_identity` check combined three fields. A single registered position establishes a partial batch. The colliding field remains unknown. Preserve the original UUID, receipt and rows. Never rerun a failed request. New fresh collisions report only field categories. The list scan cannot reconstruct an earlier provider response.
+
+**Read-only provider diagnostic.** Set the confirmation only after independently checking authorization and isolation. This writes shared quota and cooldown state only. No tenant, case, conversation or assignment is created.
+
+```bash
+SANDBOX_DESK_ADMIN=true SANDBOX_DESK_SYNTHETIC_CONFIRMED=true \
+  node --env-file=.env scripts/sandbox-desk.ts diagnose --source=preseeded
+```
+
+- Check `scanned`, `valid_identities`, `distinct_customers`, duplicate groups, `combinations`, existing reservations, rejection counts and each scenario. Rejection categories can overlap. Unexpected reason and language values are grouped under fixed labels. A malformed page or inconsistent reported total blocks selection.
+- The scan follows up to 48 validated pages of 50 open NDRs within a four-minute provider budget. `scan_complete=false` limits counts to the examined prefix. Repeated customers, AWBs or NDRs within it are excluded, as are registered cases across all batches, suppressions and attempts near earlier incomplete reservations. Only a shortlist of at most ten gets individual checks. The CLI can wait for local background quota. A provider 429 stops the run.
+- Require `sufficient=true`, six verified positions and `blocker=null`. The candidate ceiling is a list-based upper bound. Only a successfully selected set of six has passed all required checks. A provider that returns overlapping AWBs across credentials may be using identical seeds or sharing state. Neither a matching AWB nor different keys prove independent writes. Each selected AWB must return one matching open NDR on the desk key and a complete empty 200 on the control key. Any control hit, 404, ambiguity or failure blocks that selection. Stop on isolation concerns even if other records appear usable.
+- If the provider cannot establish isolation, request a dedicated synthetic namespace with independent customers and disjoint AWBs, or use **Offline verification** with remote operations disabled. The [signed-in alternative](#authorized-access-to-every-eligible-sandbox-conversation) is limited to explicitly authorized staff in a separate synthetic-only environment. Never give guests ordinary staff access.
+
+**Provision one acceptance batch.** Use exactly one new UUID, keep it privately for verification and start with zero ready desks and no competing visitors. An old incomplete reservation can remain. Wait for its five-minute reservation window to end. Provisioning repeats validation against current inventory and saves all six in one transaction. It issues no fixture POST in preseeded mode.
 
 ```bash
 batch="$(node -p 'crypto.randomUUID()')"
-printf 'Acceptance batch %s\n' "$batch"
-SANDBOX_DESK_ADMIN=true node scripts/sandbox-desk.ts provision --batch="$batch" --allow-write &&
-SANDBOX_DESK_ADMIN=true node scripts/sandbox-desk.ts status
+SANDBOX_DESK_ADMIN=true SANDBOX_DESK_SYNTHETIC_CONFIRMED=true \
+  node --env-file=.env scripts/sandbox-desk.ts provision --batch="$batch" --allow-write --source=preseeded &&
+SANDBOX_DESK_ADMIN=true node --env-file=.env scripts/sandbox-desk.ts status
 ```
 
-Stop on any error. A failed batch never becomes assignable. The same UUID cannot repeat a fixture POST. An incomplete result can include an accepted provider request. Preserve the reservation, investigate under administrative control, and request a fresh batch only after resolving the cause. A provider returning the same customer, a mismatched reason, language, attempt time, AWB or NDR, an ambiguous lookup, unsupported baseline or non-isolated credential blocks admission. A 404 alone provides insufficient isolation evidence.
+Require `provisioned` and `ready: 1`. A status count reports locally eligible batches before provider recheck. An incomplete batch stays unavailable. Never automatically switch sources on failure. Only if separately authorized, the original command without `--source=preseeded` creates fresh fixtures via POST. Each successful position is permanently reserved even if another fails.
 
-Use the built client. With one ready batch, start this loopback server within ten minutes of reservation. Allow the initial quota window to clear before exercising all the outcomes.
+**Start the built server.** Run this block in a second terminal from `repo/` and keep the original shell for read-back. Allow the quota window to clear after provisioning before starting the walkthrough. Each new allocation needs twelve desk-key reads and six control-key reads before retries. An unavailable start can mean missing stock, provider drift, quota pressure or contention. Wait for cooldown and check status before retrying. Refreshes and resumes use no provider calls.
 
 ```bash
+npm run build &&
 HOST=127.0.0.1 PORT=3100 BROWSER_AUTH_ORIGIN=http://127.0.0.1:3100 \
 BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true PUBLIC_DEMO_ENABLED=false \
-SANDBOX_DESK_ENABLED=true SANDBOX_DESK_ADMIN=false SANDBOX_DESK_GEMINI=false \
+SANDBOX_DESK_ENABLED=true SANDBOX_DESK_ADMIN=false SANDBOX_DESK_SYNTHETIC_CONFIRMED=false \
+SANDBOX_DESK_GEMINI=false SANDBOX_CHAT_OPERATOR_ID= SANDBOX_CHAT_OPERATOR_IDS= DEMO_CHAT_ENABLED=false \
 DEMO_TMS_ENABLED=false DEMO_AUTOMATION_ENABLED=false TMS_POLL_ENABLED=false \
-GEMINI_ENABLED=false EVAL_ENABLED=false node server/index.ts
+GEMINI_ENABLED=false EVAL_ENABLED=false node --env-file=.env server/index.ts
 ```
 
-In another terminal use `xdg-open http://127.0.0.1:3100/ops/login`. Select **Hackathon evaluation → Continue as operator**. Check the **TMS sandbox** badge, six provider identifiers and six contacts. For each case choose **Open customer chat**. Use the separate tabs and inspect the operator’s timeline after each outcome.
+In Incognito visit `http://127.0.0.1:3100/` and choose **Operations console → Hackathon evaluation → Continue as operator**. Check the **TMS sandbox** badge, six cases and six contacts. Historical attempts can correctly show zero openings within 30 minutes. Select each by reason, with the second unreachable case in **Unassigned handoffs**. Choose **Open customer chat** in a separate tab. Keep the desk open to observe messages, timeline, queues and **Overview**. The original language stays on the shipment. Use “Please continue in Hindi”, “Please continue in Tamil”, “Please continue in Hinglish” or “Please continue in English” in chat as needed. Send each bot a message before its silence handoff. The session allows 20 ordinary write attempts per minute. Pace the walkthrough and check the current chat state after any interruption.
 
 1. For the English unreachable bot ask why delivery failed and request an eligible morning. Change it to evening. Check that a bare “yes” cannot book the corrected proposal. Confirm the exact date and evening slot. Use Monday only if it is in the eligible IST window.
 2. For the Hindi address case send `मेरा पता गलत है।`, `House 42, Example Street, Example Nagar`, `Near Example Library`, a known unsupported six-digit test PIN and `Chennai` separately. Require rejection from the provider. Correct the line and landmark with `Line: 12 Synthetic Lane; Landmark: Test Gate`, then send `600010`. If that PIN is serviceable, confirm the exact displayed revision after checking all four fields. If the provider cannot supply this test pair, record the limitation and stop this acceptance.
@@ -117,75 +143,194 @@ In another terminal use `xdg-open http://127.0.0.1:3100/ops/login`. Select **Hac
 5. For refusal send `I never ordered this product.` and `No, nobody in my family ordered it either.`. Check the single household clarification. Confirm the displayed return revision once.
 6. On the unassigned handoff use **Take over**, send a policy-safe reply and verify it in chat. Only with explicit opt-out approval send `STOP: no more messages`. Local suppression must persist immediately, even if external confirmation is delayed.
 
-Expect three provisional rescues and one confirmed RTO. End the session, stop the loopback server with Ctrl+C and run this read-only acceptance check from the original shell. The command uses six fresh provider reads. It requires the expected durable action set, exact booking evidence, four address fields, a pending payment link, confirmed return, provider opt-out and a persisted human reply. Investigate any ambiguous result without repeating the write.
+Expect three provisional rescues and one confirmed RTO. Check that STOP blocks replies and that the remote action finishes. Choose **End review** and verify loss of access in every tab. After any quota cooldown, run this read-only acceptance check from the original shell with the same batch variable. Leave maintenance running for outstanding reconciliation. The command uses six fresh provider reads. It requires the expected durable action set, exact booking evidence, four address fields, a pending payment link, confirmed return, provider opt-out and a persisted human reply. Investigate any ambiguous result without repeating the write.
 
 ```bash
-SANDBOX_DESK_ADMIN=true node scripts/sandbox-desk.ts verify --batch="$batch"
-node scripts/browser-auth-admin.ts prune
-unset batch
+SANDBOX_DESK_ADMIN=true node --env-file=.env scripts/sandbox-desk.ts verify --batch="$batch"
 ```
 
 ### Authorized access to every eligible sandbox conversation
 
-Use only with an operator authorized to represent customers for **all** eligible shipments in the explicitly configured synthetic sandbox tenant. This separate signed-in path can use the existing `TMS_API_KEY` and `TMS_DEMO_TENANT_ID`. Never use it for mixed or private data. Check related shipments before STOP. The guest shortcut cannot sign in as this operator.
+**Primary hackathon setup.** Use the existing `TMS_API_KEY` and `TMS_DEMO_TENANT_ID` only after the administrator confirms exclusive control of that synthetic provider namespace, its entire stored history, future imports and permission for both reviewers to read, act and opt out across it. The guest diagnostic covered a **different** key. Neither the counts nor a fingerprint match prove provenance. Ordinary operators already see tenant-wide desk history, including closed cases.
 
-After validating the server environment above, migrate and import using the standard CLI if the synthetic NDRs have not been ingested. This uses provider reads and writes to the local database. Provision a normal operator only if needed. The CLI prompts privately for a password.
+If unsure, obtain a separate synthetic-only provider tenant and key with disjoint customers, shipments and mutation effects, a new stable ordinary demo ID and no real, guest or grader data. Require paged open NDRs with stable NDR IDs, usable AWBs, brand, original attempt timestamps, supported reasons and identifiable synthetic mobiles. Require shipment reads, PIN checks, authorized sandbox writes, idempotency and confirmation evidence. Reserve independent customers for STOP and fresh cases for bot testing. Never alias the guest key, rebind a tenant, reuse a reserved ID or point these accounts at evaluator scope.
 
-```bash
-node scripts/db-init.ts
-node scripts/tms-sync.ts --wait
-node scripts/browser-auth-admin.ts provision "$TMS_DEMO_TENANT_ID" sandbox.operator
-```
+#### Check the binding and inventory
 
-Set `SANDBOX_CHAT_OPERATOR_ID` to the authorized account UUID. The command below looks up the enabled `sandbox.operator` in the configured tenant. Substitute the authorized username for an existing account. The UUID alone grants no access. Run the following in the protected shell and use the ordinary **Sign in** form at `http://127.0.0.1:3100/ops/login`. The opening worker picks up eligible NDRs. Select any eligible open case and **Open customer chat**. Verify two independent tabs, sign out and check that further reads and writes fail. Stop with Ctrl+C.
+Run from the repository root with Node 24 and Bash. Build in a clean checkout with no environment files or secrets (`npm ci && npm run build`). Use a protected shell with tracing off. Inject `DATABASE_URL` for the runtime role, `PG_CA_FILE` if needed, separate stable 32-byte Base64 `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY`, and the approved TMS pair. For a new database run `node scripts/db-init.ts` once as migration owner and apply the [runtime grants](#aws-runtime-and-database-grants). Keep the existing 016 installation intact.
+
+Define this read-only helper once in that shell. The default reports only aggregate readiness. The `ids` mode emits exactly two UUIDs in username order. No provider calls occur.
 
 ```bash
-SANDBOX_CHAT_OPERATOR_ID="$(node --input-type=module - <<'JS'
+set +x
+unset SANDBOX_CHAT_OPERATOR_ID SANDBOX_CHAT_OPERATOR_IDS SANDBOX_DESK_API_KEY
+unset SANDBOX_DESK_ADMIN SANDBOX_DESK_SYNTHETIC_CONFIRMED
+review_check() {
+  node --input-type=module - "${1:-counts}" <<'JS'
 import { createPool } from './server/db.ts'
-import { persistenceConfig } from './server/persistence/protection.ts'
-const db = createPool()
+import { configuredDemoCredential } from './server/persistence/credentials.ts'
+import { localSyntheticTenant } from './server/persistence/demo-binding.ts'
+import { persistenceConfig, policy } from './server/persistence/protection.ts'
+import { openingReasons } from './server/ndr-policy.ts'
+let pool
 try {
-  const { rows } = await db.query(
-    `SELECT operator_id FROM browser_operators o JOIN tenants t USING (tenant_id,scope)
-     WHERE tenant_id=$1 AND o.username=$2 AND o.disabled_at IS NULL AND t.disabled_at IS NULL
-       AND t.credential_fingerprint=$3 AND t.scope='demo'`,
-    [process.env.TMS_DEMO_TENANT_ID, 'sandbox.operator', persistenceConfig().digest('tenant', process.env.TMS_API_KEY)])
-  if (rows.length === 1) process.stdout.write(rows[0].operator_id)
-  else process.exitCode = 1
-} catch { process.exitCode = 1 }
-finally { await db.end() }
+  const { tenant, apiKey } = configuredDemoCredential() ?? {}
+  if (!tenant || tenant === localSyntheticTenant || /^(eval_|sandbox-desk-|demo-public-)/.test(tenant)) throw Error()
+  const fp = persistenceConfig(process.env, 'browser').digest('tenant', apiKey)
+  pool = createPool({ statement_timeout: 10000 })
+  const { rows: [r] } = await pool.query(`
+    SELECT current_setting('server_version_num')::int / 10000 AS pg_major,
+      (SELECT count(*)::int FROM schema_migrations WHERE filename ~ '^0(0[1-9]|1[0-6])[.]sql$') AS migrations,
+      (SELECT count(*)::int FROM tenants WHERE tenant_id=$1 AND scope='demo'
+        AND disabled_at IS NULL AND credential_fingerprint=$2) AS bound,
+      (SELECT count(*)::int FROM tenants WHERE (tenant_id=$1 AND (scope<>'demo'
+        OR disabled_at IS NOT NULL OR credential_fingerprint IS DISTINCT FROM $2))
+        OR (credential_fingerprint=$2 AND tenant_id<>$1)) AS conflicts,
+      (SELECT count(*)::int FROM browser_operators WHERE username IN ('review.operator1','review.operator2')) AS names_taken,
+      (SELECT count(*)::int FROM ndr_events WHERE tenant_id=$1) AS imported,
+      (SELECT count(*)::int FROM conversations WHERE tenant_id=$1) AS conversations,
+      (SELECT count(*)::int FROM actions WHERE tenant_id=$1 AND state IN ('pending','processing','uncertain','blocked')) AS outstanding,
+      count(*) FILTER (WHERE c.conversation_id IS NULL) AS awaiting_opening,
+      count(*) FILTER (WHERE c.conversation_id IS NOT NULL AND c.revoked_at IS NULL
+        AND c.closed_at IS NULL AND n.awb !~* '^SAMPLE[0-9]+$') AS accessible
+    FROM ndr_events n LEFT JOIN conversations c USING(tenant_id,ndr_id)
+    WHERE n.tenant_id=$1 AND lower(n.status)='open' AND n.customer_ref IS NOT NULL
+      AND n.reason_code=ANY($3::text[]) AND NOT EXISTS (SELECT FROM suppressions s
+        WHERE s.tenant_id=n.tenant_id AND s.policy_scope=$4 AND
+        ((s.target_type='customer' AND s.target_ref=n.customer_ref) OR s.target_ndr_id=n.ndr_id))`,
+    [tenant, fp, openingReasons, policy])
+  const ids = process.argv[2] === 'ids'
+  if (!ids) console.log(JSON.stringify(r))
+  if (r.pg_major !== 17 || r.migrations !== 16 || r.conflicts || (!r.bound && process.argv[2] !== 'new')) throw Error()
+  if (ids) {
+    const { rows } = await pool.query(`SELECT o.operator_id FROM browser_operators o JOIN tenants t USING(tenant_id,scope)
+      WHERE tenant_id=$1 AND scope='demo' AND t.disabled_at IS NULL AND t.credential_fingerprint=$2
+      AND o.disabled_at IS NULL AND o.username IN ('review.operator1','review.operator2') ORDER BY o.username`, [tenant, fp])
+    if (rows.length !== 2) throw Error()
+    console.log(rows.map(row => row.operator_id).join(','))
+  }
+} catch { console.error('Review preflight failed. Stop and check the binding, roles and migrations.'); process.exitCode = 1 }
+finally { await pool?.end() }
 JS
-)" &&
-test -n "$SANDBOX_CHAT_OPERATOR_ID" &&
-export SANDBOX_CHAT_OPERATOR_ID &&
-HOST=127.0.0.1 PORT=3100 BROWSER_AUTH_ORIGIN=http://127.0.0.1:3100 \
-BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true PUBLIC_DEMO_ENABLED=false SANDBOX_DESK_ENABLED=false \
-DEMO_CHAT_ENABLED=true DEMO_TMS_ENABLED=true DEMO_AUTOMATION_ENABLED=true \
-TMS_POLL_ENABLED=false EVAL_ENABLED=false GEMINI_ENABLED=false node server/index.ts
-unset SANDBOX_CHAT_OPERATOR_ID
+}
+review_check
 ```
+
+Require PostgreSQL 17, 16 migrations, one bound tenant and zero conflicts. Stop on any failure. For an intentionally **new** empty ID only, run `review_check new` instead for the first check. It allows zero bindings before sync. Review outstanding work before enabling dispatch, including old opt-outs. Resolve unexpected names privately. Never reset historical records or claim an unknown account.
+
+#### Synchronize and provision
+
+With provider read authorization, stop concurrent polling and run the paced initial import. This writes the database and can queue opt-outs for suppressed customers. Require `status=complete` and rerun the check. A recent partial scan resumes at its checkpoint. For a full pass from page one after a resume, run the same command again. Investigate rejected pages or identity conflicts before starting workers.
+
+```bash
+node scripts/tms-sync.ts --wait && review_check
+```
+
+Provision each missing username once as the trusted account administrator. Inject a separate `PROVISION_DATABASE_URL` for the same database in the protected provisioning shell. Enter distinct 16–128 character passwords twice at the hidden prompts and deliver each privately. Skip provisioning if both intended accounts already exist.
+
+```bash
+(
+  set -eu
+  export DATABASE_URL="${PROVISION_DATABASE_URL:?inject provisioning connection}"
+  node scripts/browser-auth-admin.ts provision "${TMS_DEMO_TENANT_ID:?}" review.operator1
+  node scripts/browser-auth-admin.ts provision "$TMS_DEMO_TENANT_ID" review.operator2
+)
+unset PROVISION_DATABASE_URL
+```
+
+Back in the runtime shell, derive the list without reading password fields. Only the non-secret UUIDs are printed. Keep the legacy variable **unset**, even when empty. Stop on failure.
+
+```bash
+unset SANDBOX_CHAT_OPERATOR_ID SANDBOX_CHAT_OPERATOR_IDS
+SANDBOX_CHAT_OPERATOR_IDS="$(review_check ids)" &&
+  export SANDBOX_CHAT_OPERATOR_IDS &&
+  printf '%s\n' "$SANDBOX_CHAT_OPERATOR_IDS"
+```
+
+#### Start and accept
+
+Only after approval for sandbox mutations and any queued work, run the built server. The independent evaluator API flag stays off in this local example. Preserve its separate deployment setting where API grading is required.
+
+```bash
+(
+  set -eu
+  : "${SANDBOX_CHAT_OPERATOR_IDS:?run review_check ids first}"
+  export HOST=127.0.0.1 PORT=3100 BROWSER_AUTH_ORIGIN=http://127.0.0.1:3100
+  export BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true PUBLIC_DEMO_ENABLED=false SANDBOX_DESK_ENABLED=false
+  export EVAL_ENABLED=false GEMINI_ENABLED=false DEMO_AUTOMATION_SYNTHETIC=false
+  export TMS_POLL_ENABLED=true TMS_POLL_INTERVAL_MS=60000 DEMO_CHAT_ENABLED=true DEMO_TMS_ENABLED=true
+  export DEMO_AUTOMATION_ENABLED=true DEMO_AUTOMATION_INTERVAL_MS=15000
+  export REMINDER_DELAY_MS=900000 HANDOFF_DELAY_MS=900000
+  review_check
+  test "$SANDBOX_CHAT_OPERATOR_IDS" = "$(review_check ids)"
+  node server/index.ts
+)
+```
+
+1. In two independent browser profiles open `http://127.0.0.1:3100/ops/login`. Follow [Test logins](../README.md#test-logins). Expect ordinary sign-in and no guest shortcut. Compare **Overview**, a shared conversation, its messages, timeline and **Open customer chat** from each profile. An unrelated staff account gets no button or direct chat access.
+2. Sign out in one profile, check that its customer tab loses access while the other profile works, then sign back in and reopen the same history. Repeat twice per profile. Successful logins count toward five attempts per hashed bucket in five minutes and 30 per minute globally. Honor Retry-After.
+3. Rerun `review_check` in another configured shell as catch-up proceeds. Polling scans up to ten 50-record pages per tick. Quota, backlog and checkpoint position affect latency. Verify a newly supplied synthetic NDR appears after polling and opening. Only supported, identified, open, unsuppressed NDRs without a prior chat get openings. Staff chat excludes revoked conversations and SAMPLE identifiers. Historical attempts keep their original clock. [All-time metrics](ops-metrics.md) include imports without chats. Open-list polling does not reconcile provider closures.
+4. On a fresh bot-led case, change a slot before confirming and inspect the action and provider evidence. Keep uncertainty in review. Leave another fresh case silent for one reminder and unassigned handoff (15 minutes each plus worker lag). Older cases may already be human-owned. Claim one as operator 1 and verify only that owner can send human replies. Reply from the customer tab as operator 2.
+5. Test STOP last on an independently approved customer. Verify all linked conversations stop outreach, jobs cancel and remote opt-out evidence is checked separately. Logout never resets ownership, actions or suppression. To withdraw chat access, unset both UUID variables and restart. Disable compromised accounts and revoke sessions separately.
+
+For regression commands use the [disposable native harness](#disposable-local-postgresql-and-offline-application) through the restart check, in a separate provider-free checkout. The focused command is `npm test -- tests/browser-auth.test.ts tests/public-demo.test.ts tests/sandbox-writeback.test.ts tests/sandbox-inventory.test.ts`. The two-operator database checks run inside `node tests/postgres.integration.ts`.
+
+#### AWS runtime and database grants
+
+Use the existing Node 24 image with `node server/index.ts`, a single service process, private PostgreSQL 17 with verified TLS and session-preserving connections, and a same-origin HTTPS proxy. Inject the runtime secrets above from the deployment’s secret store. Keep the same two UUIDs **from that database** and the local worker flags. Override `HOST=0.0.0.0`, `PORT=3000`, `NODE_ENV=production`, `BROWSER_AUTH_ORIGIN=https://your-review-host` (replace with the exact origin, no trailing slash) and `BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=false`. Omit guest keys, admin flags and provisioning credentials. Allow outbound HTTPS to the [configured TMS host](../server/tms/read-json.ts) and private database access. Preserve Origin and conversation headers, redact paths, cookies, bodies and credentials, bound proxy requests and verify secure cookies, backups, retention and worker health. Preview health alone cannot establish readiness.
+
+Run as database owner in an already connected `psql` session after migrations. This example assumes a dedicated synthetic database with schema `public`, two existing non-owner roles, a trusted search path and no broader inherited grants. Adapt names to the installation. The provisioning role uses tenant row locks. The runtime needs a column UPDATE privilege for operator row locks, and `scope` is constrained to demo. Job SQL references inventory even with guests off. Grant no inventory writes, grant issuance, operator creation or DDL to the runtime.
+
+```sql
+\set ON_ERROR_STOP on
+BEGIN;
+GRANT CONNECT ON DATABASE :"DBNAME" TO ndr_runtime, ndr_provisioner;
+GRANT USAGE ON SCHEMA public TO ndr_runtime, ndr_provisioner;
+GRANT SELECT, UPDATE (credential_fingerprint) ON public.tenants TO ndr_provisioner;
+GRANT SELECT (username), INSERT (operator_id, tenant_id, username, password_salt, password_hash)
+  ON public.browser_operators TO ndr_provisioner;
+GRANT SELECT ON public.schema_migrations, public.browser_operators, public.browser_customer_grants TO ndr_runtime;
+GRANT UPDATE (scope) ON public.browser_operators TO ndr_runtime;
+GRANT UPDATE (redeemed_at) ON public.browser_customer_grants TO ndr_runtime;
+GRANT SELECT, INSERT, UPDATE (credential_fingerprint) ON public.tenants TO ndr_runtime;
+GRANT SELECT, INSERT, UPDATE ON public.ndr_events, public.ndr_poll_progress, public.conversations,
+  public.proposals, public.actions, public.scheduled_jobs, public.suppressions, public.tms_rate_limits,
+  public.browser_login_limits TO ndr_runtime;
+GRANT SELECT, INSERT, UPDATE (revoked_at) ON public.browser_operator_sessions, public.browser_customer_sessions TO ndr_runtime;
+GRANT SELECT, INSERT, UPDATE (purge_after) ON public.messages TO ndr_runtime;
+GRANT SELECT, INSERT ON public.timeline_events, public.reattempt_attempts, public.reattempt_replays TO ndr_runtime;
+GRANT USAGE ON SEQUENCE public.timeline_events_event_id_seq TO ndr_runtime;
+GRANT SELECT (tenant_id,batch_id,conversation_id) ON public.sandbox_cases TO ndr_runtime;
+GRANT SELECT (tenant_id,batch_id,token_digest,operator_id,ended_at,retired_at,expires_at)
+  ON public.sandbox_desks TO ndr_runtime;
+GRANT EXECUTE ON FUNCTION public.reserve_tms_attempt(bytea,integer),
+  public.reattempt_authorized(text,text,uuid,integer,bigint,text),
+  public.delivery_action_authorized(text,text,uuid,integer,bigint,text,text) TO ndr_runtime;
+COMMIT;
+```
+
+Keep migrations, grant issuance, pruning and retention under separate trusted administration. Test the restricted roles before switching traffic. If using a shared installation, review existing access and isolation with the owner first. These grants are additive and do not remove inherited rights.
 
 ### Stock, deployment and rollback
 
-> **Important feasibility caveat.** The connected inventory strategy (pre-provisioned six-case batches with a 10-minute unassigned shelf life and 30-minute non-recycling assignments) still requires separate live feasibility and unattended availability review before public or continuous evaluation. The five-minute replenishment example below is an illustrative manual/bounded command only and is **not** production-ready or verified against sustained live sandbox traffic.
+**Finite capacity through 31 January 2027.** Pre-provision during a trusted preparation window. Each batch consumes six distinct customers, shipments and NDRs for exactly one 30-minute assignment. A batch reserved on 27 December retains local eligibility for 45 days, through 31 January, subject to revalidation. No refresh job is needed to extend it. Twelve ready batches can serve at most twelve new reviewers, or eleven after one acceptance run. Resumes consume no additional stock. End, expiry and abandoned starts after assignment permanently consume the batch.
 
-After live acceptance and separate feasibility review, an administrator may test this bounded job from a trusted scheduler (with an explicit end date and spending limit) — do not schedule it unattended before validating provider support, quotas and fixture budget. It creates at most one batch if no fresh batch remains. Choose a lower cadence or restrict active hours for smaller fixture budgets. Failure or repeated shared identities should stop scheduling and alert an administrator. No scheduler is installed by the application.
+For remaining independently eligible counts, the session ceiling is `min(floor(unreachable / 2), address, COD, deferred, refusal)`. The 750-record partial observation alone establishes no usable capacity. Count confirmed local stock with `status` and budget for attrition. At most 64 unassigned batches including builds, four recent unassigned reservations per ten minutes and 160 requests that reserve a batch per rolling day are admitted per tenant. Failed reservations count toward recent and daily limits. At most 16 assignments are active at once. Shared background work stops at 24 of 30 requests per key per rolling minute. The scan costs one desk request per page plus two desk and one control request per checked candidate before retries. A full walkthrough requires additional interactive quota. Admission rate, provider stability and finite stock limit availability.
+
+**Optional bounded replenishment.** After live acceptance, an external trusted scheduler can run the command below once per slot, for example hourly until 31 January IST, with a finite run budget. Supply a persistent new UUID per scheduled slot as `slot_uuid`, reusing it for retries of that same request. No scheduler is installed. Each call adds at most one preseeded batch when fewer than twelve are locally ready. A competing build, incomplete request, shortfall, uncertainty, quota error or inventory limit should stop scheduling and alert the administrator. Preserve all reservations and receipts. Never generate a replacement ID to bypass a failure.
 
 ```bash
-batch="$(node -p 'crypto.randomUUID()')"
-SANDBOX_DESK_ADMIN=true node scripts/sandbox-desk.ts replenish --batch="$batch" --allow-write
+SANDBOX_DESK_ADMIN=true SANDBOX_DESK_SYNTHETIC_CONFIRMED=true \
+  node --env-file=.env scripts/sandbox-desk.ts replenish --batch="${slot_uuid:?supply a stable slot UUID}" --allow-write --source=preseeded
 ```
 
-**Reminder lifecycle distinction.**
-- **Normal imported NDR workflow:** Unchanged. `openDemoConversation()` / `openLockedDemoConversation()` saves the opening message and immediately schedules the reminder using `REMINDER_DELAY_MS` (default `900000` ms / 15 min), followed by `silence_handoff` using `HANDOFF_DELAY_MS` (default `900000` ms / 15 min) from reminder completion.
-- **Connected sandbox initial provisioning:** `provisionDesk()` saves the truthful opening message and its original timestamp **without** starting a reminder countdown. Maintenance skips unassigned live inventory in `claimNextJob()` and releases any legacy unassigned lease back to `pending` in `completeJob()` rather than permanently cancelling it as stale.
-- **Connected sandbox workspace assignment:** `start()` schedules reminders atomically inside the assignment transaction relative to the assignment timestamp, using dedicated `SANDBOX_DESK_REMINDER_DELAY_MS` (default `600000` ms / 10 min) and `SANDBOX_DESK_HANDOFF_DELAY_MS` (default `600000` ms / 10 min). Both transitions fit inside the 30-minute assignment with at least 60 seconds of headroom without altering normal imported NDR timing; connected timing validation applies only when connected mode or its admin CLI is enabled. Assignment re-anchors both `pending` and any pre-assignment `leased` reminder rows (clearing stale leases and restoring `attempt_count`); legitimately cancelled, completed, review, suppressed, replied, closed or human-owned rows are never revived. `completeJob()` rechecks active unexpired desk assignment on the final completion write and before handoff/takeover writes. Customer reply, STOP, human takeover, closure, revocation and expired/retired assignments cancel reminders as before.
+Provisioning has a five-minute commit window. New inventory holds empty conversations, the original provider attempt time and a keyed baseline. A new start leases one batch for 20 seconds and performs bounded reads outside PostgreSQL transactions for up to 15 seconds. Confirmed drift withdraws that batch. The comparison covers the full shipment response, so even a volatile provider field can invalidate stock. Validate snapshot stability before preparing multiple batches. A failed read leaves no assignment. After a final locked check, opening messages, timeline events, five reminders and one unassigned handoff commit with the session. Connected reminders default to ten minutes from assignment and handoff to ten minutes from reminder completion. Existing reply, STOP, takeover and expiry rules still apply. Normal imported NDRs retain the independent 15 + 15 minute defaults.
 
-Inventory is finite. The admission limits are four recent unassigned reservations in ten minutes and 160 reservations per rolling day per dedicated tenant, including failures. At a ten-minute stock lifetime, continuous restocking can consume about 144 batches per day even with little traffic. A full batch normally costs 18 desk-key requests and six existing-key lookups. Background work stops at 24 of 30 requests per key per rolling minute, including retries and competing ingestion. Respect `Retry-After`. Browser refresh and polling read the database. Assignment lasts 30 minutes and never recycles. The sixth case is already queued. Every maintenance pass runs delivery recovery/opt-out dispatch (opt-out first with a reserved recovery sub-budget, sequentially per target), at most one desk retirement and the automation tick **sequentially** with sub-budgets, keeping maintenance peak connection demand at 1 of the browser pool's 4 connections, propagating deadlines through `budgetedTransaction()` (checkout, locks and SQL/transaction timeouts), isolating failed steps, and cancelling cleanly on shutdown. Run bounded `node scripts/browser-auth-admin.ts prune` for expired session rows and monitor database growth and retention separately.
+Maintenance still handles delivery recovery, opt-out, retirement and automation sequentially with bounded budgets. Run bounded `node scripts/browser-auth-admin.ts prune` for expired session rows and monitor retention separately. At the end of evaluation, stop replenishment, drain outstanding work and disable guest access.
 
-Use the existing Node 24 multi-stage Dockerfile and PostgreSQL 17. Build for the host architecture, including `linux/arm64` on the ARM host. The image contains the CLI and migrations. Keep secrets outside build context, frontend and logs. Apply migration `015` before switching traffic. Run a single server process behind same-origin HTTPS, exact `BROWSER_AUTH_ORIGIN`, no HTTP exception, port 3000 and trusted proxy limits. Review [permissions and read-only preflight SQL](SECURITY.md#connected-sandbox-database-preflight-migration-015). Browser pool maximum is four (connected maintenance peaks at one connection sequentially, leaving three for interactive traffic), shared quota pool two per process, offline mode one dedicated temporary connection, configured demo automation three and ordinary ingestion up to five during a scan. Budget separately for evaluator, administration and monitoring. Do not use transaction pooling for session-dependent operations.
+Use the existing Node 24 multi-stage Dockerfile and PostgreSQL 17. Build for the host architecture, including `linux/arm64` on the ARM host. The image contains the CLI and migrations. Keep secrets outside build context, frontend and logs. Apply migration `016` and the restricted grants before switching traffic. Avoid mixed application versions. Allow at least 25 seconds for the start request at the proxy. Run a single server process behind same-origin HTTPS, exact `BROWSER_AUTH_ORIGIN`, no HTTP exception, port 3000 and trusted proxy limits. Review [permissions and read-only preflight SQL](SECURITY.md#connected-sandbox-database-preflight-migration-016). Browser pool maximum is four (connected maintenance peaks at one connection sequentially, leaving three for interactive traffic), shared quota pool two per process, offline mode one dedicated temporary connection, configured demo automation three and ordinary ingestion up to five during a scan. Budget separately for evaluator, administration and monitoring. Do not use transaction pooling for session-dependent operations.
 
-Rollback starts by stopping replenishment and new traffic. Let in-flight requests and committed opt-outs reconcile. Disable both guest flags, clear the operator UUID and optional Gemini flag, restart or restore the prior image, and keep all migrations, stable keys, suppression rows, audit data and reservations. For emergency revocation disable the affected tenant or revoke operator sessions. Check pending actions before restoring access. Never replay uncertain writes, reset identities or drop the database as a rollback. There is no remote fixture deletion contract.
+Rollback starts by stopping replenishment and new traffic. Let in-flight requests and committed opt-outs reconcile. Disable both guest flags, clear both staff chat UUID settings and the optional Gemini flag, restart or restore the prior image, and keep all migrations, stable keys, suppression rows, audit data and reservations. For emergency revocation disable the affected tenant or revoke operator sessions. Check pending actions before restoring access. Never replay uncertain writes, reset identities or drop the database as a rollback. There is no remote fixture deletion contract.
 
 ### Independent review before release
 

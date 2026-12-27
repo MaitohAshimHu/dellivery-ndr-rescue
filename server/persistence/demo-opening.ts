@@ -98,7 +98,7 @@ export async function openDemoConversation(
 // Caller holds the tenant lock so ingestion, opening and assignment can commit together.
 export async function openLockedDemoConversation(
   client: PoolClient, store: Pick<Store, 'pool' | 'config' | 'budget' | 'signal'>,
-  { tenant, credentialFingerprint }: DemoTenantBinding, ndr: string,
+  { tenant, credentialFingerprint }: DemoTenantBinding, ndr: string, reserveOnly = false,
 ): Promise<DemoOpeningOutcome> {
   const scope = 'demo' as const
   const { rows: [shipment] } = await client.query<{ reason: string; language: string | null }>(
@@ -121,6 +121,8 @@ export async function openLockedDemoConversation(
   const ref = { tenant, scope, id: randomUUID() }
   await client.query(`INSERT INTO conversations(tenant_id,scope,conversation_id,ndr_id,language)
     VALUES ($1,$2,$3,$4,$5)`, [tenant, scope, ref.id, ndr, shipment.language])
+  // The inventory FK needs a conversation. No contact or timer until assignment.
+  if (reserveOnly && isSandboxDesk(tenant)) return 'created'
   await event(client, { ...ref, ndr }, 'conversation_started')
 
   const row = await readConversation(client, ref)

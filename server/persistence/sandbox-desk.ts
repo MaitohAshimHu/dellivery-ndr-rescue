@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
+import { openingCopy } from '../conversation-copy.ts'
+import { supportsOpening } from '../ndr-policy.ts'
+import { revalidateDesk, type Candidate, type DeskReads } from '../tms/desk-inventory.ts'
+import { openingMessage, takeOver } from './conversations.ts'
 import { isValidApiKey } from '../tms/request-values.ts'
 import { browserTokenPattern, newBrowserToken } from './browser-operators.ts'
 import { scheduleReminder } from './jobs.ts'
 import { exerciseCapacity, exerciseSeconds } from './public-demo.ts'
-import { close, eligible, inTransaction, lockTenant, readConversation, type Store } from './records.ts'
+import { close, eligible, event, inTransaction, lockTenant, readConversation, type Store } from './records.ts'
 import { ConfigurationError, maxSandboxReminderBudgetMs, policy, type Config } from './protection.ts'
 
 export function deskCredential(env: NodeJS.ProcessEnv, config: Config) {
@@ -17,43 +21,67 @@ export function deskCredential(env: NodeJS.ProcessEnv, config: Config) {
 
 export type DeskStore = Store & { demoCredential: NonNullable<Store['demoCredential']> }
 
-// A batch only becomes visible after all six independently verified shipments
-// have been ingested. Never allocate from a previous session, even after expiry.
-const inventory = `SELECT d.batch_id, array_agg(f.conversation_id ORDER BY f.position) AS ids
+interface Batch {
+  batch_id: string
+  ids: string[]
+  inventory_seal: Buffer
+  records: (Omit<Candidate, 'customer'> & { customer: string })[]
+}
+
+export const stockLimit = 64
+const validAge = "created_at>clock_timestamp()-interval '45 days'"
+const expired = `ended_at IS NOT NULL OR expires_at<=statement_timestamp() OR
+  (token_digest IS NULL AND ready_at IS NOT NULL AND CASE WHEN inventory_seal IS NULL
+    THEN d.created_at<=statement_timestamp()-interval '10 minutes' ELSE NOT (d.${validAge}) END)`
+
+// A legacy opening, earlier grant, action or inbound message disqualifies the
+// entire batch. Re-run the exact query under the tenant lock after remote reads.
+const inventory = `SELECT d.batch_id,d.inventory_seal,array_agg(f.conversation_id ORDER BY f.position) AS ids,
+    jsonb_agg(jsonb_build_object('awb',f.awb,'ndrId',f.ndr_id,'customer',encode(f.customer_ref,'hex'),
+      'reasonCode',n.reason_code,'status',n.status,'brand',n.brand,'preferredLanguage',n.preferred_language,
+      'attemptedAt',n.attempted_at) ORDER BY f.position) AS records
   FROM sandbox_desks d JOIN sandbox_cases f USING(tenant_id,batch_id)
   JOIN conversations c USING(tenant_id,conversation_id,ndr_id)
   JOIN ndr_events n USING(tenant_id,ndr_id)
   JOIN tenants t USING(tenant_id,scope)
-  WHERE d.tenant_id=$1 AND d.token_digest IS NULL AND d.ended_at IS NULL
-    AND d.created_at>statement_timestamp()-interval '10 minutes' AND d.ready_at IS NOT NULL
+  WHERE d.tenant_id=$1 AND d.token_digest IS NULL AND d.ended_at IS NULL AND d.retired_at IS NULL
+    AND d.${validAge} AND d.ready_at IS NOT NULL AND d.inventory_seal IS NOT NULL
+    AND CASE WHEN $4::uuid IS NULL THEN d.check_until IS NULL OR d.check_until<=clock_timestamp()
+      ELSE d.batch_id=$4 AND d.check_until=$5::timestamptz AND d.check_until>clock_timestamp() END
     AND c.scope='demo' AND t.disabled_at IS NULL AND t.credential_fingerprint=$2
+    AND NOT EXISTS (SELECT FROM tenants other WHERE other.credential_fingerprint=$2 AND other.tenant_id<>$1)
     AND f.customer_ref=n.customer_ref AND f.awb=n.awb AND lower(n.status)='open'
-    AND c.owner=CASE WHEN f.position=6 THEN 'human' ELSE 'bot' END AND c.owner_ref IS NULL
+    AND c.owner='bot' AND c.owner_ref IS NULL AND c.version=1 AND c.action_version IS NULL
+    AND c.language IS NOT DISTINCT FROM n.preferred_language
     AND c.closed_at IS NULL AND c.revoked_at IS NULL AND c.last_inbound_at IS NULL
-    AND c.state='open' AND c.next_message_seq=2 AND c.current_proposal_version IS NULL
-    AND EXISTS (SELECT FROM messages m WHERE m.conversation_id=c.conversation_id AND m.sequence_no=1
-      AND m.actor='assistant' AND m.content_ciphertext IS NOT NULL)
+    AND c.state='open' AND c.next_message_seq=1 AND c.current_proposal_version IS NULL
+    AND NOT EXISTS (SELECT FROM messages m WHERE m.conversation_id=c.conversation_id)
+    AND NOT EXISTS (SELECT FROM proposals p WHERE p.conversation_id=c.conversation_id)
     AND NOT EXISTS (SELECT FROM actions a WHERE a.tenant_id=n.tenant_id AND a.ndr_id=n.ndr_id)
     AND NOT EXISTS (SELECT FROM browser_customer_sessions s WHERE s.conversation_id=c.conversation_id)
     AND NOT EXISTS (SELECT FROM browser_customer_grants g WHERE g.conversation_id=c.conversation_id)
     AND NOT EXISTS (SELECT FROM suppressions s WHERE s.tenant_id=n.tenant_id AND s.policy_scope=$3
       AND (s.target_ndr_id=n.ndr_id OR (s.target_type='customer' AND s.target_ref=n.customer_ref)))
-  GROUP BY d.tenant_id,d.batch_id HAVING count(*)=6 ORDER BY d.created_at LIMIT 4`
+  GROUP BY d.tenant_id,d.batch_id HAVING count(*)=6 ORDER BY d.created_at,d.batch_id LIMIT ${stockLimit}`
 
-export function readyDesks(db: PoolClient | Pool, store: DeskStore) {
-  return db.query<{ batch_id: string; ids: string[] }>(inventory,
-    [store.demoCredential.tenant, store.config.digest('tenant', store.demoCredential.apiKey), policy])
+export function readyDesks(db: PoolClient | Pool, store: DeskStore, batch?: string, lease?: string) {
+  return db.query<Batch>(inventory,
+    [store.demoCredential.tenant, store.config.digest('tenant', store.demoCredential.apiKey), policy, batch, lease])
 }
 
-// One expired or stranded batch per pass. Preserve evidence, suppressions and
+export function deskValidator(reads: DeskReads) {
+  return (store: DeskStore, batch: Batch) => revalidateDesk(store, reads, batch.batch_id,
+    batch.records.map(r => ({ ...r, customer: Buffer.from(r.customer, 'hex') })), batch.inventory_seal)
+}
+
+// One ended or expired batch per pass. Leave incomplete reservations untouched. Preserve evidence, suppressions and
 // outstanding reconciliation. Expiry itself is enforced synchronously on use.
 export async function retireExpiredDesk(store: DeskStore) {
   const { pool, config, demoCredential: { tenant, apiKey } } = store
   return inTransaction(pool, async db => {
     const found = await db.query(`SELECT d.batch_id FROM sandbox_desks d JOIN tenants t USING(tenant_id)
       WHERE d.tenant_id=$1 AND d.retired_at IS NULL AND t.disabled_at IS NULL AND t.credential_fingerprint=$2
-        AND (d.ended_at IS NOT NULL OR d.expires_at<=statement_timestamp()
-          OR (d.token_digest IS NULL AND d.created_at<=statement_timestamp()-interval '10 minutes'))
+        AND (${expired})
       ORDER BY d.created_at LIMIT 1`, [tenant, config.digest('tenant', apiKey)])
     const batch = found.rows[0]?.batch_id
     if (!batch) return false
@@ -61,7 +89,7 @@ export async function retireExpiredDesk(store: DeskStore) {
     const retired = await db.query(`UPDATE sandbox_desks d SET ended_at=coalesce(ended_at,clock_timestamp()),
         retired_at=clock_timestamp()
       WHERE tenant_id=$1 AND batch_id=$2 AND retired_at IS NULL
-      AND (ended_at IS NOT NULL OR expires_at<=statement_timestamp() OR token_digest IS NULL)
+      AND (${expired})
       AND EXISTS (SELECT FROM tenants t WHERE t.tenant_id=d.tenant_id AND t.credential_fingerprint=$3)`,
     [tenant, batch, config.digest('tenant', apiKey)])
     if (!retired.rowCount) return false
@@ -77,7 +105,7 @@ export async function retireExpiredDesk(store: DeskStore) {
   }, store.budget)
 }
 
-export function createSandboxDesk(store: DeskStore) {
+export function createSandboxDesk(store: DeskStore, validate?: ReturnType<typeof deskValidator>) {
   const { pool, config, demoCredential: { tenant, apiKey } } = store
   if (!Number.isSafeInteger(config.sandboxReminderMs) || !Number.isSafeInteger(config.sandboxHandoffMs) ||
       config.sandboxReminderMs < 1 || config.sandboxHandoffMs < 1 ||
@@ -97,7 +125,7 @@ export function createSandboxDesk(store: DeskStore) {
        FROM sandbox_desks d JOIN sandbox_cases f USING(tenant_id,batch_id)
        JOIN conversations c USING(tenant_id,conversation_id,ndr_id)
        JOIN ndr_events n USING(tenant_id,ndr_id) JOIN tenants t USING(tenant_id,scope)
-       WHERE d.tenant_id=$1 AND d.token_digest=$2 AND d.ended_at IS NULL AND d.expires_at>clock_timestamp()
+       WHERE d.tenant_id=$1 AND d.token_digest=$2 AND d.retired_at IS NULL AND d.ended_at IS NULL AND d.expires_at>clock_timestamp()
          AND t.credential_fingerprint=$3 AND t.disabled_at IS NULL AND c.revoked_at IS NULL AND c.scope='demo'
          AND n.awb=f.awb AND n.customer_ref=f.customer_ref
        ORDER BY f.position`, [tenant, digest(token), fingerprint])
@@ -179,21 +207,52 @@ export function createSandboxDesk(store: DeskStore) {
     inFlightUnmatched++
     let allocated = false
     try {
-      return await inTransaction(pool, async db => {
+      const capacity = async (db: PoolClient) => {
         await lockTenant(db, { tenant, scope: 'demo' })
         pruneWindows()
-        if (allocations.length >= maxAllocationsPerMinute ||
-            unmatchedAttempts.length >= maxUnmatchedPerMinute) {
-          return { kind: 'limited' } as const
-        }
+        if (allocations.length >= maxAllocationsPerMinute || unmatchedAttempts.length >= maxUnmatchedPerMinute)
+          return 'limited'
         const active = await db.query(`SELECT FROM sandbox_desks WHERE tenant_id=$1 AND ended_at IS NULL
           AND expires_at>clock_timestamp() LIMIT $2`, [tenant, exerciseCapacity])
-        if (active.rowCount === exerciseCapacity) {
-          recordUnmatched()
-          return { kind: 'busy' } as const
-        }
+        if (active.rowCount === exerciseCapacity) return 'busy'
+      }
+      const claim = await inTransaction(pool, async db => {
+        const blocked = await capacity(db)
+        if (blocked) return blocked
         const batch = (await readyDesks(db, store)).rows[0]
-        if (!batch) {
+        if (!batch || !validate) return 'busy'
+        const result = await db.query<{ lease: string }>(
+          `UPDATE sandbox_desks SET check_until=clock_timestamp()+interval '20 seconds'
+           WHERE tenant_id=$1 AND batch_id=$2 AND token_digest IS NULL AND ended_at IS NULL
+             AND retired_at IS NULL AND ${validAge} AND (check_until IS NULL OR check_until<=clock_timestamp())
+           RETURNING check_until::text AS lease`, [tenant, batch.batch_id])
+        const lease = result.rows[0]?.lease
+        return lease ? { batch, lease, validate } : 'busy'
+      })
+      if (typeof claim === 'string') {
+        recordUnmatched()
+        return { kind: claim } as const
+      }
+      // Never hold a DB session over provider I/O. Uncertain reads leave only a
+      // short lease. Confirmed drift permanently withdraws this reservation.
+      const checked = await claim.validate(store, claim.batch)
+      if (checked !== 'valid') {
+        if (checked === 'changed') await pool.query(`UPDATE sandbox_desks SET ended_at=clock_timestamp()
+          WHERE tenant_id=$1 AND batch_id=$2 AND check_until=$3 AND token_digest IS NULL AND ended_at IS NULL`,
+        [tenant, claim.batch.batch_id, claim.lease])
+        recordUnmatched()
+        return { kind: 'busy' } as const
+      }
+      return await inTransaction(pool, async db => {
+        const blocked = await capacity(db)
+        if (blocked) {
+          recordUnmatched()
+          return { kind: blocked } as const
+        }
+        const batch = (await readyDesks(db, store, claim.batch.batch_id, claim.lease)).rows[0]
+        if (!batch || !batch.inventory_seal.equals(claim.batch.inventory_seal) ||
+            JSON.stringify(batch.records) !== JSON.stringify(claim.batch.records) ||
+            batch.ids.some((id, i) => id !== claim.batch.ids[i])) {
           recordUnmatched()
           return { kind: 'busy' } as const
         }
@@ -204,12 +263,12 @@ export function createSandboxDesk(store: DeskStore) {
         allocated = true
         const token = newBrowserToken()
         const assigned = await db.query<{ expires_at: Date; assigned_at: string }>(
-          `UPDATE sandbox_desks SET token_digest=$3,operator_id=$4,
+          `UPDATE sandbox_desks SET token_digest=$3,operator_id=$4,check_until=NULL,
             expires_at=statement_timestamp()+$5*interval '1 second',reset_at=statement_timestamp()+interval '60 seconds'
           WHERE tenant_id=$1 AND batch_id=$2 AND token_digest IS NULL AND ended_at IS NULL
-            AND created_at>clock_timestamp()-interval '10 minutes'
+            AND retired_at IS NULL AND ${validAge} AND check_until=$6 AND check_until>clock_timestamp()
           RETURNING expires_at,(expires_at-$5*interval '1 second')::text AS assigned_at`,
-          [tenant, batch.batch_id, digest(token), randomUUID(), exerciseSeconds],
+          [tenant, batch.batch_id, digest(token), randomUUID(), exerciseSeconds, claim.lease],
         )
         if (assigned.rowCount !== 1) throw Error('Assignment conflict')
         const { expires_at: expiresAt, assigned_at: assignedAt } = assigned.rows[0]!
@@ -217,18 +276,20 @@ export function createSandboxDesk(store: DeskStore) {
         await db.query(`INSERT INTO browser_customer_sessions(token_digest,tenant_id,conversation_id,expires_at)
           SELECT d,$1,c,$2 FROM unnest($3::uuid[],$4::bytea[]) AS cases(c,d)`,
         [tenant, expiresAt, batch.ids, digests])
-        // Anchor eligible bot-owned reminders atomically to assignment time, clearing
-        // any pre-assignment pending or leased state. Human-owned cases (position 6)
-        // and any legitimately completed/cancelled/review rows are untouched.
-        for (const id of batch.ids) {
+        for (const [index, id] of batch.ids.entries()) {
           const ref = { tenant, scope: 'demo' as const, id }
-          const row = await readConversation(db, ref)
-          if (row && eligible(row)) {
-            await scheduleReminder({ ...store, transactionClient: db }, ref, row.version, {
-              reschedulePending: true,
-              assignedAt,
-            })
-          }
+          const row = await readConversation(db, ref, true)
+          if (!row || !eligible(row) || !supportsOpening(row.reasonCode) || row.sequence !== '1')
+            throw Error('Assignment unavailable')
+          await event(db, row, 'conversation_started')
+          if (!await openingMessage(db, config, row, openingCopy(row.reasonCode, row.language), false))
+            throw Error('Opening unavailable')
+          const opened = await readConversation(db, ref)
+          if (!opened) throw Error('Opening unavailable')
+          if (index === 5) await takeOver(db, opened, null)
+          else await scheduleReminder({ ...store, transactionClient: db }, ref, opened.version, {
+            reschedulePending: true, assignedAt,
+          })
         }
         const exercise = await resolve(token, db)
         if (!exercise) throw Error('Assignment unavailable')
@@ -246,7 +307,7 @@ export function createSandboxDesk(store: DeskStore) {
     const result = await pool.query(`UPDATE sandbox_desks SET writes=writes+1,
       recent=CASE WHEN reset_at<=now() THEN 1 ELSE recent+1 END,
       reset_at=CASE WHEN reset_at<=now() THEN now()+interval '60 seconds' ELSE reset_at END
-      WHERE tenant_id=$1 AND token_digest=$2 AND ended_at IS NULL AND expires_at>clock_timestamp()
+      WHERE tenant_id=$1 AND token_digest=$2 AND ended_at IS NULL AND retired_at IS NULL AND expires_at>clock_timestamp()
         AND writes<120 AND (reset_at<=now() OR recent<20)`, [tenant, digest(token)])
     return result.rowCount === 1
   }

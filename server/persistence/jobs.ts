@@ -198,8 +198,12 @@ export function completeJob(store: Store, claim: Job, credentialFingerprint?: Bu
       `SELECT kind,expected_version FROM scheduled_jobs WHERE ${liveClaim} FOR UPDATE`, key,
     )
     if (!job) return false
+    // A pre-assignment reminder can target the version after the first opening.
+    // This exception only releases a lease. It never authorizes completion.
+    const beforeOpening = job.kind === 'reminder' && row.version === '1' &&
+      row.sequence === '1' && job.expected_version === '2'
     if (isSandboxDesk(row.tenant) && eligible(row) && !row.hasInbound &&
-        row.version === job.expected_version && row.state === 'open') {
+        (row.version === job.expected_version || beforeOpening) && row.state === 'open') {
       const { rows: [desk] } = await client.query<{ unassigned_live: boolean }>(
         `SELECT (d.token_digest IS NULL AND d.ended_at IS NULL AND d.retired_at IS NULL) AS unassigned_live
          FROM sandbox_cases f JOIN sandbox_desks d USING (tenant_id,batch_id)

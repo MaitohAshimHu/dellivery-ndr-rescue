@@ -12,7 +12,7 @@ import { claimJob, claimNextJob, completeJob } from '../server/persistence/jobs.
 import { confirmProposal, loadProposal } from '../server/persistence/proposals.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import { bindTenant, inTransaction, lockTenant, readConversation, type Ref } from '../server/persistence/records.ts'
-import { createSandboxDesk, deskCredential, readyDesks, retireExpiredDesk, type DeskStore } from '../server/persistence/sandbox-desk.ts'
+import { createSandboxDesk, deskCredential, deskValidator, readyDesks, retireExpiredDesk, type DeskStore } from '../server/persistence/sandbox-desk.ts'
 import { recordStop } from '../server/persistence/suppressions.ts'
 import { postgresLimiter } from '../server/tms/postgres-rate-limiter.ts'
 import { createTmsReliability } from '../server/tms/reliability.ts'
@@ -340,8 +340,8 @@ export async function sandboxDeskConcurrencyChecks(
     const transport1 = makeAdmittingTransport()
     const env1A = makeEnv(poolA, cfg1, key1)
     const env1B = makeEnv(poolB, cfg1, key1)
-    const desk1A = createSandboxDesk(env1A.store)
-    const desk1B = createSandboxDesk(env1B.store)
+    const desk1A = createSandboxDesk(env1A.store, deskValidator({ control: controlKey, request: tms1.request, transport: makeAdmittingTransport() }))
+    const desk1B = createSandboxDesk(env1B.store, deskValidator({ control: controlKey, request: tms1.request, transport: makeAdmittingTransport() }))
     assert.equal(await provisionDesk(env1A.store, randomUUID(), controlKey, tms1.request, transport1), 'provisioned')
     assert.equal((await readyDesks(poolA, env1A.store)).rowCount, 1)
 
@@ -470,8 +470,8 @@ export async function sandboxDeskConcurrencyChecks(
     }
     const env3A = makeEnv(poolA, cfg3, key3)
     const env3B = makeEnv(poolB, cfg3, key3)
-    const desk3A = createSandboxDesk(env3A.store)
-    const desk3B = createSandboxDesk(env3B.store)
+    const desk3A = createSandboxDesk(env3A.store, deskValidator({ control: controlKey, request: tms3.request, transport: makeAdmittingTransport(reserve3) }))
+    const desk3B = createSandboxDesk(env3B.store, deskValidator({ control: controlKey, request: tms3.request, transport: makeAdmittingTransport(reserve3) }))
     const turn3A = makeTurn(env3A.store, tms3.request, makeAdmittingTransport(reserve3))
     stage('sandbox_concur_end_vs_dispatch_provision')
     syncDiag3()
@@ -637,7 +637,7 @@ export async function sandboxDeskConcurrencyChecks(
     const tms4 = createFakeSandboxTms({ deskKey: key4, controlKey, prefix: 'RACE4_' })
     const env4A = makeEnv(poolA, cfg4, key4)
     const env4B = makeEnv(poolB, cfg4, key4)
-    const desk4A = createSandboxDesk(env4A.store)
+    const desk4A = createSandboxDesk(env4A.store, deskValidator({ control: controlKey, request: tms4.request, transport: makeAdmittingTransport() }))
     const batch4a = randomUUID()
     assert.equal(await provisionDesk(env4A.store, batch4a, controlKey, tms4.request, makeAdmittingTransport()), 'provisioned')
     const barrier4a = await barrierPool.connect()
@@ -652,7 +652,7 @@ export async function sandboxDeskConcurrencyChecks(
         competing: [startTracker],
         onFailure: reportBarrier,
       })
-      await barrier4a.query(`UPDATE sandbox_desks SET created_at=clock_timestamp()-interval '11 minutes' WHERE batch_id=$1`, [batch4a])
+      await barrier4a.query(`UPDATE sandbox_desks SET created_at=clock_timestamp()-interval '46 days' WHERE batch_id=$1`, [batch4a])
       await barrier4a.query('COMMIT')
       expiredStartResult = await startPending
     } catch (error) {
@@ -794,7 +794,7 @@ export async function sandboxDeskConcurrencyChecks(
     stage('sandbox_concur_spend_limits_minute')
     const batch5 = randomUUID()
     assert.equal(await provisionDesk(env4A.store, batch5, controlKey, tms4.request, makeAdmittingTransport()), 'provisioned')
-    const desk4B = createSandboxDesk(env4B.store)
+    const desk4B = createSandboxDesk(env4B.store, deskValidator({ control: controlKey, request: tms4.request, transport: makeAdmittingTransport() }))
     const start5 = await desk4A.start()
     assert(start5.kind === 'ready' && start5.token)
     await pool.query(`UPDATE sandbox_desks SET writes=0,recent=17,reset_at=clock_timestamp()+interval '60 seconds' WHERE batch_id=$1`, [batch5])
@@ -1043,7 +1043,7 @@ export async function sandboxDeskConcurrencyChecks(
     }
     const env8bA = makeEnv(poolA, cfg8b, key8b)
     const env8bB = makeEnv(poolB, cfg8b, key8b)
-    const desk8b = createSandboxDesk(env8bA.store)
+    const desk8b = createSandboxDesk(env8bA.store, deskValidator({ control: controlKey, request: tms8b.request, transport: makeAdmittingTransport() }))
     assert.equal(await provisionDesk(env8bA.store, randomUUID(), controlKey, tms8b.request, makeAdmittingTransport()), 'provisioned')
     const start8b = await desk8b.start()
     assert(start8b.kind === 'ready' && start8b.token)
@@ -1217,7 +1217,7 @@ export async function sandboxDeskConcurrencyChecks(
     }
     const env10aA = makeEnv(poolA, cfg10a, key10a)
     const env10aB = makeEnv(poolB, cfg10a, key10a)
-    const desk10a = createSandboxDesk(env10aA.store)
+    const desk10a = createSandboxDesk(env10aA.store, deskValidator({ control: controlKey, request: tms10a.request, transport: makeAdmittingTransport(reserve10a) }))
     assert.equal(await provisionDesk(env10aA.store, randomUUID(), controlKey, tms10a.request, makeAdmittingTransport(reserve10a)), 'provisioned')
     const start10a = await desk10a.start()
     assert(start10a.kind === 'ready' && start10a.token)
@@ -1325,7 +1325,7 @@ export async function sandboxDeskConcurrencyChecks(
     }
     const env10bA = makeEnv(poolA, cfg10b, key10b)
     const env10bB = makeEnv(poolB, cfg10b, key10b)
-    const desk10b = createSandboxDesk(env10bA.store)
+    const desk10b = createSandboxDesk(env10bA.store, deskValidator({ control: controlKey, request: tms10b.request, transport: makeAdmittingTransport(reserve10b) }))
     assert.equal(await provisionDesk(env10bA.store, randomUUID(), controlKey, tms10b.request, makeAdmittingTransport(reserve10b)), 'provisioned')
     const start10b = await desk10b.start()
     assert(start10b.kind === 'ready' && start10b.token)
@@ -1457,15 +1457,15 @@ async function restrictedRoleAcceptance(
     // Grant ONLY exact documented provisioner columns (including suppressions columns used by ingestNdrRecords/applySuppression).
     await pool.query(`GRANT USAGE ON SCHEMA ${schemaName} TO ${provRole}, ${rtRole}`)
     await pool.query(`
-      GRANT SELECT (tenant_id,batch_id,created_at,ready_at,token_digest,ended_at),
+      GRANT SELECT (tenant_id,batch_id,created_at,ready_at,token_digest,ended_at,retired_at,inventory_seal,check_until),
             INSERT (tenant_id,batch_id),
-            UPDATE (ready_at) ON sandbox_desks TO ${provRole};
+            UPDATE (ready_at,inventory_seal) ON sandbox_desks TO ${provRole};
       GRANT SELECT (tenant_id,batch_id,position,ndr_id,conversation_id,awb,customer_ref),
             INSERT (tenant_id,batch_id,position,ndr_id,conversation_id,awb,customer_ref) ON sandbox_cases TO ${provRole};
       GRANT SELECT (tenant_id,scope,disabled_at,credential_fingerprint),
             INSERT (tenant_id,scope,credential_fingerprint),
             UPDATE (credential_fingerprint) ON tenants TO ${provRole};
-      GRANT SELECT (tenant_id,ndr_id,awb,reason_code,status,brand,preferred_language,customer_ref),
+      GRANT SELECT (tenant_id,ndr_id,awb,reason_code,status,brand,preferred_language,customer_ref,attempted_at),
             INSERT (tenant_id,ndr_id,awb,reason_code,attempted_at,brand,status,preferred_language),
             UPDATE (brand,status,preferred_language,customer_ref) ON ndr_events TO ${provRole};
       GRANT SELECT (tenant_id,scope,conversation_id,ndr_id,language,version,action_version,state,owner,owner_ref,current_proposal_version,next_message_seq,closed_at,close_reason,revoked_at,credential_expires_at,session_expires_at,last_inbound_at),
@@ -1490,12 +1490,12 @@ async function restrictedRoleAcceptance(
 
     // Grant exact documented runtime columns (plus ordinary tables needed for start/end/retire/jobs/guard trigger).
     await pool.query(`
-      GRANT SELECT (tenant_id,batch_id,created_at,ready_at,token_digest,operator_id,expires_at,ended_at,retired_at,writes,recent,reset_at),
-            UPDATE (token_digest,operator_id,expires_at,ended_at,retired_at,writes,recent,reset_at) ON sandbox_desks TO ${rtRole};
+      GRANT SELECT (tenant_id,batch_id,created_at,ready_at,token_digest,operator_id,expires_at,ended_at,retired_at,writes,recent,reset_at,inventory_seal,check_until),
+            UPDATE (token_digest,operator_id,expires_at,ended_at,retired_at,writes,recent,reset_at,check_until) ON sandbox_desks TO ${rtRole};
       GRANT SELECT (tenant_id,batch_id,position,ndr_id,conversation_id,awb,customer_ref) ON sandbox_cases TO ${rtRole};
       GRANT SELECT (tenant_id,scope,disabled_at,credential_fingerprint),
             UPDATE (disabled_at) ON tenants TO ${rtRole};
-      GRANT SELECT (tenant_id,ndr_id,awb,reason_code,status,brand,preferred_language,customer_ref),
+      GRANT SELECT (tenant_id,ndr_id,awb,reason_code,status,brand,preferred_language,customer_ref,attempted_at),
             UPDATE (status) ON ndr_events TO ${rtRole};
       GRANT SELECT (tenant_id,scope,conversation_id,ndr_id,language,version,action_version,state,owner,owner_ref,current_proposal_version,next_message_seq,closed_at,close_reason,revoked_at,credential_ciphertext,credential_expires_at,session_expires_at,last_inbound_at,opt_out_grant_invalid),
             UPDATE (next_message_seq,version,updated_at,language,last_inbound_at,owner,owner_ref,action_version,state,closed_at,close_reason) ON conversations TO ${rtRole};
@@ -1524,15 +1524,15 @@ async function restrictedRoleAcceptance(
     `)
 
     const provPreflightSql = `WITH required_cols(rel, op, cols) AS (VALUES
-      ('sandbox_desks','SELECT','tenant_id batch_id created_at ready_at token_digest ended_at'),
+      ('sandbox_desks','SELECT','tenant_id batch_id created_at ready_at token_digest ended_at retired_at inventory_seal check_until'),
       ('sandbox_desks','INSERT','tenant_id batch_id'),
-      ('sandbox_desks','UPDATE','ready_at'),
+      ('sandbox_desks','UPDATE','ready_at inventory_seal'),
       ('sandbox_cases','SELECT','tenant_id batch_id position ndr_id conversation_id awb customer_ref'),
       ('sandbox_cases','INSERT','tenant_id batch_id position ndr_id conversation_id awb customer_ref'),
       ('tenants','SELECT','tenant_id scope disabled_at credential_fingerprint'),
       ('tenants','INSERT','tenant_id scope credential_fingerprint'),
       ('tenants','UPDATE','credential_fingerprint'),
-      ('ndr_events','SELECT','tenant_id ndr_id awb reason_code status brand preferred_language customer_ref'),
+      ('ndr_events','SELECT','tenant_id ndr_id awb reason_code status brand preferred_language customer_ref attempted_at'),
       ('ndr_events','INSERT','tenant_id ndr_id awb reason_code attempted_at brand status preferred_language'),
       ('ndr_events','UPDATE','brand status preferred_language customer_ref'),
       ('conversations','SELECT','tenant_id scope conversation_id ndr_id language version action_version state owner owner_ref current_proposal_version next_message_seq closed_at close_reason revoked_at credential_expires_at session_expires_at last_inbound_at'),
@@ -1556,8 +1556,8 @@ async function restrictedRoleAcceptance(
     ),
     functions(sig) AS (VALUES ('reserve_tms_attempt(bytea,integer)')),
     forbidden_cols(rel, op, cols) AS (VALUES
-      ('sandbox_desks','INSERT','created_at ready_at token_digest operator_id expires_at ended_at retired_at writes recent reset_at'),
-      ('sandbox_desks','UPDATE','tenant_id batch_id created_at token_digest operator_id expires_at ended_at retired_at writes recent reset_at')
+      ('sandbox_desks','INSERT','created_at ready_at token_digest operator_id expires_at ended_at retired_at writes recent reset_at inventory_seal check_until'),
+      ('sandbox_desks','UPDATE','tenant_id batch_id created_at token_digest operator_id expires_at ended_at retired_at writes recent reset_at check_until')
     ),
     forbidden_any(rel, op) AS (VALUES ('sandbox_cases','UPDATE')),
     forbidden_table(rel, op) AS (VALUES
@@ -1577,10 +1577,10 @@ async function restrictedRoleAcceptance(
       ELSE NOT has_table_privilege(rel, op) END FROM forbidden_table`
 
     const rtPreflightSql = `WITH required_cols(rel, op, cols) AS (VALUES
-      ('sandbox_desks','SELECT','tenant_id batch_id created_at ready_at token_digest operator_id expires_at ended_at retired_at writes recent reset_at'),
-      ('sandbox_desks','UPDATE','token_digest operator_id expires_at ended_at retired_at writes recent reset_at'),
+      ('sandbox_desks','SELECT','tenant_id batch_id created_at ready_at token_digest operator_id expires_at ended_at retired_at writes recent reset_at inventory_seal check_until'),
+      ('sandbox_desks','UPDATE','token_digest operator_id expires_at ended_at retired_at writes recent reset_at check_until'),
       ('sandbox_cases','SELECT','tenant_id batch_id position ndr_id conversation_id awb customer_ref'),
-      ('ndr_events','SELECT','tenant_id ndr_id awb customer_ref status'),
+      ('ndr_events','SELECT','tenant_id ndr_id awb customer_ref status attempted_at reason_code preferred_language brand'),
       ('browser_customer_sessions','SELECT','tenant_id conversation_id revoked_at expires_at'),
       ('browser_customer_sessions','INSERT','token_digest tenant_id conversation_id expires_at'),
       ('browser_customer_sessions','UPDATE','revoked_at'),
@@ -1593,7 +1593,7 @@ async function restrictedRoleAcceptance(
     ),
     functions(sig) AS (VALUES ('guard_sandbox_assignment()'), ('reserve_tms_attempt(bytea,integer)')),
     forbidden_cols(rel, op, cols) AS (VALUES
-      ('sandbox_desks','UPDATE','tenant_id batch_id created_at ready_at')
+      ('sandbox_desks','UPDATE','tenant_id batch_id created_at ready_at inventory_seal')
     ),
     forbidden_any(rel, op) AS (VALUES
       ('sandbox_desks','INSERT'), ('sandbox_cases','INSERT'), ('sandbox_cases','UPDATE')
@@ -1647,9 +1647,11 @@ async function restrictedRoleAcceptance(
     await assert.rejects(provPool.query(`UPDATE sandbox_cases SET position=1 WHERE batch_id=$1`, [roleBatch]), /permission denied/)
     await assert.rejects(provPool.query(`DELETE FROM sandbox_desks WHERE batch_id=$1`, [roleBatch]), /permission denied/)
 
+    await assert.rejects(rtPool.query('UPDATE sandbox_desks SET inventory_seal=NULL'), /permission denied/)
+    await assert.rejects(provPool.query('UPDATE sandbox_desks SET check_until=NULL'), /permission denied/)
     // Runtime executes real start(), quota check, spend(), job claim/complete, end(), retireExpiredDesk().
     stage('sandbox_concur_restricted_roles_runtime')
-    const rtDesk = createSandboxDesk(rtStore)
+    const rtDesk = createSandboxDesk(rtStore, deskValidator({ control: controlKey, request: roleTms.request, transport: makeAdmittingTransport() }))
     const rtStart = await rtDesk.start()
     assert(rtStart.kind === 'ready' && rtStart.token)
     assert.equal(await rtDesk.spend(rtStart.token), true)

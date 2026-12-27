@@ -4,76 +4,131 @@ import { z } from 'zod'
 import { createPool } from '../server/db.ts'
 import { storedLanguage } from '../server/conversation-intent.ts'
 import { loadReattempt } from '../server/persistence/actions.ts'
-import { takeOver } from '../server/persistence/conversations.ts'
 import { resolveDemoCredential } from '../server/persistence/credentials.ts'
 import { openLockedDemoConversation } from '../server/persistence/demo-opening.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
-import { bindTenant, inTransaction, lockTenant, readConversation } from '../server/persistence/records.ts'
-import { deskCredential, readyDesks, type DeskStore } from '../server/persistence/sandbox-desk.ts'
-import { createTmsClient } from '../server/tms/client.ts'
+import { bindTenant, inTransaction, lockTenant } from '../server/persistence/records.ts'
+import { deskCredential, readyDesks, stockLimit, type DeskStore } from '../server/persistence/sandbox-desk.ts'
+import { budget, inspectCase, inventorySeal, languagesMatch, Refused, requireSafe, scenarios,
+  type Verified } from '../server/tms/desk-inventory.ts'
+import { selectInventory } from './sandbox-inventory.ts'
 import { ingestNdrRecords } from '../server/tms/ingestion.ts'
 import { shipmentTimeline } from '../server/tms/reattempt.ts'
 import { sharedTmsReliability, type SandboxReliability } from '../server/tms/reliability.ts'
 import { isValidApiKey } from '../server/tms/request-values.ts'
-import { sandboxEvidence, sandboxFixtureBody, sandboxFixtureResponse, sandboxEnum, scheduleCount } from '../server/tms/sandbox.ts'
-import { sandboxDeliveryEvidence } from '../server/tms/sandbox-delivery.ts'
+import { sandboxEvidence, sandboxFixtureBody, sandboxFixtureResponse, scheduleCount } from '../server/tms/sandbox.ts'
 import { sanitizeActionSnapshot } from './eval-verify-actions.ts'
 
-export const scenarios = [
-  ['CUSTOMER_NOT_REACHABLE', 'en'],
-  ['ADDRESS_ISSUE', 'hi'],
-  ['COD_NOT_READY', 'ta'],
-  ['FUTURE_DELIVERY_REQUESTED', 'hinglish'],
-  ['CUSTOMER_REFUSED', 'en'],
-  ['CUSTOMER_NOT_REACHABLE', 'en'],
-] as const
+export { scenarios }
 
 const fixtureResponse = sandboxFixtureResponse.extend({
   reason_code: z.string().optional(), language: z.string().optional(),
 })
-class Refused extends Error {}
-function requireSafe(ok: unknown, reason: string): asserts ok {
-  if (!ok) throw new Refused(reason)
+
+type Source = 'fresh' | 'preseeded'
+function checkBinding(store: DeskStore, control: string) {
+  const { demoCredential: { tenant, apiKey } } = store
+  requireSafe(isValidApiKey(control) && apiKey !== control &&
+    deskCredential({ SANDBOX_DESK_API_KEY: apiKey }, store.config)?.tenant === tenant, 'configuration')
 }
 
-function budget() {
-  return { priority: 'background' as const, deadlineMs: Date.now() + 12_000, deferRateLimit: true, stopOn429: true }
+async function checkTenant(db: Pick<DeskStore['pool'], 'query'>, store: DeskStore) {
+  const { config, demoCredential: { tenant, apiKey } } = store
+  const conflict = await db.query(`SELECT FROM tenants WHERE (credential_fingerprint=$1 AND tenant_id<>$2)
+    OR (tenant_id=$2 AND (credential_fingerprint IS DISTINCT FROM $1 OR scope<>'demo' OR disabled_at IS NOT NULL))`,
+    [config.digest('tenant', apiKey), tenant])
+  requireSafe(!conflict.rowCount, 'credential_conflict')
+  const unrelated = await db.query(`SELECT FROM ndr_events n WHERE tenant_id=$1 AND NOT EXISTS
+    (SELECT FROM sandbox_cases f WHERE f.tenant_id=n.tenant_id AND f.ndr_id=n.ndr_id
+     AND f.awb=n.awb AND f.customer_ref=n.customer_ref) LIMIT 1`, [tenant])
+  requireSafe(!unrelated.rowCount, 'unregistered_shipment')
 }
 
-// Only this CLI can create inventory. Never repeat a batch id, even if its POST
-// response or the final database commit was lost. Independent reads use the same quota.
+export async function diagnoseDesk(store: DeskStore, control: string, request: typeof fetch, transport: SandboxReliability) {
+  checkBinding(store, control)
+  await checkTenant(store.pool, store)
+  const { summary } = await selectInventory(store, { control, request, transport })
+  return summary
+}
+
+// Reserve before any provider work. Never repeat a POST or resume an incomplete batch.
 export async function provisionDesk(store: DeskStore, batch: string, control: string,
-  request: typeof fetch, transport: SandboxReliability, replenish = false) {
+  request: typeof fetch, transport: SandboxReliability, replenish = false, source: Source = 'fresh') {
   const { pool, config, demoCredential: { tenant, apiKey } } = store
-  requireSafe(z.uuid().safeParse(batch).success && isValidApiKey(control) && apiKey !== control &&
-    deskCredential({ SANDBOX_DESK_API_KEY: apiKey }, config)?.tenant === tenant, 'configuration')
+  checkBinding(store, control)
+  requireSafe(z.uuid().safeParse(batch).success, 'configuration')
   const scope = 'demo' as const
   const credentialFingerprint = config.digest('tenant', apiKey)
   const reservation = await inTransaction(pool, async db => {
-    const conflict = await db.query(`SELECT FROM tenants WHERE (credential_fingerprint=$1 AND tenant_id<>$2)
-      OR (tenant_id=$2 AND (credential_fingerprint IS DISTINCT FROM $1 OR scope<>'demo' OR disabled_at IS NOT NULL))`,
-      [credentialFingerprint, tenant])
-    requireSafe(!conflict.rowCount, 'credential_conflict')
+    await checkTenant(db, store)
     await bindTenant(db, { tenant, scope }, credentialFingerprint)
-    const unrelated = await db.query(`SELECT FROM ndr_events n WHERE tenant_id=$1 AND NOT EXISTS
-      (SELECT FROM sandbox_cases f WHERE f.tenant_id=n.tenant_id AND f.ndr_id=n.ndr_id
-       AND f.awb=n.awb AND f.customer_ref=n.customer_ref) LIMIT 1`, [tenant])
-    requireSafe(!unrelated.rowCount, 'unregistered_shipment')
     const existing = await db.query(`SELECT ready_at FROM sandbox_desks WHERE tenant_id=$1 AND batch_id=$2`, [tenant, batch])
     if (existing.rowCount) return existing.rows[0].ready_at ? 'already_provisioned' : 'incomplete'
-    if (replenish && (await readyDesks(db, store)).rowCount) return 'stocked'
-    const counts = await db.query(`SELECT count(*)::int AS daily,
-        count(*) FILTER (WHERE token_digest IS NULL AND created_at>now()-interval '10 minutes')::int AS recent
-      FROM sandbox_desks WHERE tenant_id=$1 AND created_at>now()-interval '24 hours'`, [tenant])
-    requireSafe(counts.rows[0].daily < 160 && counts.rows[0].recent < 4, 'inventory_limit')
+    const counts = await db.query(`SELECT
+      count(*) FILTER (WHERE created_at>now()-interval '24 hours')::int AS daily,
+      count(*) FILTER (WHERE token_digest IS NULL AND created_at>now()-interval '10 minutes')::int AS recent,
+      count(*) FILTER (WHERE ready_at IS NULL AND created_at>now()-interval '5 minutes')::int AS building,
+      count(*) FILTER (WHERE token_digest IS NULL AND ended_at IS NULL AND inventory_seal IS NOT NULL)::int AS stock
+      FROM sandbox_desks WHERE tenant_id=$1 AND created_at>now()-interval '45 days'`, [tenant])
+    const { daily, recent, building, stock } = counts.rows[0]
+    if (replenish && ((await readyDesks(db, store)).rowCount ?? 0) >= (source === 'fresh' ? 1 : 12)) return 'stocked'
+    if (replenish || source === 'preseeded') requireSafe(!building, 'reservation_in_progress')
+    requireSafe(daily < 160 && recent < 4 && building + stock < stockLimit, 'inventory_limit')
     await db.query('INSERT INTO sandbox_desks(tenant_id,batch_id) VALUES ($1,$2)', [tenant, batch])
     return 'reserved'
   })
   if (reservation !== 'reserved') return reservation
-
-  const reader = createTmsClient({ fetch: request, reliability: transport, deferRateLimit: true })
+  const reads = { control, request, transport }
+  const items: Verified[] = []
+  async function register(start: number) {
+    await inTransaction(pool, async db => {
+      await lockTenant(db, { tenant, scope })
+      requireSafe((await resolveDemoCredential({ tenant, scope }, db, config, store.demoCredential)).kind === 'resolved', 'binding')
+      for (let i = start; i < items.length; i++) {
+        const { record } = items[i]!
+        const { ndrId, awb, customer, attemptedAt } = record
+        const fresh = await db.query(`SELECT FROM sandbox_desks WHERE tenant_id=$1 AND batch_id=$2
+          AND ready_at IS NULL AND ended_at IS NULL AND retired_at IS NULL
+          AND created_at>clock_timestamp()-interval '5 minutes' AND $3::timestamptz<=clock_timestamp()
+          AND ($4 OR $3::timestamptz>=created_at-interval '1 minute')`,
+        [tenant, batch, attemptedAt, source === 'preseeded'])
+        requireSafe(fresh.rowCount, 'stale')
+        const prior = await db.query(`SELECT bool_or(customer_ref=$2) AS customer, bool_or(awb=$3) AS awb,
+          bool_or(ndr_id=$4) AS ndr FROM ndr_events WHERE tenant_id=$1
+          AND (customer_ref=$2 OR awb=$3 OR ndr_id=$4)`, [tenant, customer, awb, ndrId])
+        const collisions = ['customer','awb','ndr'].filter(field => prior.rows[0][field])
+        requireSafe(!collisions.length, 'shared_or_reused_identity_' + collisions.join('_'))
+        const suppressed = await db.query(`SELECT FROM suppressions WHERE tenant_id=$1
+          AND (target_ref=$2 OR target_ndr_id=$3) LIMIT 1`, [tenant, customer, ndrId])
+        requireSafe(!suppressed.rowCount, 'suppressed')
+        requireSafe(await ingestNdrRecords(db, config, tenant, [record]) === 1, 'import_conflict')
+        requireSafe(await openLockedDemoConversation(db, store, { tenant, credentialFingerprint }, ndrId, true) === 'created',
+          'reservation_failed')
+        const added = await db.query(`INSERT INTO sandbox_cases(tenant_id,batch_id,position,ndr_id,conversation_id,awb,customer_ref)
+          SELECT tenant_id,$2,$3,ndr_id,conversation_id,$5,$6 FROM conversations WHERE tenant_id=$1 AND ndr_id=$4`,
+        [tenant, batch, i + 1, ndrId, awb, customer])
+        requireSafe(added.rowCount === 1, 'conversation_conflict')
+      }
+      if (items.length === 6) {
+        const ready = await db.query(`UPDATE sandbox_desks SET ready_at=clock_timestamp(),inventory_seal=$3
+          WHERE tenant_id=$1 AND batch_id=$2 AND ready_at IS NULL AND ended_at IS NULL
+            AND created_at>clock_timestamp()-interval '5 minutes'`, [tenant, batch, inventorySeal(store, batch, control, items)])
+        requireSafe(ready.rowCount, 'stale')
+      }
+    })
+  }
+  if (source === 'preseeded') {
+    const { summary, selected } = await selectInventory(store, reads, batch)
+    requireSafe(summary.sufficient, summary.blocker ?? 'insufficient_eligible')
+    items.push(...selected)
+    await register(0)
+    return 'provisioned'
+  }
   for (const [index, [reason, language]] of scenarios.entries()) {
-    const position = index + 1
+    const live = await pool.query(`SELECT FROM sandbox_desks WHERE tenant_id=$1 AND batch_id=$2
+      AND ready_at IS NULL AND ended_at IS NULL AND retired_at IS NULL
+      AND created_at>clock_timestamp()-interval '5 minutes'`, [tenant, batch])
+    requireSafe(live.rowCount, 'stale')
     const credential = await resolveDemoCredential({ tenant, scope }, pool, config, store.demoCredential)
     requireSafe(credential.kind === 'resolved', 'binding')
     const result = await transport.createFixture(request, apiKey, {
@@ -84,53 +139,12 @@ export async function provisionDesk(store: DeskStore, batch: string, control: st
     requireSafe(fixture.success, 'fixture_invalid')
     const { awb, ndr_id, reason_code, attempted_at, language: supplied } = fixture.data
     requireSafe((reason_code === undefined || reason_code === reason) &&
-      (supplied === undefined || storedLanguage(supplied) === language) && !/^SAMPLE\d+$/i.test(awb), 'fixture_mismatch')
-    const found = await reader.lookupNdr({ apiKey, awb, identity: { tenant, config }, ...budget() })
-    requireSafe(found.kind === 'found' && found.customerRef, 'identity_unverified')
-    const { ndr, customerRef: customer } = found
-    requireSafe(ndr.ndrId === ndr_id && ndr.awb === awb && ndr.status.toLowerCase() === 'open' &&
-      ndr.reasonCode === reason && storedLanguage(ndr.preferredLanguage) === language &&
-      Date.parse(ndr.attemptedAt) === Date.parse(attempted_at), 'ndr_mismatch')
-    // The control key must yield an explicitly complete empty result, not a transport error.
-    requireSafe((await reader.lookupNdr({ apiKey: control, awb, ...budget() })).kind === 'not_found',
-      'isolation_unverified')
-    const shipment = await transport.readShipment(request, apiKey, awb, budget())
-    requireSafe(shipment.kind === 'ok', 'shipment_unavailable')
-    const timeline = shipmentTimeline(shipment.body, awb)
-    requireSafe(timeline && !scheduleCount(timeline) && !timeline.some(row =>
-      ['address_updated','payment_link_sent','rto_confirmed','opt_out_recorded'].includes(sandboxEnum(row.event) ?? '')) &&
-      sandboxDeliveryEvidence.baseline!('opt_out', shipment.body, awb) === 'eligible', 'shipment_ineligible')
-    const kind = position === 2 ? 'address' : position === 3 ? 'prepaid' : position === 5 ? 'rto' : undefined
-    if (kind) requireSafe(sanitizeActionSnapshot(kind, awb, 200, shipment.body).state_category === 'eligible',
-      'action_ineligible')
-
-    await inTransaction(pool, async db => {
-      await lockTenant(db, { tenant, scope })
-      requireSafe((await resolveDemoCredential({ tenant, scope }, db, config, store.demoCredential)).kind === 'resolved', 'binding')
-      const fresh = await db.query(`SELECT FROM sandbox_desks WHERE tenant_id=$1 AND batch_id=$2 AND ready_at IS NULL
-        AND created_at>clock_timestamp()-interval '5 minutes'
-        AND $3::timestamptz BETWEEN created_at-interval '1 minute' AND clock_timestamp()`, [tenant, batch, attempted_at])
-      requireSafe(fresh.rowCount, 'stale')
-      const prior = await db.query(`SELECT FROM ndr_events WHERE tenant_id=$1
-        AND (customer_ref=$2 OR awb=$3 OR ndr_id=$4) LIMIT 1`, [tenant, customer, awb, ndr_id])
-      requireSafe(!prior.rowCount, 'shared_or_reused_identity')
-      const suppressed = await db.query(`SELECT FROM suppressions WHERE tenant_id=$1
-        AND (target_ref=$2 OR target_ndr_id=$3) LIMIT 1`, [tenant, customer, ndr_id])
-      requireSafe(!suppressed.rowCount, 'suppressed')
-      requireSafe(await ingestNdrRecords(db, config, tenant, [{ ...ndr, customer }]) === 1, 'import_conflict')
-      requireSafe(await openLockedDemoConversation(db, store, { tenant, credentialFingerprint }, ndr_id) === 'created',
-        'opening_failed')
-      const added = await db.query(`INSERT INTO sandbox_cases(tenant_id,batch_id,position,ndr_id,conversation_id,awb,customer_ref)
-        SELECT tenant_id,$2,$3,ndr_id,conversation_id,$5,$6 FROM conversations WHERE tenant_id=$1 AND ndr_id=$4
-        RETURNING conversation_id`, [tenant, batch, position, ndr_id, awb, customer])
-      requireSafe(added.rowCount === 1, 'conversation_conflict')
-      if (position === 6) {
-        const row = await readConversation(db, { tenant, scope, id: added.rows[0].conversation_id }, true)
-        requireSafe(row, 'handoff_failed')
-        await takeOver(db, row, null)
-        await db.query('UPDATE sandbox_desks SET ready_at=clock_timestamp() WHERE tenant_id=$1 AND batch_id=$2', [tenant, batch])
-      }
-    })
+      (supplied === undefined || storedLanguage(supplied) === language), 'fixture_mismatch')
+    const item = await inspectCase(store, reads, index + 1, awb)
+    requireSafe(item.record.ndrId === ndr_id && languagesMatch(item.record, index + 1) &&
+      Date.parse(item.record.attemptedAt) === Date.parse(attempted_at), 'ndr_mismatch')
+    items.push(item)
+    await register(index)
   }
   return 'provisioned'
 }
@@ -185,12 +199,24 @@ async function main() {
   const store = { config, pool, demoCredential: credential }
   try {
     if (mode === 'status' && !args.length) return { ready: (await readyDesks(pool, store)).rowCount }
+    const seeded = args.at(-1) === '--source=preseeded'
+    if (seeded) {
+      requireSafe(process.env.SANDBOX_DESK_SYNTHETIC_CONFIRMED === 'true' && process.env.TMS_API_KEY, 'synthetic_confirmation_required')
+      args.pop()
+      if (mode === 'diagnose' && !args.length) {
+        const summary = await diagnoseDesk(store, process.env.TMS_API_KEY, fetch, sharedTmsReliability)
+        if (!summary.sufficient) process.exitCode = 1
+        return summary
+      }
+      requireSafe(mode === 'provision' || mode === 'replenish', 'arguments')
+    }
     const batch = args[0]?.slice('--batch='.length)
     requireSafe(args[0]?.startsWith('--batch=') && z.uuid().safeParse(batch).success && batch, 'arguments')
     if (mode === 'verify' && args.length === 1) return { result: await verifyDesk(store, batch, fetch, sharedTmsReliability) }
     requireSafe((mode === 'provision' || mode === 'replenish') && args.length === 2 && args[1] === '--allow-write' &&
       process.env.TMS_API_KEY, 'arguments')
-    const result = await provisionDesk(store, batch, process.env.TMS_API_KEY, fetch, sharedTmsReliability, mode === 'replenish')
+    const result = await provisionDesk(store, batch, process.env.TMS_API_KEY, fetch, sharedTmsReliability, mode === 'replenish',
+      seeded ? 'preseeded' : 'fresh')
     requireSafe(result !== 'incomplete', 'incomplete')
     return { result }
   } finally { await pool.end() }

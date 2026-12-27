@@ -49,7 +49,7 @@ export async function currentExercise() {
   return { id, remaining, sandbox: sandbox === true }
 }
 
-export function changeExercise(action: 'start' | 'end') {
+export function changeExercise(action: 'start' | 'end', sandbox = false) {
   const run = () => {
     const headers = new Headers({ 'Content-Type': 'application/json' })
     if (action === 'end') {
@@ -57,7 +57,7 @@ export function changeExercise(action: 'start' | 'end') {
       headers.set(customerConversationHeader, binding)
     }
     return fetch('/api/demo/' + action, {
-      method: 'POST', body: '{}', headers, redirect: 'error', signal: AbortSignal.timeout(12000),
+      method: 'POST', body: '{}', headers, redirect: 'error', signal: AbortSignal.timeout(sandbox && action === 'start' ? 25000 : 12000),
     })
   }
   // Serialize starts in different tabs, even before the first response sets the cookie.

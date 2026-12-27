@@ -19,7 +19,7 @@ const vite = await createServer({
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
         if (pathname.startsWith('/api/') || pathname === '/api' ||
             devAssetPrefixes.some(prefix => pathname.startsWith(prefix)) ||
-            (isSpaRoute(pathname) && (!operatorChatId(pathname) || browser?.sandboxOperatorId))) {
+            (isSpaRoute(pathname) && (!operatorChatId(pathname) || browser?.sandboxOperatorIds))) {
           return next()
         }
         res.statusCode = 404

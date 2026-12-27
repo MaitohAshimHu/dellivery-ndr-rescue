@@ -73,7 +73,7 @@ export function OpsLogin({
           <p className="eyebrow">Operator access</p>
           <h1 id="login-heading">Sign in</h1>
           <p className="muted-note">
-            Use your Dellivery operations account.
+            Use your Dellivery operations account. Hackathon reviewers, see <strong>Test logins</strong> in the README for evaluation-only access.
           </p>
 
           {initialNotice && (

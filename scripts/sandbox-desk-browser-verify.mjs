@@ -22,7 +22,7 @@ import { validateSyntheticDatabaseUrl } from '../server/persistence/demo-binding
 import { openDemoConversation } from '../server/persistence/demo-opening.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import { bindTenant, inTransaction } from '../server/persistence/records.ts'
-import { createSandboxDesk, deskCredential, retireExpiredDesk } from '../server/persistence/sandbox-desk.ts'
+import { createSandboxDesk, deskCredential, deskValidator, retireExpiredDesk } from '../server/persistence/sandbox-desk.ts'
 import { ingestNdrRecords } from '../server/tms/ingestion.ts'
 import { defaultCustomerMessagesLimit } from '../shared/customer.ts'
 import { getCustomerCopy } from '../web/customer-i18n.ts'
@@ -462,7 +462,7 @@ async function verify() {
   const fakeTms = createFakeTms({ deskKey, controlKey, unrelatedKey })
   const transport = createTmsReliability({ limiter: { tryAcquire: () => ({ kind: 'admitted' }), imposeCooldown() {} } })
   const deskStore = { pool, config, demoCredential: deskCred, businessClock: () => fixedNow }
-  const deskAccess = createSandboxDesk(deskStore)
+  const deskAccess = createSandboxDesk(deskStore, deskValidator({ control: controlKey, request: fakeTms.request, transport }))
   const clients = createDemoClients(fakeTms.request, transport)
   const staffTenant = 'staff-browser-' + randomUUID()
   const staffFp = config.digest('tenant', controlKey)
@@ -659,11 +659,12 @@ async function verify() {
     created = true
     await migrate(pool)
 
-    let staffIdByAwb, unrelId, authorizedOperatorId
+    let staffIdByAwb, unrelId, authorizedOperatorId, authorizedOperatorId2
     const staffAuthPass = 'Synthetic-Staff-Auth-' + randomUUID()
+    const staffAuthPass2 = 'Synthetic-Staff-Auth2-' + randomUUID()
     const staffUnauthPass = 'Synthetic-Staff-NoAuth-' + randomUUID()
     const unrelPass = 'Synthetic-Unrel-Op-' + randomUUID()
-    secretSentinels.push(staffAuthPass, staffUnauthPass, unrelPass)
+    secretSentinels.push(staffAuthPass, staffAuthPass2, staffUnauthPass, unrelPass)
 
     const probe = createServer()
     await new Promise((resolve, reject) => probe.once('error', reject).listen(0, '127.0.0.1', resolve))
@@ -681,7 +682,8 @@ async function verify() {
     function makeApp() {
       return createApp(() => fixedNow, { enabled: false }, {
         origin, secure: false, store: staffStore, automatedCustomerTurns: true,
-        sandboxOperatorId: authorizedOperatorId, demoClients: clients,
+        sandboxOperatorIds: authorizedOperatorId && authorizedOperatorId2
+          ? [authorizedOperatorId, authorizedOperatorId2] : undefined, demoClients: clients,
         sandboxDesk: { access: deskAccess, clients },
       })
     }
@@ -1123,6 +1125,7 @@ async function verify() {
         `SELECT conversation_id AS id FROM conversations WHERE tenant_id=$1`, [unrelatedTenant])).rows[0].id
 
       authorizedOperatorId = await provisionOperator(pool, staffTenant, 'staff.authorized', staffAuthPass)
+      authorizedOperatorId2 = await provisionOperator(pool, staffTenant, 'staff.authorized2', staffAuthPass2)
       await provisionOperator(pool, staffTenant, 'staff.unauthorized', staffUnauthPass)
       await provisionOperator(pool, unrelatedTenant, 'unrelated.op', unrelPass)
       app = makeApp()
@@ -1431,7 +1434,7 @@ async function verify() {
       setDiag({ scenario: 'guest_provider_counts', activePage: otherDesk })
       assert.deepEqual(fakeTms.pinChecks, ['110001', '600010', '600010'])
       assert.equal(fakeTms.getCounts().fixture_posts, 12)
-      assert.equal(fakeTms.getCounts().ndr_gets, 24)
+      assert.equal(fakeTms.getCounts().ndr_gets, 48) // Provisioning and assignment each verify both keys.
       assert.deepEqual(fakeTms.posts.map(p => p.action), ['reattempt', 'address', 'payment-mode', 'reattempt', 'rto', 'opt-out'])
     }, [
       'guest_provision', 'guest_login', 'guest_overview_metrics',
@@ -1481,7 +1484,7 @@ async function verify() {
 
     const seeded = await suite('staff_setup', seedStaff)
     if (!seeded) {
-      for (const name of ['staff_unauthorized', 'staff_authorized', 'staff_expiry', 'unrelated_operator'])
+      for (const name of ['staff_unauthorized', 'staff_authorized', 'staff_two_operators', 'staff_expiry', 'unrelated_operator'])
         blocked(name, 'staff_setup')
     } else {
       const unauthorized = await suite('staff_unauthorized', async () => {
@@ -1576,6 +1579,71 @@ async function verify() {
         await staffRejected(await namedPage(ctx, 'signed-out-chat'), staffIdByAwb.STAFF0, 'signed_out_staff_chat_denied')
       }, ['staff_authorized', 'staff_eligibility_and_tenant', 'staff_reattempt_stop_linked', 'staff_linked_stop', 'staff_logout_revoke'])
 
+      await suite('staff_two_operators', async () => {
+        const ctx1 = await newContext('staff-two-op-1')
+        const ctx2 = await newContext('staff-two-op-2')
+        const desk1 = await namedPage(ctx1, 'op1-desk')
+        const desk2 = await namedPage(ctx2, 'op2-desk')
+        await desk1.setViewport(1366, 768)
+        await desk2.setViewport(1366, 768)
+        let cookie1 = await signIn(desk1, 'staff.authorized', staffAuthPass)
+        let cookie2 = await signIn(desk2, 'staff.authorized2', staffAuthPass2)
+        const id = staffIdByAwb.STAFF2
+        const tab1 = await openTab(desk1, ctx1, 'STAFF2', '/ops/sandbox-chat/', 390, 844, 10, 'op1-chat')
+        const tab2 = await openTab(desk2, ctx2, 'STAFF2', '/ops/sandbox-chat/', 390, 844, 10, 'op2-chat')
+        assert.equal(conversationIdFromPath(tab1.path), id)
+        assert.equal(conversationIdFromPath(tab2.path), id)
+        // Logout in profile 2 revokes only profile 2's session.
+        await signOut(desk2)
+        assert.equal((await fetch(origin + '/api/ops/sandbox-chat/messages', {
+          headers: { Cookie: cookie2, ...caseBinding(id) },
+        })).status, 401)
+        await staffRejected(await namedPage(ctx2, 'op2-after-logout'), id, 'op2_logged_out_denied')
+        assert.equal(await browserStatus(tab1.page, '/api/ops/sandbox-chat/messages', { headers: caseBinding(id) }), 200)
+        // Re-login in profile 2 restores shared history.
+        cookie2 = await signIn(desk2, 'staff.authorized2', staffAuthPass2)
+        const tab2b = await openTab(desk2, ctx2, 'STAFF2', '/ops/sandbox-chat/', 390, 844, 10, 'op2-chat-relogin')
+        assert.equal(conversationIdFromPath(tab2b.path), id)
+        // Operator 1 claims takeover; operator 2 cannot take over or send human replies.
+        await selectCase(desk1, 'STAFF2', 10)
+        await clickButtonByText(desk1, 'Take over')
+        await sees(desk1, 'You now own this conversation', 'op1_takeover_confirmed')
+        const op1Version = (await (await fetch(origin + '/api/ops/conversations/' + id, {
+          headers: { Cookie: cookie1 },
+        })).json()).conversation.version
+        assert.equal((await fetch(origin + '/api/ops/conversations/' + id + '/takeover', {
+          method: 'POST', headers: { Cookie: cookie2, Origin: origin, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expected_version: op1Version }),
+        })).status, 409)
+        assert.equal((await fetch(origin + '/api/ops/conversations/' + id + '/messages', {
+          method: 'POST', headers: { Cookie: cookie2, Origin: origin, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'template', template_id: 'checking_status', language: 'en', expected_version: op1Version }),
+        })).status, 403)
+        const replyText = 'Operator one is checking your shipment.'
+        await setInputValue(desk1, '#ops-reply-input', replyText)
+        await clickButtonByText(desk1, 'Send reply')
+        await sees(desk1, replyText, 'op1_reply_visible')
+        await front(tab2b.page)
+        await sees(tab2b.page, replyText, 'op2_chat_sees_op1_reply')
+        // Operator 2 replies as customer; operator 1's desk sees it.
+        const custText = 'Thank you, please confirm the slot.'
+        await sendChat(tab2b.page, custText)
+        await front(desk1)
+        await sees(desk1, custText, 'op1_desk_sees_customer_reply')
+        // Operator 1 signs out and back in; conversation history and ownership remain intact.
+        await signOut(desk1)
+        assert.equal((await fetch(origin + '/api/ops/sandbox-chat/messages', {
+          headers: { Cookie: cookie1, ...caseBinding(id) },
+        })).status, 401)
+        await staffRejected(await namedPage(ctx1, 'op1-after-logout'), id, 'op1_logged_out_denied')
+        cookie1 = await signIn(desk1, 'staff.authorized', staffAuthPass)
+        await selectCase(desk1, 'STAFF2', 10)
+        await sees(desk1, replyText, 'op1_history_preserved')
+        await sees(desk1, custText, 'op1_customer_reply_preserved')
+        await signOut(desk1)
+        await signOut(desk2)
+      })
+
       // This uses its own session and untouched case even if the staff mutation workflow fails.
       await suite('staff_expiry', async () => {
         const ctx = await newContext('staff-expiring')
@@ -1608,7 +1676,7 @@ async function verify() {
     }
   } catch (error) {
     failures.push(await collectSafeDiagnostics(error))
-    for (const name of ['guest', 'staff_setup', 'staff_unauthorized', 'staff_authorized', 'staff_expiry', 'unrelated_operator']) {
+    for (const name of ['guest', 'staff_setup', 'staff_unauthorized', 'staff_authorized', 'staff_two_operators', 'staff_expiry', 'unrelated_operator']) {
       if (!(name in results)) results[name] = 'blocked'
     }
   } finally {

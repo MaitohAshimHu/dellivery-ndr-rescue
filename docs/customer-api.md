@@ -152,7 +152,7 @@ Use this procedure only for a supervised synthetic demonstration. The [local scr
 
 ### Prepare the desk
 
-Use a reviewed application image containing `scripts/hosted-reviewer.ts` and `scripts/hosted-reviewer-store.ts`, with migrations through `015`. Check [database permissions](SECURITY.md#reviewer-database-preflight) first. The service name `app`, SSH alias `review-host` and directory `/path/to/compose-project` below are placeholders for your approved deployment. Run administration from the application working directory as the container's normal non-root user.
+Use a reviewed application image containing `scripts/hosted-reviewer.ts` and `scripts/hosted-reviewer-store.ts`, with migrations through `016`. Check [database permissions](SECURITY.md#reviewer-database-preflight) first. The service name `app`, SSH alias `review-host` and directory `/path/to/compose-project` below are placeholders for your approved deployment. Run administration from the application working directory as the container's normal non-root user.
 
 | Setting | Requirement |
 | --- | --- |

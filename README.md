@@ -63,18 +63,28 @@ Open the landing page at `http://127.0.0.1:5173/` or the scheduling preview at `
 
 ### Test logins
 
-Open **Operations console** at `/ops/login`. Use fictional details only. There is no published staff password. The configured server determines which secondary option appears.
+**Hackathon reviewers** open **Operations console** at `/ops/login`. Sign in as the assigned evaluation-only user, `review.operator1` or `review.operator2`, with the password supplied privately by the organizer. If you need credentials, contact the organizer. Use separate browser profiles for simultaneous review. Use fictional details only.
 
-1. Under **Hackathon evaluation**, choose **Continue as operator**. A **TMS sandbox** badge identifies a 30-minute desk with six exclusive, pre-opened shipments. If there is no fresh stock, wait for administrative replenishment. Hosted and live acceptance are pending.
+1. Open **Overview**, then select an eligible open conversation and choose **Open customer chat**. Keep the desk tab open to compare messages and timeline. No access code is needed.
+2. Ask about the failed attempt. On a bot-owned case, try a delivery date and slot. Confirm only authorized sandbox changes. Both reviewers share the same history. Taking over reserves human replies for that operator. STOP suppresses contact across the customer’s shipments, so use it last on an approved test customer.
+3. Sign out of the console and sign back in to resume. Sign-in uses no guest inventory. The [administrator runbook](docs/verification.md#authorized-access-to-every-eligible-sandbox-conversation) covers setup, polling and acceptance.
+
+#### Optional guest exercises
+
+The primary hosted setup disables both guest modes. For separate guest testing, the configured server determines which secondary option appears.
+
+1. Under **Hackathon evaluation**, choose **Continue as operator**. A **TMS sandbox** badge identifies a 30-minute desk with six exclusive shipments. Admission checks the provider before opening the chats. If busy, wait at least a minute. Stock is finite. Hosted and live acceptance are pending.
 2. Select a case and choose **Open customer chat**. Keep the operations tab open. Ask why delivery failed, switch languages with “Please continue in English”, or choose a delivery day and slot. Change morning to evening before confirming the complete updated appointment.
-3. Try the Hindi address, Tamil payment, Hinglish future delivery and English disputed-order cases. Supply each requested field. Follow the exact confirmation shown. A payment link leaves payment pending. Use the unassigned case to **Take over**, send a human reply and test **STOP**. A real sandbox opt-out can affect related shipments.
+3. Try address correction in Hindi, payment in Tamil, future delivery in Hinglish and a disputed order in English. Switch languages in chat if the provider preference differs. Supply each requested field. Follow the exact confirmation shown. A payment link leaves payment pending. Use the unassigned case to **Take over**, send a human reply and test **STOP**. A real sandbox opt-out can affect related shipments.
 4. Inspect the messages, timeline and **Overview**. **End review** ends access in every tab. Re-entry during an active session resumes it. Ended and expired shipments never return to the pool.
 
 **Offline verification** uses the same controls for six isolated `SAMPLE` cases with provider access disabled. PIN serviceability, booking, payment, returns and remote opt-out are unavailable. Local STOP and human takeover work. Restart or connection loss discards these samples.
 
-**Regular access** uses a provisioned operator account or a trusted single-use customer code at `/chat`. An individually authorized sandbox operator can also open a customer tab for **every eligible conversation in their configured sandbox tenant**, including shipments outside the six-case pool. The [supervised synthetic desk](docs/customer-api.md#hosted-synthetic-reviewer-access) and [automated evaluator](#verify-the-evaluator) retain their own access controls.
+**Regular access** uses a provisioned operator account or a trusted single-use customer code at `/chat`. Each explicitly allowlisted sandbox operator can also open a customer tab for **every eligible conversation in their configured sandbox tenant**, including shipments outside the six-case pool. The [supervised synthetic desk](docs/customer-api.md#hosted-synthetic-reviewer-access) and [automated evaluator](#verify-the-evaluator) retain their own access controls.
 
-**Administrator setup** requires [browser authentication](#set-up-browser-authentication) and migrations through `015`. Follow the [local and connected runbook](docs/verification.md#phase-03c-and-04d-runbook). Set either `PUBLIC_DEMO_ENABLED=true` for offline testing or `SANDBOX_DESK_ENABLED=true` with separately provisioned stock for anonymous connected access. Both default off. Enabling both hides the shortcut. The existing imported credential alone cannot enable anonymous access.
+**Administrator setup** requires [browser authentication](#set-up-browser-authentication) and migrations through `016`. Follow the [local and connected runbook](docs/verification.md#phase-03c-and-04d-runbook). Set either `PUBLIC_DEMO_ENABLED=true` for offline testing or `SANDBOX_DESK_ENABLED=true` with separately provisioned stock for anonymous connected access. Both default off. Enabling both hides the shortcut. The existing imported credential alone cannot enable anonymous access.
+
+The [administrator diagnostic and acceptance walk](docs/verification.md#authorized-connected-acceptance) support explicitly authorized provider-preseeded synthetic NDRs. Fresh fixtures remain a separate option. New unassigned stock lasts up to 45 days. Each verified six-case batch supports one session and never recycles. [Capacity and replenishment](docs/verification.md#stock-deployment-and-rollback) depend on independent customers, provider eligibility and quota. Historical attempts retain their original SLA clock.
 
 ### Demonstrate both browser roles
 
@@ -94,11 +104,11 @@ Enter a unique 16–128 character password at the hidden prompts. Use two window
 
 The [administrator runbook](docs/customer-api.md#hosted-synthetic-reviewer-access) covers eight isolated cases, private grant transfer, operator takeover and retirement. The CLI requires per-invocation opt-in and verified database TLS. It uses the existing browser login and customer exchange. The reviewer desk contains synthetic data only. Its cases cannot reach providers or contribute to the imported sandbox tenant’s metrics.
 
-Use the [local demo](#demonstrate-both-browser-roles) for disposable practice and the [evaluator](#verify-the-evaluator) for API verification. Imported sandbox work stays with its configured operator. External customer messaging and hosted acceptance remain unverified.
+Use the [local demo](#demonstrate-both-browser-roles) for disposable practice and the [evaluator](#verify-the-evaluator) for API verification. Imported sandbox work stays with its configured operators. External customer messaging and hosted acceptance remain unverified.
 
 ### Set up browser authentication
 
-For an existing installation, supply `DATABASE_URL`, `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` in the server environment. Use separate stable 32-byte random keys in padded Base64. Verify the database target before running `node scripts/db-init.ts` through migration `015`.
+For an existing installation, supply `DATABASE_URL`, `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` in the server environment. Use separate stable 32-byte random keys in padded Base64. Verify the database target before running `node scripts/db-init.ts` through migration `016`.
 
 - Set `BROWSER_AUTH_ORIGIN` to one exact HTTPS origin without a trailing slash. For local Vite, use `BROWSER_AUTH_ORIGIN=http://127.0.0.1:5173`, `BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true` and `HOST=127.0.0.1`. Match the built server’s port when using `npm start`.
 - Provision an enabled, credential-bound demo tenant’s operator with `node scripts/browser-auth-admin.ts provision DEMO_TENANT OPERATOR_NAME`. Replace both identifiers. Names are ASCII, case-insensitive and unique across the installation. Use `node scripts/browser-auth-admin.ts prune` for bounded cleanup.
@@ -164,7 +174,7 @@ Inspect uncertain opt-outs with `npm run --silent tms:optout-inspect` for the te
 
 ## Verification and evidence
 
-See [current verification](docs/verification.md#current-local-checks) for the weekday and six-case changes. Previous PostgreSQL and Chromium evidence covers an earlier build. Repeat those checks before hosted acceptance.
+See [current verification](docs/verification.md#current-local-checks) for the latest native Node.js 24, disposable PostgreSQL 17, Chromium and restart verification results. Hosted and live acceptance remain pending.
 
 Independent local acceptance on Node 24.24.0 and disposable PostgreSQL 17 passed 1,210 unit tests across 25 files, strict TypeScript, production build, smoke, database integration, both browser suites, restart verification and 19 independent Chromium assertions.
 
@@ -178,7 +188,7 @@ The [25 December sandbox checks](docs/verification.md#historical-sandbox-evidenc
 
 ## Known limitations
 
-- Anonymous sandbox access requires a dedicated key with isolated, distinct synthetic customer identities, supported fixture fields and recurring fresh stock. These prerequisites remain unverified. The [release checks](docs/verification.md#phase-03c-and-04d-runbook) include an authenticated alternative and explicit stop conditions.
+- Anonymous sandbox access requires a dedicated key with isolated, distinct synthetic customer identities, supported shipment fields and sufficient independently verified stock. The administrator reported one successful preseeded assignment and an empty pool after it ended. Hosted capacity remains unverified. The [release checks](docs/verification.md#phase-03c-and-04d-runbook) include an authenticated alternative and explicit stop conditions.
 - Web outreach counts persisted chat openings. External WhatsApp or SMS transport, delivery receipts and read acknowledgements remain open.
 - A confirmed booking or address correction counts as a provisional rescue unless conflicting RTO evidence takes precedence. Physical delivery remains unknown. A payment link leaves payment pending. Confirmed RTO resolves the case without a rescue.
 - The 300-conversation replay, cost reporting, brand configuration and business outcome measurement remain pending. Demo figures include historical seeds.
@@ -196,4 +206,4 @@ Primary tools by day in India Standard Time (IST).
 | 24 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with multilingual reattempt and address workflows, migrations, diagnostics, review and documentation. |
 | 25 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with delivery workflows, multilingual chat, operations tooling, security and acceptance testing. |
 | 26 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with automation, metrics, UI refinement, supervised reviewer access, passwordless synthetic exercises, documentation and local verification. |
-| 27 Dec 2026 | Codex | Assisted with multilingual intent and scheduling, STOP, worker limits, chat timing, sandbox access controls, provisioning, connected Chromium acceptance checks and verification notes. |
+| 27 Dec 2026 | Codex, Antigravity | Assisted with multilingual intent and scheduling, STOP, worker limits, chat timing, sandbox inventory and revalidation, persistent evaluator access, native testing, Chromium checks and documentation. |

@@ -16,7 +16,7 @@ const csp = "default-src 'self'; script-src 'self'; style-src 'self'; connect-sr
 app.use('/assets/*', serveStatic({ root: './dist' }))
 app.get('*', c => {
   const pathname = new URL(c.req.url).pathname
-  if (!isSpaRoute(pathname) || (operatorChatId(pathname) && !browser?.sandboxOperatorId) ||
+  if (!isSpaRoute(pathname) || (operatorChatId(pathname) && !browser?.sandboxOperatorIds) ||
       (pathname.startsWith('/demo/') && !browser?.publicDemo && !browser?.sandboxDesk)) return c.text('Not Found', 404)
   c.header('Content-Type', 'text/html; charset=utf-8')
   c.header('Cache-Control', 'no-store')

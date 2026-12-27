@@ -1,4 +1,4 @@
-import { createSandboxDesk, deskCredential } from './persistence/sandbox-desk.ts'
+import { createSandboxDesk, deskCredential, deskValidator } from './persistence/sandbox-desk.ts'
 import { defaultInterpreter, type InterpretationClient } from './gemini.ts'
 import { createMiddleware } from 'hono/factory'
 import { Hono } from 'hono'
@@ -23,13 +23,15 @@ import { createPublicDemo, exerciseSeconds } from './persistence/public-demo.ts'
 import { persistenceConfig } from './persistence/protection.ts'
 import type { Store } from './persistence/records.ts'
 import { createDeliveryClient, type DeliveryClient } from './tms/delivery-actions.ts'
+import { isValidApiKey } from './tms/request-values.ts'
 import { sharedTmsReliability } from './tms/reliability.ts'
 import { sandboxDeliveryEvidence } from './tms/sandbox-delivery.ts'
 
 export type BrowserOrigin = { origin: string; secure: boolean }
 export type BrowserOptions = BrowserOrigin & {
   store: Store
-  sandboxOperatorId?: string
+  sandboxOperatorId?: string // Legacy single-operator callers.
+  sandboxOperatorIds?: readonly string[]
   publicDemo?: ReturnType<typeof createPublicDemo>
   sandboxDesk?: {
     access: ReturnType<typeof createSandboxDesk>
@@ -55,6 +57,14 @@ export function browserOrigin(env: NodeJS.ProcessEnv): BrowserOrigin | null {
   return null
 }
 
+function sandboxChatOperators(single?: string, list?: readonly string[]) {
+  if (single !== undefined && list !== undefined) return undefined
+  const ids = list ?? (single ? [single] : [])
+  if (!ids.length || !ids.every(id => uuidPattern.test(id))) return undefined
+  const normalized = ids.map(id => id.toLowerCase())
+  return new Set(normalized).size === ids.length ? normalized : undefined
+}
+
 export function configuredBrowserAuth(env = process.env): BrowserOptions | null {
   const origin = browserOrigin(env)
   if (!origin || !env.DATABASE_URL) return null
@@ -73,13 +83,15 @@ export function configuredBrowserAuth(env = process.env): BrowserOptions | null 
       ? createDeliveryClient(fetch, sharedTmsReliability, sandboxDeliveryEvidence)
       : undefined)
     const desk = sandboxEnabled ? deskCredential(env, config) : undefined
+    const control = env.TMS_API_KEY
     return {
       ...origin,
-      sandboxOperatorId: demoClients && demoCredential && demoCredential.tenant !== localSyntheticTenant &&
-        env.SANDBOX_CHAT_OPERATOR_ID && uuidPattern.test(env.SANDBOX_CHAT_OPERATOR_ID)
-        ? env.SANDBOX_CHAT_OPERATOR_ID.toLowerCase() : undefined,
-      sandboxDesk: desk ? {
-        access: createSandboxDesk({ pool, config, demoCredential: desk }),
+      sandboxOperatorIds: demoClients && demoCredential && demoCredential.tenant !== localSyntheticTenant
+        ? sandboxChatOperators(env.SANDBOX_CHAT_OPERATOR_ID, env.SANDBOX_CHAT_OPERATOR_IDS?.split(',')) : undefined,
+      sandboxDesk: desk && isValidApiKey(control) ? {
+        access: createSandboxDesk({ pool, config, demoCredential: desk }, deskValidator({
+          control, request: fetch, transport: sharedTmsReliability,
+        })),
         clients: createDemoClients(fetch, sharedTmsReliability),
         interpreter: env.SANDBOX_DESK_GEMINI === 'true' && env === process.env ? defaultInterpreter() : undefined,
       } : undefined,
@@ -172,7 +184,7 @@ const customerMessageInput = z.strictObject({
 })
 const emptyInput = z.strictObject({})
 
-export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoClients, automatedCustomerTurns, publicDemo, sandboxDesk, sandboxOperatorId }: BrowserOptions) {
+export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoClients, automatedCustomerTurns, publicDemo, sandboxDesk, sandboxOperatorId, sandboxOperatorIds }: BrowserOptions) {
   const app = new Hono<OperatorContext>()
   const operators = operatorAuth(store)
   const customers = customerAuth(store)
@@ -228,8 +240,8 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
     cookie(c, operatorCookie, '', 0)
     return c.body(null, 204)
   })
-  const staffChat = sandboxOperatorId && demoClients && store.demoCredential && automatedCustomerTurns
-    ? sandboxOperatorId : undefined
+  const staffChat = demoClients && store.demoCredential && automatedCustomerTurns
+    ? sandboxChatOperators(sandboxOperatorId, sandboxOperatorIds) : undefined
   if (staffChat) {
     app.use('/ops/sandbox-chat/*', async (c, next) => {
       if (!customerBinding(c)) throw new InputError(400, 'invalid_input')
@@ -237,10 +249,10 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
       await next()
     })
     app.route('/ops/sandbox-chat', messages(store, c => cookieToken(c, operatorCookie),
-      { demoClients, automatedCustomerTurns: true, sandboxOperatorId: staffChat }))
+      { demoClients, automatedCustomerTurns: true, sandboxOperatorIds: staffChat }))
   }
   app.route('/ops', opsRoutes({
-    sandboxOperatorId: staffChat,
+    sandboxOperatorIds: staffChat,
     store,
     operatorCookie,
     resolveOperator: operators.resolve,
@@ -375,7 +387,7 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
   function messages(store: Store, sessionToken: (c: Context) => string | undefined, options: Parameters<typeof createCustomerTurnAdapter>[1],
     charge?: (c: Context) => Promise<void>) {
     const app = new Hono()
-    const customers = customerAuth(store, options?.sandboxOperatorId)
+    const customers = customerAuth(store, options?.sandboxOperatorIds)
     const customerTurns = createCustomerTurnAdapter(store, options)
     const automatedCustomerTurns = options?.automatedCustomerTurns
     app.post('/stop', async c => {

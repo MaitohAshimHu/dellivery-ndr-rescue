@@ -55,6 +55,7 @@ export function createTmsClient(options: {
   reliability?: TmsReliability
   maxAttempts?: 1 | 2 | 3
   deferRateLimit?: boolean
+  requireConsistentTotal?: boolean
   reportFailure?: (kind: ReliableReadResult['kind'], status?: number) => void
 } = {}): TmsClient {
   const request = options.fetch ?? fetch
@@ -77,6 +78,10 @@ export function createTmsClient(options: {
       })
       if (response.kind === 'ok') {
         const result = classifyLookup(response.body, awb)
+        if (options.requireConsistentTotal && (result.kind === 'found' || result.kind === 'not_found')) {
+          const { total } = response.body as { total?: number }
+          if (total !== undefined && total !== (result.kind === 'found' ? 1 : 0)) return { kind: 'ambiguous' }
+        }
         if (result.kind === 'found' && identity) {
           result.customerRef = extractCustomer(response.body, 0, identity.tenant, identity.config)
         }

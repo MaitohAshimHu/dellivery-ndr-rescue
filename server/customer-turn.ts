@@ -38,9 +38,9 @@ function makeBudget(timeoutMs = 15_000) {
 
 export function createCustomerTurnAdapter(
   store: Store,
-  options: { sandboxOperatorId?: string; interpreter?: InterpretationClient; demoDelivery?: DeliveryClient; demoClients?: DemoTurnClients; automatedCustomerTurns?: boolean } = {},
+  options: { sandboxOperatorIds?: readonly string[]; interpreter?: InterpretationClient; demoDelivery?: DeliveryClient; demoClients?: DemoTurnClients; automatedCustomerTurns?: boolean } = {},
 ) {
-  const customers = customerAuth(store, options.sandboxOperatorId)
+  const customers = customerAuth(store, options.sandboxOperatorIds)
   const automated = options.automatedCustomerTurns === true
   const delivery = options.demoClients?.delivery ?? options.demoDelivery
   // Only the separately authorized sandbox desk may supply a restricted interpreter.

@@ -39,6 +39,7 @@ interface ScanOptions extends SyncOptions {
 interface Page {
   records: (NdrRecord & { customer?: Buffer | null })[]
   next: number | null
+  total: number | undefined
 }
 
 type Stage = 'arguments' | 'configuration' | 'connect' | 'lock' | 'checkpoint' | 'fetch' | 'persist' | 'wait'
@@ -95,7 +96,7 @@ export function failure(stage: Stage, error: Category, summary: Summary = counte
   return Object.assign(summary, { stage, error })
 }
 
-async function listOpenNdrs(options: ScanOptions, page: number, signal: AbortSignal, summary: Summary, deadlineMs: number): Promise<Page | undefined> {
+export async function listOpenNdrs(options: ScanOptions, page: number, signal: AbortSignal, summary: Summary, deadlineMs: number): Promise<Page | undefined> {
   const transport = options.reliability ?? sharedTmsReliability
   const result = await transport.read(options.fetch ?? fetch, options.apiKey, {
     status: 'open', page: String(page), per_page: '50',
@@ -148,7 +149,7 @@ async function listOpenNdrs(options: ScanOptions, page: number, signal: AbortSig
   const records = parsed.data.data.map((record, index) => ({
     ...record, customer: options.config ? extractCustomer(body, index, options.tenant, options.config) : null,
   }))
-  return { records, next: parsed.data.next_page }
+  return { records, next: parsed.data.next_page, total: parsed.data.total }
 }
 
 // The caller holds the bound tenant lock. Administrative sandbox admission

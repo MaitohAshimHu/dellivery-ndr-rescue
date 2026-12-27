@@ -295,9 +295,10 @@ test('connected sandbox start accounting separates valid resumes from allocation
         if (sql.includes('FROM sandbox_desks WHERE tenant_id=$1 AND ended_at IS NULL')) {
           return { rows: Array.from({ length: activeCount }, () => ({})), rowCount: activeCount }
         }
+        if (sql.startsWith('UPDATE sandbox_desks SET check_until=')) return { rows: [{ lease: 'live' }], rowCount: 1 }
         if (sql.includes('HAVING count(*)=6')) {
           if (readyBatchCount <= 0) return { rows: [], rowCount: 0 }
-          return { rows: [{ batch_id: randomUUID(), ids: caseIds }], rowCount: 1 }
+          return { rows: [{ batch_id: params[3] ?? randomUUID(), ids: caseIds, inventory_seal: Buffer.alloc(32) }], rowCount: 1 }
         }
         if (sql.startsWith('UPDATE sandbox_desks SET token_digest=$3')) {
           readyBatchCount--
@@ -309,8 +310,11 @@ test('connected sandbox start accounting separates valid resumes from allocation
         }
         if (sql.startsWith('INSERT INTO browser_customer_sessions')) return { rows: [], rowCount: 6 }
         if (sql.includes('FROM conversations c JOIN tenants t')) {
-          return { rows: [{ owner: 'human', authorized: true, closed: false, suppressed: false, identified: true, hasInbound: false, version: '2' }], rowCount: 1 }
+          return { rows: [{ tenant: cred.tenant, id: params[1], owner: 'bot', reasonCode: 'CUSTOMER_NOT_REACHABLE',
+            sequence: '1', state: 'open', authorized: true, closed: false, suppressed: false, identified: true,
+            hasInbound: false, version: '2' }], rowCount: 1 }
         }
+        if (/^(INSERT|UPDATE)/.test(sql)) return { rows: [], rowCount: 1 }
         return { rows: [], rowCount: 0 }
       },
       release() {},
@@ -320,7 +324,7 @@ test('connected sandbox start accounting separates valid resumes from allocation
     async connect() { connects++; return makeClient() },
     async query(sql: string, params: unknown[] = []) { return makeClient().query(sql, params) },
   } as unknown as Pool
-  const desk = createSandboxDesk({ pool, config: cfg, demoCredential: cred })
+  const desk = createSandboxDesk({ pool, config: cfg, demoCredential: cred }, async () => 'valid')
 
   // Empty inventory consumes unmatchedAttempts (not allocations) and stops at 24/min.
   for (let i = 0; i < 24; i++) expect((await desk.start()).kind).toBe('busy')
@@ -345,7 +349,7 @@ test('connected sandbox start accounting separates valid resumes from allocation
 
   // With fresh inventory and a new desk instance, test concurrent invalid cookies
   // and verify admission accounting prevents unbounded tenant-lock acquisition.
-  const floodDesk = createSandboxDesk({ pool, config: cfg, demoCredential: cred })
+  const floodDesk = createSandboxDesk({ pool, config: cfg, demoCredential: cred }, async () => 'valid')
   queries = 0; connects = 0; tenantLocks = 0
   const floodResults = await Promise.all(Array.from({ length: 40 }, () => floodDesk.start(invalidToken())))
   expect(floodResults.filter(r => r.kind === 'limited').length).toBeGreaterThanOrEqual(16)
@@ -356,7 +360,7 @@ test('connected sandbox start accounting separates valid resumes from allocation
   activeCount = 0
   activeTokens.clear()
   assignedBatches.length = 0
-  const desk2 = createSandboxDesk({ pool, config: cfg, demoCredential: cred })
+  const desk2 = createSandboxDesk({ pool, config: cfg, demoCredential: cred }, async () => 'valid')
   const first = await desk2.start()
   expect(first.kind).toBe('ready')
   if (first.kind !== 'ready' || !first.token) throw Error('expected ready token')
@@ -391,7 +395,7 @@ test('connected sandbox start accounting separates valid resumes from allocation
 
   // Even when unmatchedAttempts is saturated at 24, a legitimate valid resume still works
   // inside the bounded post-saturation read-only allowance (0 tenant locks).
-  const desk3 = createSandboxDesk({ pool, config: cfg, demoCredential: cred })
+  const desk3 = createSandboxDesk({ pool, config: cfg, demoCredential: cred }, async () => 'valid')
   readyBatchCount = 1
   activeCount = 0
   const live = await desk3.start()
@@ -617,7 +621,7 @@ test('connected access requires a dedicated credential and explicit unmixed serv
     TMS_API_KEY: randomUUID(), SANDBOX_DESK_API_KEY: randomUUID(), SANDBOX_DESK_ENABLED: 'true',
   }
   for (const overrides of [{ SANDBOX_DESK_ENABLED: undefined }, { PUBLIC_DEMO_ENABLED: 'true' },
-    { SANDBOX_DESK_API_KEY: undefined }, { SANDBOX_DESK_API_KEY: env.TMS_API_KEY },
+    { TMS_API_KEY: undefined }, { SANDBOX_DESK_API_KEY: undefined }, { SANDBOX_DESK_API_KEY: env.TMS_API_KEY },
     { EVAL_VERIFY_SECOND_TMS_API_KEY: env.SANDBOX_DESK_API_KEY }]) {
     const options = configuredBrowserAuth({ ...env, ...overrides })!
     expect(options.sandboxDesk).toBeUndefined()

@@ -14,7 +14,7 @@ const passwords = {
   DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
 }
 
-function fixture(secure = true) {
+function fixture(secure = true, sandboxOperatorIds?: string[]) {
   const query = vi.fn(async () => { throw Error('SYNTHETIC-PRIVATE-DATABASE-SENTINEL') })
   const pool = { query } as unknown as Pool
   const loginPath = '/api/ops/auth/login'
@@ -24,7 +24,8 @@ function fixture(secure = true) {
     message: vi.fn(async () => ({ messages: [] })),
   }
   const app = createApp(undefined, { enabled: true, service: evaluator },
-    { secure, origin, store: { pool, config: persistenceConfig(passwords) } })
+    { secure, origin, sandboxOperatorIds, automatedCustomerTurns: true, demoClients: {},
+      store: { pool, config: persistenceConfig(passwords), demoCredential: { tenant: 'synthetic', apiKey: 'synthetic-key' } } })
   function send(path: string, value: unknown, headers: HeadersInit = {}) {
     const merged = new Headers({ 'Content-Type': 'application/json', Origin: origin })
     new Headers(headers).forEach((value, name) => merged.set(name, value))
@@ -57,6 +58,34 @@ describe('browser authentication HTTP boundaries', () => {
       expect((await app.request('/api/window')).status).toBe(200)
       expect((await app.request('/api/ops/auth/session')).status).toBe(404)
       expect((await app.request('/api/eval/conversations', { method: 'POST' })).status).toBe(404)
+    }
+  })
+
+  it('accepts an explicit UUID list or one legacy UUID and rejects the entire invalid configuration', async () => {
+    const a = 'abcdef01-1111-4111-8111-111111111111'
+    const b = 'abcdef02-2222-4222-8222-222222222222'
+    const allowed = async (overrides: NodeJS.ProcessEnv) => {
+      const browser = configuredBrowserAuth({
+        ...passwords, ...local, DATABASE_URL: 'postgresql://synthetic@127.0.0.1/rescue_test',
+        DEMO_CHAT_ENABLED: 'true', DEMO_TMS_ENABLED: 'true', TMS_API_KEY: 'synthetic-key',
+        TMS_DEMO_TENANT_ID: 'synthetic', ...overrides,
+      })
+      expect(browser).toBeTruthy()
+      await browser!.store.pool.end()
+      return browser!.sandboxOperatorIds
+    }
+    expect(await allowed({ SANDBOX_CHAT_OPERATOR_ID: a.toUpperCase() })).toEqual([a])
+    const list = { SANDBOX_CHAT_OPERATOR_IDS: a.toUpperCase() + ',' + b }
+    expect(await allowed(list)).toEqual([a, b])
+    for (const invalid of ['', '*', a + ',', ',' + a, a + ', ' + b, a + ',bad,' + b, a + ',' + a.toUpperCase()]) {
+      expect(await allowed({ SANDBOX_CHAT_OPERATOR_IDS: invalid })).toBeUndefined()
+    }
+    for (const overrides of [{}, { SANDBOX_CHAT_OPERATOR_ID: a + ',' + b },
+      { ...list, SANDBOX_CHAT_OPERATOR_ID: a }, { SANDBOX_CHAT_OPERATOR_IDS: '', SANDBOX_CHAT_OPERATOR_ID: a },
+      { ...list, DEMO_CHAT_ENABLED: 'false' }, { ...list, DEMO_TMS_ENABLED: 'false' }, { ...list, TMS_API_KEY: '' },
+      ...['', 'demo-ops-local', 'demo-reviewer-synthetic', 'sandbox-desk-' + 'a'.repeat(64)]
+        .map(TMS_DEMO_TENANT_ID => ({ ...list, TMS_DEMO_TENANT_ID }))]) {
+      expect(await allowed(overrides)).toBeUndefined()
     }
   })
 
@@ -133,7 +162,9 @@ describe('browser authentication HTTP boundaries', () => {
   })
 
   it('keeps the exact evaluator routes accessible without a browser origin or browser session', async () => {
-    const { app, evaluator, query } = fixture()
+    const { app, evaluator, query } = fixture(true, [
+      '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222',
+    ])
     const headers = { 'Content-Type': 'application/json', Cookie: '__Host-ndr_operator=unrelated' }
     const start = await app.request('/api/eval/conversations', {
       method: 'POST', headers, body: JSON.stringify({ awb: 'synthetic-awb', tms_api_key: 'synthetic-key' }),

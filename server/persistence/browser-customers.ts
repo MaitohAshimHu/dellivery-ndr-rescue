@@ -71,7 +71,7 @@ async function activeConversation(db: Pool | PoolClient, ref: Ref, lock = false)
 
 // Only the separately configured staff sandbox route supplies this capability.
 // Normal customer sessions and the anonymous desk never accept operator tokens.
-export function customerAuth(store: Store, sandboxOperatorId?: string) {
+export function customerAuth(store: Store, sandboxOperatorIds?: readonly string[]) {
   const { pool, config } = store
   // The normal session check also runs under the tenant lock at pre-dispatch.
   // A desk turn additionally needs its original registered shipment and live assignment.
@@ -79,19 +79,19 @@ export function customerAuth(store: Store, sandboxOperatorId?: string) {
     ? ` AND EXISTS (SELECT FROM sandbox_cases f JOIN sandbox_desks d USING(tenant_id,batch_id)
         JOIN ndr_events e USING(tenant_id,ndr_id)
         WHERE f.tenant_id=s.tenant_id AND f.conversation_id=s.conversation_id AND f.ndr_id=c.ndr_id
-          AND f.awb=e.awb AND f.customer_ref=e.customer_ref AND d.ended_at IS NULL
+          AND f.awb=e.awb AND f.customer_ref=e.customer_ref AND d.ended_at IS NULL AND d.retired_at IS NULL
           AND d.expires_at>clock_timestamp() AND d.operator_id IS NOT NULL)` : ''
   const binding = store.demoCredential
-  const staff = sandboxOperatorId !== undefined
+  const staff = sandboxOperatorIds !== undefined
   const staffAllowed = binding && !isSandboxDesk(binding.tenant) && !providerExcluded(binding.tenant) &&
     binding.tenant !== localSyntheticTenant
   const staffFilter = (offset: number) => `s.token_digest=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
-    AND o.disabled_at IS NULL AND o.operator_id=$${offset} AND s.tenant_id=$${offset + 1}
+    AND o.disabled_at IS NULL AND o.operator_id=ANY($${offset}::uuid[]) AND s.tenant_id=$${offset + 1}
     AND t.scope='demo' AND t.disabled_at IS NULL AND t.credential_fingerprint=$${offset + 2}
     AND c.revoked_at IS NULL AND n.customer_ref IS NOT NULL AND n.reason_code=ANY($${offset + 3}::text[])
     AND lower(n.status)='open' AND n.awb !~* '^SAMPLE[0-9]+$'`
   const staffParams = staff && staffAllowed
-    ? [sandboxOperatorId, binding.tenant, config.digest('tenant', binding.apiKey), openingReasons] : []
+    ? [sandboxOperatorIds, binding.tenant, config.digest('tenant', binding.apiKey), openingReasons] : []
   const staffSql = `FROM browser_operator_sessions s JOIN browser_operators o USING (tenant_id,operator_id)
     JOIN tenants t ON t.tenant_id=o.tenant_id AND t.scope=o.scope
     JOIN conversations c ON c.tenant_id=t.tenant_id AND c.scope=t.scope AND c.conversation_id=$2::uuid`

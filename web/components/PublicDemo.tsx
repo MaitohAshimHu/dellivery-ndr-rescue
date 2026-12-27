@@ -39,13 +39,13 @@ export function DemoEntry() {
     setStarting(true)
     setNotice('')
     try {
-      const response = await changeExercise('start')
+      const response = await changeExercise('start', sandbox)
       if (response.ok) {
         location.assign('/demo/ops')
         return
       }
       if (response.status === 404) setEnabled(false)
-      else setNotice(sandbox ? 'No fresh sandbox cases are available. Please try again later.' :
+      else setNotice(sandbox ? 'The sandbox desk is unavailable. Please try again in a minute.' :
         'Offline workspaces are busy. Please try again in a minute.')
     } catch {
       setNotice('Couldn’t open the review workspace. Check your connection and try again.')
