@@ -27,7 +27,7 @@ export function ConversationPanel({
   onOpenContext,
   onRetry,
   onLoadOlder,
-  onTakeOver,
+  onTakeOver, onRelease,
   onSendText,
   onSendTemplate,
 }: {
@@ -47,6 +47,7 @@ export function ConversationPanel({
   onRetry: () => void
   onLoadOlder: () => void
   onTakeOver: () => void
+  onRelease: (target: import('../../shared/ops.ts').ReleaseTarget) => void
   onSendText: (text: string) => void
   onSendTemplate: (templateId: OpsTemplateId, language: OpsLanguage) => void
 }) {
@@ -199,6 +200,14 @@ export function ConversationPanel({
           <button type="button" className="btn btn-secondary btn-xs tablet-context-toggle" onClick={onOpenContext}>
             Context
           </button>
+          {conversation.permissions.can_unassign && (
+            <button type="button" className="btn btn-secondary btn-sm" disabled={takingOver || sending}
+              onClick={() => onRelease('unassigned_human')}>Release to queue</button>
+          )}
+          {conversation.permissions.can_return_to_bot && (
+            <button type="button" className="btn btn-secondary btn-sm" disabled={takingOver || sending}
+              onClick={() => onRelease('bot')}>Return to bot</button>
+          )}
           {conversation.permissions.can_take_over && (
             <button
               type="button"

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { schedulingCases, verifyGemini } from '../scripts/gemini-verify.ts'
 import { createGeminiInterpreter } from '../server/gemini.ts'
-import { prepareSchedulingHint } from '../server/interpretation-input.ts'
+import { prepareMaskedHint, prepareSchedulingHint } from '../server/interpretation-input.ts'
 
 const now = new Date('2026-12-25T06:00:00Z')
 const config = { GEMINI_ENABLED: 'true', GEMINI_API_KEY: 'synthetic-only-provider-key' }
@@ -33,7 +33,7 @@ describe('Gemini clarification boundary', () => {
         'For tentative input, ask about the tentative date or slot. If neither is clear, return none. ' +
         'Return only the topic field. Never choose an appointment or infer a shipment action.' }] },
       contents: [{ role: 'user', parts: [{ text: '{"language":"en","cue":"alternatives","relativeDays":[1],"slots":["morning","evening"]}' }] }],
-      generationConfig: { candidateCount: 1, maxOutputTokens: 128, thinkingConfig: { thinkingLevel: 'MINIMAL' },
+      generationConfig: { candidateCount: 1, maxOutputTokens: 256, thinkingConfig: { thinkingLevel: 'MINIMAL' },
         responseFormat: { text: { mimeType: 'APPLICATION_JSON', schema: { type: 'object', required: ['topic'],
           properties: { topic: { type: 'string', enum: ['date', 'slot', 'none'] } }, additionalProperties: false } } },
       },
@@ -261,4 +261,40 @@ describe('Gemini clarification boundary', () => {
       offline: { conflictingFallback: true, abstentionFallback: true, skipped: 8 },
     })
   })
+})
+
+it.each(['gemini-2.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'])('accepts thought metadata for %s', async model => {
+  const request = vi.fn<typeof fetch>(async () => Response.json({ candidates: [{ index: 0, finishReason: 'STOP',
+    content: { parts: [{ thought: true, text: 'PRIVATE' }, { text: '{"topic":"slot"}', metadata: {} }] } }] }))
+  const client = createGeminiInterpreter({ ...config, GEMINI_MODEL: model }, request)!
+  expect(await client.suggest(eligibleHint(), budget())).toBe('slot')
+  const [url, init] = request.mock.calls[0]!
+  expect(String(url)).toContain('/' + model + ':generateContent')
+  const generation = JSON.parse(String(init?.body)).generationConfig
+  if (model.includes('3.5')) expect(generation.responseFormat.text.mimeType).toBe('APPLICATION_JSON')
+  else {
+    expect(generation.responseMimeType).toBe('application/json')
+    expect(generation.responseJsonSchema.required).toEqual(['topic'])
+    expect(generation.responseFormat).toBeUndefined()
+  }
+  expect(generation.thinkingConfig).toEqual(
+    model.includes('2.5') ? { thinkingBudget: 0 } : { thinkingLevel: 'MINIMAL' })
+})
+
+it('uses only enum cues and shares cooldown and redacted diagnostics with scheduling', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response({ intent: 'schedule' }))
+      .mockResolvedValueOnce(new Response('PRIVATE', { status: 429 }))
+    const client = createGeminiInterpreter(config, request)!
+    const hint = prepareMaskedHint('PRIVATE 1234567890 1 Test Lane dobara फिर से மீண்டும் again')!
+    expect(await client.classifyMaskedIntent(hint, budget())).toBe('schedule')
+    expect(JSON.parse(String(request.mock.calls[0]![1]?.body)).contents[0].parts[0].text).toBe('{"cues":["new_attempt"]}')
+    await client.suggest(eligibleHint(), budget())
+    expect(JSON.parse(warn.mock.calls[0]![0])).toEqual({ outcome: 'quota', http_status: 429,
+      latency_ms: expect.any(Number), model: 'gemini-3.5-flash-lite' })
+    expect(await client.classifyMaskedIntent(hint, budget())).toBeUndefined()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/PRIVATE|synthetic-only|1234567890|new_attempt/)
+  } finally { warn.mockRestore() }
 })

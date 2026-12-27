@@ -1180,11 +1180,7 @@ export async function sandboxDeskConcurrencyChecks(
     assert.equal(adm9bReasons.filter(r => r.includes('inventory_limit')).length, 3)
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM sandbox_desks WHERE tenant_id=$1', [env9bA.tenant])).rows[0].n, 160)
 
-    // 10a. Lost successful response under production immediateReplay (network drop after durable commit).
-    // server/tms/sandbox.ts sets immediateReplay=true and canRetryAmbiguousWrite allows thrown fetch
-    // ('unavailable'), so a 2nd HTTP POST with the exact same idempotency_key and body is legitimate.
-    // The fake TMS commits and deduplicates by idempotency_key so exactly 1 logical booking exists.
-    stage('sandbox_concur_lost_response_immediate_replay_setup')
+    stage('sandbox_concur_lost_response_single_post_setup')
     const key10a = randomUUID()
     const cfg10a = makeConfig()
     let dropPostOnce = true
@@ -1225,16 +1221,14 @@ export async function sandboxDeskConcurrencyChecks(
     const ref10a: Ref = { tenant: env10aA.tenant, scope: 'demo', id: case10a }
     const token10a = desk10a.caseToken(start10a.token, case10a)
     const turn10a = makeTurn(env10aA.store, tms10a.request, makeAdmittingTransport(reserve10a))
-    stage('sandbox_concur_lost_response_immediate_replay_write')
+    stage('sandbox_concur_lost_response_single_post_write')
     syncDiag10a()
     assert.equal((await turn10a.message(token10a, 'Monday morning', case10a)).kind, 'accepted')
     const lostOutcome10a = await turn10a.message(token10a, 'Yes, Monday morning', case10a)
     syncDiag10a()
     assert.equal(lostOutcome10a.kind, 'accepted')
     const posts10a = tms10a.posts.filter(p => p.action === 'reattempt')
-    assert.equal(posts10a.length, 2)
-    assert.equal(posts10a[0]!.idempotencyKey, posts10a[1]!.idempotencyKey)
-    assert.deepEqual(posts10a[0]!.body, posts10a[1]!.body)
+    assert.equal(posts10a.length, 1)
     assert.equal(tms10a.getCounts().logicalBookings, 1)
     assert.equal(tms10a.shipments.get(posts10a[0]!.awb)!.timeline.length, 1)
     const uncertain10a = (await pool.query<{ action_id: string; state: string; outcome_code: string; attempt_count: number; result_message_seq: string | null }>(
@@ -1246,12 +1240,12 @@ export async function sandboxDeskConcurrencyChecks(
     })
     assert.deepEqual(
       { state: uncertain10a.state, outcome_code: uncertain10a.outcome_code, attempt_count: uncertain10a.attempt_count, result_message_seq: uncertain10a.result_message_seq },
-      { state: 'uncertain', outcome_code: 'unconfirmed', attempt_count: 2, result_message_seq: null },
+      { state: 'uncertain', outcome_code: 'unconfirmed', attempt_count: 1, result_message_seq: null },
     )
     assert.equal((await readAssistantMessages(pool, cfg10a, env10aA.tenant, case10a)).filter(m => /booked/i.test(m.text)).length, 0)
 
     // Restore shipment read-back and run two concurrent recovery passes on independent pools.
-    stage('sandbox_concur_lost_response_immediate_replay_reconcile')
+    stage('sandbox_concur_lost_response_single_post_reconcile')
     failVerifyRead10a = false
     const recovery10aA = createDemoClients(tms10a.request, makeAdmittingTransport(reserve10a))
     const recovery10aB = createDemoClients(tms10a.request, makeAdmittingTransport(reserve10a))
@@ -1261,7 +1255,7 @@ export async function sandboxDeskConcurrencyChecks(
     ])
     syncDiag10a()
     assert.equal(rec10aA.settled + rec10aB.settled, 1)
-    assert.equal(tms10a.posts.filter(p => p.action === 'reattempt').length, 2)
+    assert.equal(tms10a.posts.filter(p => p.action === 'reattempt').length, 1)
     assert.equal(tms10a.getCounts().logicalBookings, 1)
     assert.equal(tms10a.shipments.get(posts10a[0]!.awb)!.timeline.length, 1)
     const settled10a = (await pool.query<{ state: string; outcome_code: string; attempt_count: number; result_message_seq: string | null }>(
@@ -1273,24 +1267,23 @@ export async function sandboxDeskConcurrencyChecks(
     })
     assert.deepEqual(
       { state: settled10a.state, outcome_code: settled10a.outcome_code, attempt_count: settled10a.attempt_count },
-      { state: 'succeeded', outcome_code: 'confirmed', attempt_count: 2 },
+      { state: 'succeeded', outcome_code: 'confirmed', attempt_count: 1 },
     )
     assert(settled10a.result_message_seq !== null)
     const booked10a = (await readAssistantMessages(pool, cfg10a, env10aA.tenant, case10a)).filter(m => /booked/i.test(m.text))
     assert.equal(booked10a.length, 1)
     assert.equal(booked10a[0]!.seq, String(settled10a.result_message_seq))
     await advanceReattempt(env10aB.store, ref10a, uncertain10a.action_id, recovery10aB.reattempt, makeBudget())
-    assert.equal(tms10a.posts.filter(p => p.action === 'reattempt').length, 2)
+    assert.equal(tms10a.posts.filter(p => p.action === 'reattempt').length, 1)
     assert.equal((await turn10a.message(token10a, 'Yes, Monday morning', case10a)).kind, 'unauthorized')
-    assert.equal(tms10a.posts.filter(p => p.action === 'reattempt').length, 2)
+    assert.equal(tms10a.posts.filter(p => p.action === 'reattempt').length, 1)
     assert.equal(tms10a.getCounts().logicalBookings, 1)
     assert.equal(tms10a.shipments.get(posts10a[0]!.awb)!.timeline.length, 1)
     assert.equal(await desk10a.end(start10a.token, start10a.exercise.id), true)
     assert.equal(await retireExpiredDesk(env10aA.store), true)
 
     // 10b. Preserved abandoned-action recovery scenario (attempt_count=1, 1 POST only).
-    // A corrupt 200 JSON body after durable commit yields 'malformed_response', for which
-    // canRetryAmbiguousWrite is false even with sandboxEvidence.immediateReplay=true, so the
+    // A corrupt 200 JSON body after durable commit yields 'malformed_response', so the
     // action enters state='uncertain', outcome_code='unconfirmed', attempt_count=1 for recovery.
     stage('sandbox_concur_lost_response_abandoned_recovery_setup')
     const key10b = randomUUID()

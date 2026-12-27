@@ -1,3 +1,4 @@
+import { estimatedCost } from '../server/cost.ts'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -116,7 +117,7 @@ describe('metrics polling', () => {
     for (const [step, snapshot] of [null, data, data, data, data, data].entries()) {
       if (step) poll.refresh()
       await vi.advanceTimersByTimeAsync(0)
-      expect(publish).toHaveBeenLastCalledWith({ status: step === 1 || step === 5 ? 'ready' : 'error', snapshot })
+      expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ status: step === 1 || step === 5 ? 'ready' : 'error', snapshot }))
     }
     poll.stop()
   })
@@ -184,7 +185,7 @@ describe('metrics polling', () => {
     }))
     const poll = start()
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(publish).toHaveBeenLastCalledWith({ status: 'error', snapshot: null })
+    expect(publish).toHaveBeenLastCalledWith({ status: 'error', snapshot: null, error: 'timeout' })
     await vi.advanceTimersByTimeAsync(60_000)
     expect(publish).toHaveBeenLastCalledWith({ status: 'ready', snapshot: data })
     poll.stop()
@@ -201,4 +202,30 @@ describe('metrics polling', () => {
     expect(expired).toHaveBeenCalledOnce()
     expect(fetch).toHaveBeenCalledTimes(2)
   })
+})
+
+it('renders coverage, estimated cost, pending payments and all breakdowns', () => {
+  const env = { ESTIMATED_COST_PER_CONTACT_INR: '1.25' }
+  expect(estimatedCost(4, 0, env)).toBeNull()
+  expect(estimatedCost(4, 3, env)).toBe(1.67)
+  const html = render({ status: 'ready', snapshot: { ...data, estimated_cost_per_rescue_inr: 1.67,
+    by_language: { missing: 0, en: 2, ta: 2, hi: 2, hinglish: 2 }, prepaid_links_sent: 1,
+    by_reason: { COD_NOT_READY: { total: 8, contacted: 4, resolved: 5, rescued: 3 } } } })
+  for (const tag of ['<meter', '₹1.67', '4 contacted', 'Prepaid links sent', 'By language', 'Tamil']) expect(html).toContain(tag)
+})
+
+it('shows redacted HTTP error codes and retries after 5, 15, 30 then 60 seconds', async () => {
+  const { fetch, publish, start } = setup()
+  fetch.mockImplementation(async () => Response.json({ error: 'unavailable', message: 'SECRET' }, { status: 503 }))
+  const poll = start()
+  for (const [n, delay] of [5000, 15000, 30000, 60000].entries()) {
+    await vi.advanceTimersByTimeAsync(delay - 1)
+    expect(fetch).toHaveBeenCalledTimes(n + 1)
+    const html = render(publish.mock.lastCall![0])
+    expect(html).toContain('HTTP 503 · unavailable')
+    expect(html).not.toContain('SECRET')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetch).toHaveBeenCalledTimes(n + 2)
+  }
+  poll.stop()
 })

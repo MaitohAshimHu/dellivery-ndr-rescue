@@ -14,7 +14,7 @@ const eventSummaries: Readonly<Record<string, string>> = {
   action_pending: 'Action pending processing',
   action_uncertain: 'Action outcome uncertain; review required',
   dispatch_authorized: 'Action dispatch marker committed',
-  human_takeover: 'Conversation moved to human support',
+  human_takeover: 'Human support ownership changed',
   outreach_suppressed: 'Outreach suppressed after STOP',
   reminder_cancelled: 'Scheduled reminder cancelled',
   reminder_recorded: 'Scheduled reminder saved to chat (external delivery not sent)',

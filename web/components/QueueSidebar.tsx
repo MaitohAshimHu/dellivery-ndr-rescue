@@ -11,7 +11,7 @@ export function QueueSidebar({
   connectionState,
   onSelectQueue,
   onLogout,
-  loggingOut,
+  loggingOut, onSync, syncing, syncStatus,
 }: {
   overview: boolean
   onOverview: () => void
@@ -22,6 +22,9 @@ export function QueueSidebar({
   onSelectQueue: (queue: OpsQueue) => void
   onLogout: () => void
   loggingOut: boolean
+  onSync: () => void
+  syncing: boolean
+  syncStatus: string
 }) {
   const statusLabel = connectionState === 'live'
     ? 'Connected'
@@ -71,6 +74,10 @@ export function QueueSidebar({
           <span>{statusLabel}</span>
         </div>
         {session && <>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={syncing} onClick={onSync}>
+            {syncing ? 'Syncing…' : 'Sync TMS'}
+          </button>
+          {syncStatus && <small role="status">{syncStatus}</small>}
           <div className="tenant-meta" title={`Tenant ${session.tenant_id}`}>
             Tenant: <strong>{session.tenant_id}</strong>
           </div>

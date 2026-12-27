@@ -2,6 +2,7 @@ import type { OpsMetricsResponse } from '../shared/ops.ts'
 import { ApiError, getMetrics } from './api.ts'
 
 export type MetricsState = {
+  error?: string
   snapshot: OpsMetricsResponse | null
   status: 'loading' | 'ready' | 'error' | 'refreshing' | 'retrying'
 }
@@ -28,6 +29,7 @@ export function startMetricsPolling(publish: (state: MetricsState) => void, expi
   let timer: ReturnType<typeof setTimeout> | undefined
   let stopped = false
   let failures = 0
+  let lastError: string | undefined
 
   function cancel() {
     clearTimeout(timer)
@@ -47,7 +49,7 @@ export function startMetricsPolling(publish: (state: MetricsState) => void, expi
     clearTimeout(timer)
     const controller = new AbortController()
     active = controller
-    publish({ snapshot, status: failures ? 'retrying' : snapshot ? 'refreshing' : 'loading' })
+    publish({ snapshot, error: lastError, status: failures ? 'retrying' : snapshot ? 'refreshing' : 'loading' })
     const timeout = setTimeout(() => controller.abort(), 15_000)
     try {
       const result = await getMetrics(controller.signal)
@@ -55,6 +57,7 @@ export function startMetricsPolling(publish: (state: MetricsState) => void, expi
       controller.signal.throwIfAborted()
       snapshot = result
       failures = 0
+      lastError = undefined
       publish({ snapshot, status: 'ready' })
     } catch (error) {
       if (active !== controller) return
@@ -65,12 +68,16 @@ export function startMetricsPolling(publish: (state: MetricsState) => void, expi
         return
       }
       failures++
-      publish({ snapshot, status: 'error' })
+      const code = error instanceof ApiError && ['unavailable','network','request_failed','rate_limited','forbidden'].includes(error.code)
+        ? error.code : 'invalid_response'
+      lastError = controller.signal.aborted ? 'timeout' :
+        error instanceof ApiError && error.status ? `HTTP ${error.status} · ${code}` : code
+      publish({ snapshot, status: 'error', error: lastError })
     } finally {
       clearTimeout(timeout)
       if (active === controller) {
         active = undefined
-        timer = setTimeout(refresh, 60_000 * Math.min(5, Math.max(1, failures)))
+        timer = setTimeout(refresh, [5000, 15_000, 30_000][failures - 1] ?? 60_000)
       }
     }
   }

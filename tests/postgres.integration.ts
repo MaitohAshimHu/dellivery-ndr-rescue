@@ -1,3 +1,4 @@
+import { opsControlChecks } from './ops-controls.integration.ts'
 import { sandboxDeskChecks } from "./sandbox-desk.integration.ts"
 import { sandboxDeskConcurrencyChecks, type ConcurrencyDiagnostics } from './sandbox-desk-concurrency.integration.ts'
 import { sandboxWritebackChecks } from './sandbox-writeback.integration.ts'
@@ -931,6 +932,8 @@ async function testDatabase() {
       await reminderJobChecks(pool, second, name => { stage = name })
       await demoAutomationChecks(pool, second, name => { stage = name })
       await opsMetricsChecks(pool, name => { stage = name })
+      stage = 'ops_controls'
+      await opsControlChecks(pool)
       stage = 'cleanup'
       assert.equal(pool.waitingCount + second.waitingCount, 0)
       assert.equal(pool.totalCount, pool.idleCount)

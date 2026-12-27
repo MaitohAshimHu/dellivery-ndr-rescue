@@ -125,6 +125,9 @@ export async function opsMetricsChecks(pool: Pool, stage: (name: string) => void
     [randomBytes(32)])
     const empty = await metrics()
     assert.deepEqual(empty, {
+      by_language: { en: 0, hinglish: 0, hi: 0, ta: 0, missing: 0 }, by_reason: {},
+      needs_review_cases: 0, unassigned_handoff_cases: 0, suppressed_cases: 0, prepaid_links_sent: 0,
+      estimated_cost_per_rescue_inr: null,
       cohort: 'demo_all_time', total_cases: 0, contacted_cases: 0, resolved_cases: 0,
       provisionally_rescued_cases: 0, confirmed_rto_cases: 0, pending_cases: 0,
       provisional_rescue_rate: { numerator: 0, denominator: 0, percentage: null },
@@ -136,7 +139,9 @@ export async function opsMetricsChecks(pool: Pool, stage: (name: string) => void
     await ndr('book')
     const booking = await chat('book', '30 minutes')
     assert.deepEqual(await metrics(), {
-      ...empty, total_cases: 1, contacted_cases: 1, pending_cases: 1,
+      ...empty, by_language: { ...empty.by_language, missing: 1 },
+      by_reason: { CUSTOMER_NOT_REACHABLE: { total: 1, contacted: 1, resolved: 0, rescued: 0 } },
+      total_cases: 1, contacted_cases: 1, pending_cases: 1,
       provisional_rescue_rate: { numerator: 0, denominator: 1, percentage: 0 },
       outreach_30m: { numerator: 1, denominator: 1, percentage: 100, eligible_cases: 1, within_window_unopened_cases: 0 },
     })
@@ -152,7 +157,14 @@ export async function opsMetricsChecks(pool: Pool, stage: (name: string) => void
     await action(await chat('link'), 'prepaid', 'succeeded')
     const settled = await metrics()
     assert.deepEqual(settled, {
-      ...empty, total_cases: 4, contacted_cases: 4, resolved_cases: 3, provisionally_rescued_cases: 2, confirmed_rto_cases: 1,
+      ...empty, by_language: { ...empty.by_language, missing: 4 }, prepaid_links_sent: 1,
+      by_reason: {
+        CUSTOMER_NOT_REACHABLE: { total: 1, contacted: 1, resolved: 1, rescued: 1 },
+        CUSTOMER_REFUSED: { total: 1, contacted: 1, resolved: 1, rescued: 0 },
+        ADDRESS_ISSUE: { total: 1, contacted: 1, resolved: 1, rescued: 1 },
+        COD_NOT_READY: { total: 1, contacted: 1, resolved: 0, rescued: 0 },
+      },
+      total_cases: 4, contacted_cases: 4, resolved_cases: 3, provisionally_rescued_cases: 2, confirmed_rto_cases: 1,
       provisional_rescue_rate: { numerator: 2, denominator: 4, percentage: 50 },
       median_resolution: { seconds: 3000, sample_size: 3 },
       outreach_30m: { numerator: 3, denominator: 4, percentage: 75, eligible_cases: 4, within_window_unopened_cases: 0 },
@@ -230,6 +242,8 @@ export async function opsMetricsChecks(pool: Pool, stage: (name: string) => void
     const final = await metrics()
     assert.equal(final.pending_cases, 9)
     assert.equal(final.total_cases, 24)
+    assert.equal(final.suppressed_cases, 2)
+    assert((final.needs_review_cases ?? 0) >= 2)
     assert.deepEqual(final.outreach_30m, {
       numerator: 15, denominator: 17, percentage: 88.24, eligible_cases: 18, within_window_unopened_cases: 1,
     })

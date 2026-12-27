@@ -77,11 +77,13 @@ describe('browser authentication HTTP boundaries', () => {
     expect(await allowed({ SANDBOX_CHAT_OPERATOR_ID: a.toUpperCase() })).toEqual([a])
     const list = { SANDBOX_CHAT_OPERATOR_IDS: a.toUpperCase() + ',' + b }
     expect(await allowed(list)).toEqual([a, b])
+    expect(await allowed({ ...list, SANDBOX_CHAT_OPERATOR_ID: '' })).toEqual([a, b])
+    expect(await allowed({ SANDBOX_CHAT_OPERATOR_IDS: '', SANDBOX_CHAT_OPERATOR_ID: a })).toEqual([a])
     for (const invalid of ['', '*', a + ',', ',' + a, a + ', ' + b, a + ',bad,' + b, a + ',' + a.toUpperCase()]) {
       expect(await allowed({ SANDBOX_CHAT_OPERATOR_IDS: invalid })).toBeUndefined()
     }
     for (const overrides of [{}, { SANDBOX_CHAT_OPERATOR_ID: a + ',' + b },
-      { ...list, SANDBOX_CHAT_OPERATOR_ID: a }, { SANDBOX_CHAT_OPERATOR_IDS: '', SANDBOX_CHAT_OPERATOR_ID: a },
+      { ...list, SANDBOX_CHAT_OPERATOR_ID: a },
       { ...list, DEMO_CHAT_ENABLED: 'false' }, { ...list, DEMO_TMS_ENABLED: 'false' }, { ...list, TMS_API_KEY: '' },
       ...['', 'demo-ops-local', 'demo-reviewer-synthetic', 'sandbox-desk-' + 'a'.repeat(64)]
         .map(TMS_DEMO_TENANT_ID => ({ ...list, TMS_DEMO_TENANT_ID }))]) {
@@ -265,4 +267,15 @@ describe('browser authentication HTTP boundaries', () => {
     expect(legacy.status).toBe(204)
     expect(legacy.headers.get('set-cookie')).toMatch(/^__Host-ndr_customer=;.*Max-Age=0/)
   })
+})
+
+it('exposes only non-secret configuration metadata and masks invalid model names', async () => {
+  vi.stubEnv('GEMINI_MODEL', 'SECRET')
+  vi.stubEnv('GEMINI_ENABLED', 'true')
+  vi.stubEnv('DEMO_CHAT_ENABLED', 'true')
+  try {
+    const res = await createApp(undefined, { enabled: false }, null).request('/api/health')
+    expect(await res.json()).toMatchObject({ ok: true, demo_chat_enabled: true, gemini_model: null,
+      gemini_configured: false, eval_enabled: false, mode: 'preview' })
+  } finally { vi.unstubAllEnvs() }
 })

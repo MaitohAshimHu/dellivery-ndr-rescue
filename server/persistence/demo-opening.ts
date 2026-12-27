@@ -1,3 +1,4 @@
+import { brandLanguage } from '../brand-config.ts'
 import type { PoolClient } from 'pg'
 import { randomUUID } from 'node:crypto'
 import { openingCopy } from '../conversation-copy.ts'
@@ -101,8 +102,8 @@ export async function openLockedDemoConversation(
   { tenant, credentialFingerprint }: DemoTenantBinding, ndr: string, reserveOnly = false,
 ): Promise<DemoOpeningOutcome> {
   const scope = 'demo' as const
-  const { rows: [shipment] } = await client.query<{ reason: string; language: string | null }>(
-    `SELECT n.reason_code AS reason,n.preferred_language AS language
+  const { rows: [shipment] } = await client.query<{ brand: string | null; reason: string; language: string | null }>(
+    `SELECT n.brand,n.reason_code AS reason,n.preferred_language AS language
     FROM ndr_events n JOIN tenants t USING (tenant_id)
     WHERE n.tenant_id=$1 AND n.ndr_id=$2 AND t.scope='demo' AND t.disabled_at IS NULL
       AND t.credential_fingerprint=$3 AND lower(n.status)='open' AND n.customer_ref IS NOT NULL
@@ -120,13 +121,13 @@ export async function openLockedDemoConversation(
 
   const ref = { tenant, scope, id: randomUUID() }
   await client.query(`INSERT INTO conversations(tenant_id,scope,conversation_id,ndr_id,language)
-    VALUES ($1,$2,$3,$4,$5)`, [tenant, scope, ref.id, ndr, shipment.language])
+    VALUES ($1,$2,$3,$4,$5)`, [tenant, scope, ref.id, ndr, brandLanguage(shipment.brand, shipment.language)])
   // The inventory FK needs a conversation. No contact or timer until assignment.
   if (reserveOnly && isSandboxDesk(tenant)) return 'created'
   await event(client, { ...ref, ndr }, 'conversation_started')
 
   const row = await readConversation(client, ref)
-  if (!row || !await openingMessage(client, store.config, row, openingCopy(shipment.reason, shipment.language), false)) {
+  if (!row || !await openingMessage(client, store.config, row, openingCopy(shipment.reason, row.language, shipment.brand), false)) {
     throw Error('Demo opening unavailable')
   }
 

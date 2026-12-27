@@ -1,3 +1,4 @@
+import { brandAllows } from './brand-config.ts'
 import { collectAddress, checkAddress, dispatchAddress } from './address-turn.ts'
 import { addressCopy, matchesConfirmation } from './address.ts'
 import type { AddressClient } from './tms/address.ts'
@@ -5,11 +6,11 @@ import type { PoolClient } from 'pg'
 import type { z } from 'zod'
 import type { startInput } from '../shared/contracts.ts'
 import { assistanceCopy, deliveryExplanation, chooseLanguage, openingCopy, responseCopy } from './conversation-copy.ts'
-import { explicitRequest, interpret, isStop, responseLanguage, storedLanguage } from './conversation-intent.ts'
+import { explicitRequest, interpret, isNaturalConfirmation, isStop, responseLanguage, storedLanguage } from './conversation-intent.ts'
 import type { Choice, Intent, Language } from './conversation-intent.ts'
 import type { DatabaseBudget } from './db.ts'
 import type { InterpretationClient } from './gemini.ts'
-import { permitsClarification, prepareSchedulingHint } from './interpretation-input.ts'
+import { permitsIntent, prepareMaskedHint, permitsClarification, prepareSchedulingHint } from './interpretation-input.ts'
 import { allowsReattempt, supportsOpening } from './ndr-policy.ts'
 import { addressResult, currentAddress, currentDeliveryAction, deliveryActionResult, loadReattempt, reattemptResult } from './persistence/actions.ts'
 import { conversations, takeOver } from './persistence/conversations.ts'
@@ -133,8 +134,10 @@ async function answer(store: TurnStore, row: Conversation, text: string,
   const canPresent = deliveryEnabled && demoScopeAllowed(store, row.scope, row.tenant) && eligible(row)
   const activeKind = current?.value.kind === 'prepaid' || current?.value.kind === 'rto' ? current.value.kind : undefined
   const confirmation = deliveryConfirmation(text)
+  const naturalDeliveryConfirm = !!activeKind && !confirmation && current?.status === 'presented' &&
+    !current.corrected && current.version === row.proposal && isNaturalConfirmation(text)
   async function present(kind: ConfirmedDeliveryAction) {
-    if (!canPresent || !deliveryActionAllowed(kind, reason)) {
+    if (!canPresent || !brandAllows(row.brand, kind) || !deliveryActionAllowed(kind, reason)) {
       await abandon()
       return reply(copy[kind === 'rto' ? 'refusal' : 'prepaid'])
     }
@@ -146,12 +149,16 @@ async function answer(store: TurnStore, row: Conversation, text: string,
     if (!saved?.presented) throw new ConversationError('conflict')
     return output(prompt)
   }
-  if (confirmation) {
+  if (activeKind && !brandAllows(row.brand, activeKind)) {
+    await abandon()
+    return reply(activeKind === 'prepaid' ? copy.prepaid : copy.refusal)
+  }
+  if (confirmation || naturalDeliveryConfirm) {
     if (!activeKind || !current || current.status !== 'presented') {
       // A stale delivery-action confirmation cannot confirm an appointment.
       return reply(previous.date && previous.slot ? copy.restatement(previous.date, previous.slot) : actionCopy.unavailable)
     }
-    if (canPresent && confirmation.kind === activeKind && confirmation.revision === current.version) {
+    if (canPresent && (naturalDeliveryConfirm || (confirmation!.kind === activeKind && confirmation!.revision === current.version))) {
       const action = await confirmProposal(store, ref, { version, proposal: current.version, decision: 'confirm',
         deliveryAction: activeKind })
       if (action) return { deliveryAction: action, deliveryKind: activeKind }
@@ -160,14 +167,17 @@ async function answer(store: TurnStore, row: Conversation, text: string,
     return reply(deliveryPrompt(row.language, activeKind, current.version))
   }
   const words = explicitRequest(text)
-  const guidance = supportsOpening(reason) ? openingCopy(reason, language ?? 'en') : copy.restricted
+  const guidance = supportsOpening(reason) ? openingCopy(reason, language ?? 'en', row.brand) : copy.restricted
   if (activeKind && withdrawsDeliveryChange(words, activeKind)) {
     await abandon()
     return reply(guidance)
   }
+  if (!brandAllows(row.brand, 'prepaid') && input.kind === 'prepaid') return reply(copy.prepaid)
   if (input.kind === 'prepaid' && requestsPrepaid(words)) return present('prepaid')
-  if (input.kind === 'refusal' && requestsReturn(words)) return present('rto')
-  if (canPresent && reason === 'COD_NOT_READY' && input.kind === 'unknown' &&
+  if ((input.kind === 'refusal' || (reason === 'CUSTOMER_REFUSED' && !current && input.kind === 'decline' &&
+    !/^(?:no|nahi|नहीं|இல்லை)$/u.test(words) && !/^(?:yes|okay|ok|haan|han|हाँ|ஆம்),?\b/u.test(words))) &&
+    requestsReturn(words)) return present('rto')
+  if (canPresent && brandAllows(row.brand, 'prepaid') && reason === 'COD_NOT_READY' && input.kind === 'unknown' &&
     /(?:prepaid|payment link|pay online|प्रीपेड|முன்பணம்)/iu.test(words))
     return reply(actionCopy.paymentInfo)
   if (input.kind === 'dispute' || (input.kind === 'decline' && /^(?:no|nahi|नहीं|இல்லை)$/u.test(words) && !current)) {
@@ -191,7 +201,7 @@ async function answer(store: TurnStore, row: Conversation, text: string,
     (input.kind === 'confirm' && !input.choice.date && !input.choice.slot)))
     return reply(deliveryPrompt(row.language, activeKind, current.version))
   if (activeKind && (input.kind === 'choice' || input.kind === 'invalid' || input.kind === 'confirm')) {
-    if (!allowsReattempt(reason)) {
+    if (!allowsReattempt(reason) || !brandAllows(row.brand, 'reattempt')) {
       await abandon()
       return reply(copy.restricted)
     }
@@ -225,7 +235,7 @@ async function answer(store: TurnStore, row: Conversation, text: string,
       if (previous.slot) return reply(copy.date)
       return reply(guidance)
   }
-  if (!allowsReattempt(reason)) {
+  if (!allowsReattempt(reason) || !brandAllows(row.brand, 'reattempt')) {
     if (current?.value.kind === 'address_update' &&
       (input.kind === 'choice' || (input.kind === 'confirm' && (input.choice.date || input.choice.slot))))
       await abandon()
@@ -275,10 +285,13 @@ function isRepeat(input: Intent, target: StoredReattempt) {
     (!input.choice.date || input.choice.date === target.date) && (!input.choice.slot || input.choice.slot === target.slot))
 }
 
-function canAskForClarification(row: Conversation) {
+function canInfer(row: Conversation) {
   return eligible(row) && row.ndrStatus?.toLowerCase() === 'open' && row.proposal === null &&
-    (row.state === 'open' || row.state === 'collecting') &&
-    (row.reasonCode === 'CUSTOMER_NOT_REACHABLE' || row.reasonCode === 'FUTURE_DELIVERY_REQUESTED')
+    (row.state === 'open' || row.state === 'collecting')
+}
+
+function canAskForClarification(row: Conversation) {
+  return canInfer(row) && (row.reasonCode === 'CUSTOMER_NOT_REACHABLE' || row.reasonCode === 'FUTURE_DELIVERY_REQUESTED')
 }
 
 export function conversationService(store: Store, tms: TmsClient, client?: ReattemptClient, address?: AddressClient,
@@ -318,10 +331,14 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     if (!before) throw new ConversationError('missing')
     const synthetic = providerExcluded(ref.tenant)
     const beforeTime = !synthetic && interpreter && !stopMessage && !hooks?.requireHumanOwner && !store.transactionClient &&
-      canAskForClarification(before) ? store.businessClock?.() ?? before.databaseTime : undefined
-    const hint = beforeTime ? prepareSchedulingHint(text, beforeTime) : undefined
+      canInfer(before) ? store.businessClock?.() ?? before.databaseTime : undefined
+    const local = beforeTime && interpret(text, beforeTime)
+    const hint = beforeTime && canAskForClarification(before) ? prepareSchedulingHint(text, beforeTime, local) : undefined
+    const masked = !hint && local?.kind === 'unknown' && interpreter?.classifyMaskedIntent &&
+      before.reasonCode !== 'ADDRESS_ISSUE' && !deliveryConfirmation(text) ? prepareMaskedHint(text) : undefined
     // The snapshot read has committed. STOP, takeover and other turns can proceed during inference.
     const suggestion = hint ? await interpreter?.suggest(hint, budget).catch(() => undefined) : undefined
+    const fallback = masked ? await interpreter?.classifyMaskedIntent?.(masked, budget).catch(() => undefined) : undefined
     budget.signal.throwIfAborted()
     const result = await locked({ ...store, signal: budget.signal, budget }, ref, async (db, row) => {
       if (!row.authorized) throw new ConversationError('missing')
@@ -350,8 +367,8 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         if (!text.trim()) return output()
       }
       const now = store.businessClock?.() ?? row.databaseTime
-      if (hint && (row.version !== before.version || row.reasonCode !== before.reasonCode || row.ndr !== before.ndr ||
-        row.state !== before.state || !canAskForClarification(row))) throw new ConversationError('conflict')
+      if ((hint || masked) && (row.version !== before.version || row.reasonCode !== before.reasonCode || row.ndr !== before.ndr ||
+        row.state !== before.state || !canInfer(row))) throw new ConversationError('conflict')
       const existing = await loadReattempt(scoped, ref)
       const input = interpret(text, now, existing?.target.date)
       const said = deliveryConfirmation(text)
@@ -384,7 +401,10 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         // outstanding proposals, so require a direct request and no in-flight action.
         const queue = input.kind === 'support' && row.scope === 'demo' && !pending
         let guidance = pending ? deliveryCopy(lang).review : undefined
-        if (input.kind !== 'support' && row.state === 'awaiting_confirmation') {
+        if (!pending && ((row.reasonCode === 'COD_NOT_READY' && !brandAllows(row.brand, 'prepaid')) ||
+          (row.reasonCode === 'ADDRESS_ISSUE' && !brandAllows(row.brand, 'address_update'))))
+          guidance = openingCopy(row.reasonCode, lang, row.brand)
+        if (!guidance && input.kind !== 'support' && row.state === 'awaiting_confirmation') {
           const proposal = await loadProposal(scoped, row)
           if (proposal?.status === 'presented' && proposal.value.kind === 'reattempt') {
             const { date, slot } = proposal.value
@@ -403,6 +423,14 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
           : deliveryExplanation(row.reasonCode, lang, input.kind === 'tracking', guidance)
         if (!updated || !await chat.reply(ref, updated.version, message)) throw new ConversationError('conflict')
         if (queue) await takeOver(db, updated, null)
+        return output(message)
+      }
+      if (row.reasonCode === 'ADDRESS_ISSUE' && !row.closed && row.owner === 'bot' &&
+          !brandAllows(row.brand, 'address_update') && !['commercial', 'abuse', 'off_topic'].includes(input.kind)) {
+        const inbound = await chat.inbound(ref, text, language)
+        const current = await readConversation(db, ref)
+        const message = responseCopy(language).address
+        if (!inbound.accepted || !current || !await chat.reply(ref, current.version, message)) throw new ConversationError('conflict')
         return output(message)
       }
       if (row.reasonCode === 'ADDRESS_ISSUE' && row.proposal && row.owner === 'bot' &&
@@ -460,6 +488,21 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       }
       const updated = await readConversation(db, ref)
       if (!updated?.authorized) throw new ConversationError('missing')
+      if (masked && fallback && permitsIntent(masked, fallback) && input.kind === 'unknown' &&
+          supportsOpening(row.reasonCode) && beforeTime && deliveryWindow(now)[0]?.date === deliveryWindow(beforeTime)[0]?.date) {
+        const lang = language ?? 'en'
+        const copy = responseCopy(lang)
+        const info = {
+          tracking: deliveryExplanation(row.reasonCode, lang, true),
+          failure: deliveryExplanation(row.reasonCode, lang, false),
+          schedule: allowsReattempt(row.reasonCode) ? copy.date : copy.restricted,
+          prepaid: row.reasonCode === 'COD_NOT_READY' && brandAllows(row.brand, 'prepaid') && delivery ? deliveryCopy(lang).paymentInfo : copy.prepaid,
+          support: assistanceCopy[lang][row.scope === 'demo' ? 'agent' : 'seller'],
+          commercial: copy.commercial,
+        }[fallback]
+        if (!await chat.reply(ref, updated.version, info)) throw new ConversationError('conflict')
+        return output(info)
+      }
       if (clarification) {
         const text = responseCopy(language)[clarification]
         if (!await chat.reply(ref, updated.version, text)) throw new ConversationError('conflict')
@@ -524,7 +567,7 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       let suppressed = false
       const ref = await chat.start(interactiveReader(tms, budget), {
         scope: 'evaluator', awb: input.awb, apiKey: input.tms_api_key,
-      }, (reason, language) => supportsOpening(reason) ? openingCopy(reason, language) : chooseLanguage,
+      }, (reason, language, brand) => supportsOpening(reason) ? openingCopy(reason, language, brand) : chooseLanguage,
       () => { suppressed = true })
       if (!ref?.token) throw new ConversationError('missing', undefined, suppressed ? 'customer_suppressed' : undefined)
       return { conversation_id: ref.token, ...output(ref.greeting) }

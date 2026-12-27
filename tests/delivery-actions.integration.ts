@@ -167,7 +167,8 @@ export async function deliveryActionChecks(pool: Pool, second: Pool, config: Con
     }
     const confirm = command(await turn(token, initial))
     assert.equal((await actions(fixture)).length, 0)
-    assert.match(await turn(token, 'yes'), /#/u)
+    for (const ambiguous of ['maybe', 'ok', 'Confirm prepaid #999'])
+      assert.match(await turn(token, ambiguous), /#/u)
     assert.equal(forFixture(fixture).length, 0)
     const reply = await turn(token, confirm, appFor(second))
     assert.match(reply, completed)

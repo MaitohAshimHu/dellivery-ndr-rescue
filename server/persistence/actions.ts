@@ -1,3 +1,8 @@
+import { brandAllows } from '../brand-config.ts'
+import { describeAddressShipment } from '../tms/address.ts'
+import { classifyShipment } from '../tms/reattempt.ts'
+import { sandboxEvidence } from '../tms/sandbox.ts'
+import type { ReliableReadResult } from '../tms/reliability.ts'
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { addressCopy } from '../address.ts'
@@ -297,6 +302,7 @@ export function blockReattempt(store: Store, claim: Claim, reason: 'authorizatio
 export function authorizeDispatch(store: Store, claim: Claim, addressKey?: string) {
   return withAction(store, claim, claim.action, async (client, item, row) => {
     if (item.state !== 'processing' || item.dispatch_started_at || claim.deliveryKind || item.delivery_wire) return null
+    if (row && !brandAllows(row.brand, item.kind)) return block(client, claim, item, 'review')
     if (item.kind === 'opt_out' && claim.scope === 'evaluator') {
       // The tenant is the durable grant lookup boundary. The shipment FK never
       // points at a different shipment just to borrow its grant.
@@ -513,40 +519,6 @@ async function queueVerifiedReplay(client: PoolClient, row: Conversation, item: 
     WHERE tenant_id=$1 AND conversation_id=$2`, [row.tenant, row.id])
   await event(client, row, 'action_replay_verified', 'system', item.proposal_version, item.action_id)
   return true
-}
-
-// Called only by the turn holding the first attempt's lease, after new quota admission.
-// Consume the replay proof and mark attempt two in one commit. No pending retry is visible.
-export function authorizeImmediateReattemptRetry(store: Store, claim: Claim, apiKey: string) {
-  const budget = store.budget
-  if (!budget || (claim.scope !== 'evaluator' && claim.scope !== 'demo')) return Promise.resolve(null)
-  return withAction(store, claim, claim.action, async (client, item, row) => {
-    const grantMatches = claim.scope === 'evaluator'
-      ? (!!row && row.id === claim.credentialConversationId)
-      : claim.credentialConversationId === null
-    if (item.kind !== 'reattempt' || item.payload_version !== 1 || item.state !== 'processing' ||
-        item.attempt_count !== 1 || !item.dispatch_started_at || !item.lease_expires_at ||
-        !row || !grantMatches || !eligible(row) || row.state !== 'action_pending' ||
-        row.actionVersion !== item.expected_version || row.proposal !== item.proposal_version) return null
-    if (store.authorizePreDispatch && !await store.authorizePreDispatch(client)) return null
-    const resolved = await resolveConversationCredential(row, client, store.config, store.demoCredential)
-    if (resolved.kind !== 'resolved' || resolved.key !== apiKey) return null
-    const body = store.config.open('action', [claim.tenant, item.action_id, item.kind], item.payload_ciphertext)
-    const { date } = decodeReattempt(body)
-    const clock = (await client.query<{ now: Date }>('SELECT clock_timestamp() AS now')).rows[0]!.now
-    if (!deliveryWindow(store.businessClock?.() ?? clock).some(day => day.eligible && day.date === date)) return null
-    checkBudget(budget)
-    // This cutoff grants local authorization within the turn and original lease.
-    const cutoff = new Date(Math.min(clock.getTime() + remainingMs(budget), item.lease_expires_at.getTime(),
-      item.created_at.getTime() + 86_400_000))
-    if (cutoff <= clock || !await transition(client, store, claim, item, row, claim, 'unconfirmed')) return null
-    if (!await queueVerifiedReplay(client, row, item, cutoff)) return null
-    await client.query(`UPDATE actions SET state='processing',lease_token=$3,lease_expires_at=$4
-      WHERE tenant_id=$1 AND action_id=$2`, [claim.tenant, claim.action, claim.lease, item.lease_expires_at])
-    if (!await markDispatch(client, claim, item, cutoff, store.businessClock ? null : date))
-      throw Error('Immediate retry authorization expired')
-    return { body, kind: item.kind, idempotencyKey: item.idempotency_key, attempt: 2 }
-  })
 }
 
 type ReattemptRow = Omit<Action, 'state'> & { state: 'pending' | 'processing' | 'uncertain' | 'blocked' | 'failed' | 'succeeded';
@@ -828,6 +800,7 @@ export function prepareDeliveryDispatch(store: Store, claim: Claim, mark?: { key
     const lease = await client.query(`SELECT FROM actions WHERE tenant_id=$1 AND action_id=$2 AND lease_token=$3
       AND lease_expires_at>clock_timestamp()`, [claim.tenant, claim.action, claim.lease])
     if (!lease.rowCount) return null
+    if (row && !brandAllows(row.brand, item.kind)) return block(client, claim, item, 'review')
     let key: string | null
     if (item.kind === 'opt_out') {
       if (isDemo) {
@@ -1007,4 +980,41 @@ export function optOutTargets(
     `SELECT tenant,scope,action FROM (${branches.join(' UNION ALL ')}) selected
       ORDER BY sort_at,action`,
     params)).rows, store.budget)
+}
+
+// Called with the tenant, operator and conversation locked again after a single GET.
+// An unmarked action cannot be attributed to anything in a shipment snapshot.
+export async function applyOperatorReadback(client: PoolClient, store: Store, row: Conversation,
+  awb: string, read: ReliableReadResult, snapshot: string) {
+  const { rows } = await client.query<Omit<Action, 'state'> & { state: 'pending' | 'blocked' | 'uncertain' }>(
+    `SELECT * FROM actions WHERE tenant_id=$1 AND ndr_id=$2
+      AND (conversation_id=$3 OR (kind='opt_out' AND conversation_id IS NULL))
+      AND state IN ('uncertain','blocked','pending') ORDER BY action_id FOR UPDATE`, [row.tenant, row.ndr, row.id])
+  if (rows.map(a => [a.action_id, a.state, a.attempt_count].join(':')).join(',') !== snapshot) return null
+  const results = []
+  for (const item of rows) {
+    let reason = read.kind === 'ok' ? 'insufficient_evidence' : 'read_unavailable'
+    let outcome: 'confirmed' | 'rejected' | undefined
+    if (item.state !== 'uncertain' || !item.dispatch_started_at) reason = 'undispatched'
+    else if (read.kind === 'ok' && item.conversation_id === row.id) {
+      const payload = store.config.open('action', [row.tenant, item.action_id, item.kind], item.payload_ciphertext)
+      const idempotencyKey = item.idempotency_key
+      if (item.kind === 'reattempt' && item.payload_version === 1) {
+        const target = { ...decodeReattempt(payload), idempotencyKey }
+        const evidence = target.awb === awb && classifyShipment(read.body, target, sandboxEvidence)
+        if (evidence && (evidence.kind === 'confirmed' || evidence.kind === 'rejected')) outcome = evidence.kind
+      } else if (item.kind === 'address_update' && item.address_wire) {
+        const target = { ...decodeAddress(payload), idempotencyKey }
+        if (target.awb === awb && describeAddressShipment(read.body, target).keyed_update_matches) outcome = 'confirmed'
+      } else {
+        // Prepaid, RTO and STOP require the original acknowledgement and baseline.
+        reason = 'receipt_required'
+      }
+    }
+    if (outcome && await transition(client, store, row, { ...item, state: 'uncertain' }, row,
+      'reconciliation', outcome, 'keyed_readback')) reason = outcome
+    else await event(client, row, 'action_reconciliation_pending', 'human', item.proposal_version, item.action_id)
+    results.push({ action_id: item.action_id, reason })
+  }
+  return results
 }

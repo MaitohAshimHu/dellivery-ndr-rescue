@@ -1,3 +1,4 @@
+import { brandLanguage } from '../brand-config.ts'
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { isStop } from '../conversation-intent.ts'
@@ -35,6 +36,18 @@ export async function takeOver(client: PoolClient, row: Conversation, operator: 
   if (updated.rowCount !== 1) throw Error('Takeover unavailable')
   await cancelUndispatchedDeliveryChanges(client, row)
   await event(client, row, 'human_takeover', operator ? 'human' : 'system')
+}
+
+export async function releaseOwnership(client: PoolClient, row: Conversation, bot: boolean) {
+  const updated = await client.query(
+    `UPDATE conversations SET owner=$3,owner_ref=NULL,version=version+1,updated_at=clock_timestamp(),
+      state=CASE WHEN $3='human' OR state IN ('open','collecting') THEN state ELSE 'collecting' END
+     WHERE tenant_id=$1 AND conversation_id=$2 AND owner='human' AND owner_ref IS NOT DISTINCT FROM $4 AND version=$5
+       AND closed_at IS NULL AND revoked_at IS NULL
+       AND ($3='human' OR state NOT IN ('action_pending','needs_review','closed','resolved'))`,
+    [row.tenant, row.id, bot ? 'bot' : 'human', row.ownerRef, row.version])
+  if (updated.rowCount !== 1) throw Error('Release unavailable')
+  await event(client, row, 'human_takeover', 'human')
 }
 
 export async function recoverCredential(ref: Ref, db: Pool | PoolClient, config: Config) {
@@ -136,7 +149,7 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
     async start(
       tms: TmsClient,
       input: Start,
-      opening?: string | ((reason: string, language: string | null) => string),
+      opening?: string | ((reason: string, language: string | null, brand?: string | null) => string),
       onSuppressed?: () => void,
     ): Promise<(Ref & { token?: string; greeting?: string }) | null> {
       const { apiKey, awb, scope } = input
@@ -215,7 +228,7 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
               scope,
               ref.id,
               n.ndrId,
-              n.preferredLanguage,
+              brandLanguage(n.brand, n.preferredLanguage),
               encrypted,
               digest,
               token ? config.credentialSeconds : null,
@@ -234,7 +247,7 @@ export function conversations(pool: Pool, config: Config, options: Pick<Store, '
         if (!row?.authorized || row.closed || row.ndrStatus?.toLowerCase() !== 'open') return null
         if (row.reasonCode !== n.reasonCode) throw Error('Shipment reason changed')
         const dynamic = typeof opening === 'function'
-        const text = dynamic ? opening(row.reasonCode, row.language) : opening
+        const text = dynamic ? opening(row.reasonCode, row.language, row.brand) : opening
         const greeting = await openingMessage(client, config, row, text, dynamic)
         store.signal?.throwIfAborted()
         return { ...ref, token, greeting }

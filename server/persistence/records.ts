@@ -26,6 +26,7 @@ export interface Store {
 export type Actor = 'assistant' | 'human' | 'customer' | 'system'
 export interface Conversation extends Ref {
   ndr: string
+  brand?: string | null
   reasonCode: string
   ndrStatus: string | null
   language: string | null
@@ -101,7 +102,7 @@ export const conversationSuppressionSql = (policyParam: string) => `EXISTS (
 export async function readConversation(db: Pool | PoolClient, ref: Ref, lock = false) {
   const result = await db.query<Conversation>(
     `SELECT c.tenant_id AS tenant,c.scope,c.conversation_id AS id,
-    clock_timestamp() AS "databaseTime",c.ndr_id AS ndr,n.reason_code AS "reasonCode",n.status AS "ndrStatus",c.language,c.version,c.action_version AS "actionVersion",c.state,c.owner,c.owner_ref AS "ownerRef",c.current_proposal_version AS proposal,
+    clock_timestamp() AS "databaseTime",c.ndr_id AS ndr,n.brand,n.reason_code AS "reasonCode",n.status AS "ndrStatus",c.language,c.version,c.action_version AS "actionVersion",c.state,c.owner,c.owner_ref AS "ownerRef",c.current_proposal_version AS proposal,
     c.next_message_seq AS sequence,c.closed_at IS NOT NULL AS closed,c.close_reason AS "closeReason",
     t.disabled_at IS NULL AND c.revoked_at IS NULL AND (c.scope='demo' OR
       (c.credential_expires_at>clock_timestamp() AND c.session_expires_at>clock_timestamp())) AS authorized,

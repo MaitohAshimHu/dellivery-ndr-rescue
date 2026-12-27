@@ -1,3 +1,4 @@
+import { brandAllows } from '../brand-config.ts'
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
@@ -90,6 +91,7 @@ export function saveProposal(store: Store, ref: Ref, input: ProposalInput) {
     )
       return null
     if (!row.identified && !row.hasInbound) return null
+    if (!brandAllows(row.brand, input.change.kind)) return null
     const parsed = change.safeParse(input.change)
     if (!parsed.success) {
       await invalidateProposal(client, row)
@@ -211,7 +213,7 @@ export function confirmProposal(store: Store, ref: Ref, input: Confirmation) {
     if (input.decision !== 'confirm' || !row.authorized || row.suppressed || row.proposal !== input.proposal)
       return null
     const saved = await current(client, row)
-    if (!saved) return null
+    if (!saved || !brandAllows(row.brand, saved.kind)) return null
     const scopeAllowed = (scope: Ref['scope']) =>
       scope === 'evaluator' || (scope === 'demo' && validDemoBinding(store.demoCredential)?.tenant === row.tenant)
     if (input.shipmentReattempt && (!scopeAllowed(ref.scope) || saved.kind !== 'reattempt' ||

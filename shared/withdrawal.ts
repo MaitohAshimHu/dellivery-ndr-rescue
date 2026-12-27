@@ -25,6 +25,7 @@ export function isStop(text: string) {
   return clauses.some(part => {
     const clause = part.trim().replace(/^please /u, '')
     if (clause === 'stop' || clause === 'unsubscribe' || clause === 'unsubscribe me') return true
+    if (/^stop (?:ab )?(?:bhejna|send karna) band (?:karo|kar|kijiye)$/u.test(clause)) return true
     return withdrawal.some(phrase => clause === phrase || clause.startsWith(phrase + ' '))
       || /^(?:stop|unsubscribe) (?:and|please)\b/.test(clause)
   })

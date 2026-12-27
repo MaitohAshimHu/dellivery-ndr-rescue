@@ -32,7 +32,11 @@ import {
   type OpsTimelineResponse,
 } from '../../shared/ops.ts'
 import type { OperatorSession } from './browser-operators.ts'
-import { conversations, takeOver } from './conversations.ts'
+import { applyOperatorReadback } from './actions.ts'
+import { configuredDemoCredential, resolveDemoCredential } from './credentials.ts'
+import { sharedTmsReliability } from '../tms/reliability.ts'
+import type { ReleaseTarget } from '../../shared/ops.ts'
+import { conversations, releaseOwnership, takeOver } from './conversations.ts'
 import { readOpsMetrics } from './ops-metrics.ts'
 import { policy } from './protection.ts'
 import { inTransaction, lockTenant, readConversation, type Store } from './records.ts'
@@ -222,21 +226,24 @@ function projectSummary(row: RawSummaryRow, operatorId: string): OpsConversation
 }
 
 function projectPermissions(detail: OpsConversationSummary, revoked: boolean): OpsConversationDetail['permissions'] {
-  if (revoked) return { can_take_over: false, can_reply: false, read_only_reason: 'revoked' }
-  if (detail.suppressed) return { can_take_over: false, can_reply: false, read_only_reason: 'suppressed' }
+  const disabled = { can_unassign: false, can_return_to_bot: false }
+  if (revoked) return { ...disabled, can_take_over: false, can_reply: false, read_only_reason: 'revoked' }
+  if (detail.suppressed) return { ...disabled, can_take_over: false, can_reply: false, read_only_reason: 'suppressed' }
   if (detail.close_reason !== null || detail.state === 'closed' || detail.state === 'resolved') {
-    return { can_take_over: false, can_reply: false, read_only_reason: 'closed' }
+    return { ...disabled, can_take_over: false, can_reply: false, read_only_reason: 'closed' }
   }
   if (detail.owner === 'bot') {
-    return { can_take_over: true, can_reply: false, read_only_reason: 'bot_owned_take_over_required' }
+    return { ...disabled, can_take_over: true, can_reply: false, read_only_reason: 'bot_owned_take_over_required' }
   }
+  const can_return_to_bot = detail.state !== 'action_pending' && detail.state !== 'needs_review'
   if (detail.owner_kind === 'unassigned_human') {
-    return { can_take_over: true, can_reply: false, read_only_reason: 'unassigned_handoff_take_over_required' }
+    return { can_unassign: false, can_return_to_bot, can_take_over: true, can_reply: false, read_only_reason: 'unassigned_handoff_take_over_required' }
   }
   if (!detail.owned_by_me) {
-    return { can_take_over: false, can_reply: false, read_only_reason: 'assigned_to_other_operator' }
+    return { ...disabled, can_take_over: false, can_reply: false, read_only_reason: 'assigned_to_other_operator' }
   }
-  return { can_take_over: false, can_reply: true, read_only_reason: null }
+  return { can_unassign: true, can_return_to_bot,
+    can_take_over: false, can_reply: true, read_only_reason: null }
 }
 
 const proposalPayloadSchema = z.object({
@@ -393,7 +400,7 @@ async function fetchDetailInClient(client: PoolClient, store: Store, session: Op
 export type OpsTakeoverResult =
   | { kind: 'unauthorized' }
   | { kind: 'missing' }
-  | { kind: 'conflict'; reason: 'version_conflict' | 'already_assigned' | 'suppressed' | 'closed' | 'revoked' }
+  | { kind: 'conflict'; reason: 'version_conflict' | 'review_required' | 'already_assigned' | 'suppressed' | 'closed' | 'revoked' }
   | { kind: 'ok'; changed: boolean; conversation: OpsConversationDetail }
 
 export type OpsReplyResult =
@@ -441,7 +448,7 @@ export function opsStore(
       }
       // Recheck operator session, disablement, revocation and tenant binding after acquiring tenant lock.
       const session = await resolveOperatorInTransaction(client, token, true)
-      if (!session || session.tenant !== precheck.tenant) return onUnauthorized
+      if (!session || session.tenant !== precheck.tenant || session.operatorId !== precheck.operatorId) return onUnauthorized
       return work(client, session)
     })
   }
@@ -773,6 +780,73 @@ export function opsStore(
     }, { kind: 'unauthorized' })
   }
 
+  async function unassign(token: string | undefined, operator: OperatorSession, id: string,
+    version: string, target: ReleaseTarget) {
+    type Result = OpsTakeoverResult | { kind: 'forbidden'; reason: 'not_owner' }
+    return withLockedOperator<Result>(token, operator, async (client, session) => {
+      if (session.caseIds && !session.caseIds.includes(id)) return { kind: 'missing' }
+      const row = await readConversation(client, { tenant: session.tenant, scope: 'demo', id }, true)
+      if (!row) return { kind: 'missing' }
+      if (!row.authorized) return { kind: 'conflict', reason: 'revoked' }
+      if (row.suppressed) return { kind: 'conflict', reason: 'suppressed' }
+      if (row.closed || row.state === 'closed' || row.state === 'resolved') return { kind: 'conflict', reason: 'closed' }
+      if (row.version !== version) return { kind: 'conflict', reason: 'version_conflict' }
+      const queued = row.owner === 'human' && row.ownerRef === null
+      if (row.owner !== 'human' || (row.ownerRef !== session.operatorId && !(queued && target === 'bot')))
+        return { kind: 'forbidden', reason: 'not_owner' }
+      if (target === 'bot' && (row.state === 'action_pending' || row.state === 'needs_review'))
+        return { kind: 'conflict', reason: 'review_required' }
+      await releaseOwnership(client, row, target === 'bot')
+      const conversation = await fetchDetailInClient(client, store, session, id)
+      if (!conversation) throw Error('Release unavailable')
+      return { kind: 'ok', changed: true, conversation }
+    }, { kind: 'unauthorized' })
+  }
+
+  async function canSync(token: string | undefined, operator: OperatorSession) {
+    return withLockedOperator(token, operator, async (client, session) => {
+      if (session.caseIds) return false
+      const configured = configuredDemoCredential()
+      const binding = store.demoCredential ?? configured
+      return configured?.apiKey === binding?.apiKey && configured?.tenant === session.tenant &&
+        (await resolveDemoCredential({ tenant: session.tenant, scope: 'demo' }, client, store.config, binding)).kind === 'resolved'
+    }, false)
+  }
+
+  async function reconcile(token: string | undefined, operator: OperatorSession, id: string, version: string,
+    transport: Pick<typeof sharedTmsReliability, 'readShipment'> = sharedTmsReliability) {
+    type Result = { kind: 'unauthorized' | 'forbidden' | 'conflict' } |
+      { kind: 'ready'; key: string; awb: string; snapshot: string } |
+      { kind: 'ok'; results: { action_id: string; reason: string }[] }
+    const check = (previous?: Extract<Result, { kind: 'ready' }>, read?: Awaited<ReturnType<typeof transport.readShipment>>) =>
+      withLockedOperator<Result>(token, operator, async (client, session) => {
+        if (session.caseIds) return { kind: 'forbidden' }
+        const ref = { tenant: session.tenant, scope: 'demo' as const, id }
+        const row = await readConversation(client, ref, true)
+        if (!row?.authorized) return { kind: 'forbidden' }
+        if (row.version !== version) return { kind: 'conflict' }
+        const credential = await resolveDemoCredential(ref, client, store.config, store.demoCredential)
+        if (credential.kind !== 'resolved') return { kind: 'forbidden' }
+        const { rows: [ndr] } = await client.query<{ awb: string; snapshot: string }>(
+          `SELECT n.awb, string_agg(concat_ws(':',a.action_id,a.state,a.attempt_count),',' ORDER BY a.action_id) snapshot
+           FROM ndr_events n JOIN actions a USING (tenant_id,ndr_id)
+           WHERE n.tenant_id=$1 AND n.ndr_id=$2 AND (a.conversation_id=$3 OR (a.kind='opt_out' AND a.conversation_id IS NULL))
+             AND a.state IN ('uncertain','blocked','pending') GROUP BY n.awb`, [row.tenant, row.ndr, id])
+        if (!ndr) return { kind: 'conflict' }
+        if (!previous || !read) return { kind: 'ready', key: credential.key, ...ndr }
+        if (previous.key !== credential.key || previous.awb !== ndr.awb || previous.snapshot !== ndr.snapshot)
+          return { kind: 'conflict' }
+        const results = await applyOperatorReadback(client, store, row, ndr.awb, read, previous.snapshot)
+        return results ? { kind: 'ok', results } : { kind: 'conflict' }
+      }, { kind: 'unauthorized' })
+    const target = await check()
+    if (target.kind !== 'ready') return target
+    const read = await transport.readShipment(fetch, target.key, target.awb, {
+      priority: 'background', maxAttempts: 1, stopOn429: true, deferRateLimit: true,
+    })
+    return check(target, read)
+  }
+
   async function reply(
     token: string | undefined,
     precheck: OperatorSession,
@@ -825,5 +899,5 @@ export function opsStore(
     }, { kind: 'unauthorized' })
   }
 
-  return { metrics, list, detail, messages, timeline, takeover, reply }
+  return { metrics, list, detail, messages, timeline, takeover, unassign, reconcile, canSync, reply }
 }

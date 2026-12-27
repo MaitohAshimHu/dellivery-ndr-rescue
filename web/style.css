@@ -250,9 +250,14 @@ input::placeholder, textarea::placeholder { color: var(--text-muted) }
 .measures dt { font-size: 14px; font-weight: 550 }
 .measures dd { font-weight: 620; font-size: clamp(22px, 2.3vw, 32px); letter-spacing: -.04em; margin: 6px 0 }
 .measures dd:last-child { font-size: 13px; font-weight: 400; letter-spacing: 0; color: var(--text-muted); margin: 0 }
-.case-breakdown { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6%; margin: 42px 0 }
+.case-breakdown { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px 6%; margin: 42px 0 }
 .case-breakdown h2 { margin-bottom: 12px }
 .case-breakdown dl div { padding: 14px 0; border-bottom: 1px solid var(--border) }
+.case-breakdown .measure-bar { flex: 1 0 100%; display: grid; gap: 6px; font-weight: 400; color: var(--text-muted) }
+.measure-bar meter { display: block; width: 100%; height: 9px; border: none; background: transparent }
+.measure-bar meter::-webkit-meter-bar { border: none; background: var(--border); border-radius: 6px }
+.measure-bar meter::-webkit-meter-optimum-value { background: var(--accent); border-radius: 6px }
+.measure-bar meter::-moz-meter-bar { background: var(--accent) }
 .case-breakdown dd { font-size: 16px; font-weight: 600 }
 .metrics-notes { color: var(--text-muted); font-size: 13px; line-height: 1.65; max-width: 78ch; display: grid; gap: 6px }
 

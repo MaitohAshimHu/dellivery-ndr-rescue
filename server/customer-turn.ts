@@ -43,7 +43,6 @@ export function createCustomerTurnAdapter(
   const customers = customerAuth(store, options.sandboxOperatorIds)
   const automated = options.automatedCustomerTurns === true
   const delivery = options.demoClients?.delivery ?? options.demoDelivery
-  // Only the separately authorized sandbox desk may supply a restricted interpreter.
   // Automated shipment mutations are gated both by automatedCustomerTurns and server-side demoClients/demoCredential.
   const service = conversationService(
     store,

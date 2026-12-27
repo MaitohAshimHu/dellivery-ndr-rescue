@@ -1,3 +1,4 @@
+import { brandAllows, brandConfig, salutation } from './brand-config.ts'
 import type { Language } from './conversation-intent.ts'
 import { storedLanguage } from './conversation-intent.ts'
 import type { OpeningReason } from './ndr-policy.ts'
@@ -40,9 +41,15 @@ const openings: Record<OpeningReason, Record<Language, string>> = {
   },
 }
 
-export function openingCopy(reason: OpeningReason, language?: string | null) {
-  const known = storedLanguage(language)
-  return known ? openings[reason][known] : chooseLanguage
+export function openingCopy(reason: OpeningReason, language?: string | null, brand?: string | null) {
+  const known = storedLanguage(language) ?? brandConfig(brand).defaultLanguage
+  if (!known) return chooseLanguage
+  const copy = responseCopy(known)
+  if (reason === 'ADDRESS_ISSUE' && !brandAllows(brand, 'address_update')) return copy.address
+  if (reason === 'CUSTOMER_REFUSED' && !brandAllows(brand, 'rto')) return copy.refusal
+  if (reason === 'COD_NOT_READY' && !brandAllows(brand, 'prepaid')) return copy.date
+  if (reason !== 'CUSTOMER_REFUSED' && reason !== 'ADDRESS_ISSUE' && !brandAllows(brand, 'reattempt')) return copy.restricted
+  return salutation(brand, known) + openings[reason][known]
 }
 
 const deliveryReminders: Record<Language, string> = {
@@ -90,7 +97,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'I stopped this appointment request before sending it again.',
     review: 'This delivery appointment needs review before it can be confirmed.',
     verifying: 'I’m still waiting to verify your delivery appointment.',
-    prompt: (date, slot) => `Would you like another delivery attempt on ${day(date)} in the ${slot} (IST)? Reply “confirm ${date} ${slot}”.`,
+    prompt: (date, slot) => `Would you like another delivery attempt on ${day(date)} in the ${slot} (IST)? Reply “confirm ${date} ${slot}” or “Yes, correct”.`,
     restatement: (date, slot) => `Please confirm the current choice by saying "confirm ${date} ${slot}".`,
     reminder: (date, slot) => `Please confirm ${date} ${slot} or choose a different date or slot.`,
     booked: (date, slot) => `Your delivery is booked for ${date} in the ${slot} (IST).`,
@@ -113,7 +120,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'Booking request dobara bhejne se pehle rok di gayi.',
     review: 'Booking confirm karne se pehle is request ki jaanch chahiye.',
     verifying: 'Delivery booking ki tasdeeq abhi baaki hai.',
-    prompt: (date, slot) => `${day(date)} ko ${romanSlots[slot]} dobara delivery karein (IST)? “haan ${date} ${romanSlots[slot]}” likhein.`,
+    prompt: (date, slot) => `${day(date)} ko ${romanSlots[slot]} dobara delivery karein (IST)? “haan ${date} ${romanSlots[slot]}” ya “Haan, sahi hai” likhein.`,
     restatement: (date, slot) => `Abhi ke slot ke liye "haan ${date} ${romanSlots[slot]}" likhein.`,
     reminder: (date, slot) => `${date} ka ${romanSlots[slot]} slot confirm karein ya naya slot chunein.`,
     booked: (date, slot) => `Aapki delivery ${date} ko ${romanSlots[slot]} ke liye book ho gayi hai (IST).`,
@@ -136,7 +143,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'बुकिंग अनुरोध दोबारा भेजने से पहले रोक दिया गया।',
     review: 'बुकिंग की पुष्टि से पहले अनुरोध की जाँच ज़रूरी है।',
     verifying: 'डिलीवरी बुकिंग की पुष्टि अभी बाकी है।',
-    prompt: (date, slot) => `क्या हम ${day(date, 'hi-IN')} को ${hiSlots[slot]} फिर से डिलीवरी करें (IST)? “हाँ ${date} ${hiSlots[slot]}” लिखें।`,
+    prompt: (date, slot) => `क्या हम ${day(date, 'hi-IN')} को ${hiSlots[slot]} फिर से डिलीवरी करें (IST)? “हाँ ${date} ${hiSlots[slot]}” या “हाँ, सही है” लिखें।`,
     restatement: (date, slot) => `मौजूदा समय की पुष्टि के लिए “हाँ ${date} ${hiSlots[slot]}” लिखें।`,
     reminder: (date, slot) => `${date} को ${hiSlots[slot]} का समय पक्का करें या दूसरा समय चुनें।`,
     booked: (date, slot) => `आपकी डिलीवरी ${date} को ${hiSlots[slot]} के लिए बुक हो गई है (IST)।`,
@@ -159,7 +166,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'முன்பதிவு கோரிக்கை மீண்டும் அனுப்பப்படுவதற்கு முன் நிறுத்தப்பட்டது.',
     review: 'முன்பதிவை உறுதிப்படுத்தும் முன் இந்தக் கோரிக்கையைச் சரிபார்க்க வேண்டும்.',
     verifying: 'டெலிவரி முன்பதிவு இன்னும் உறுதிப்படுத்தப்படவில்லை.',
-    prompt: (date, slot) => `${day(date, 'ta-IN')} அன்று ${taSlots[slot]} மீண்டும் டெலிவரி செய்யலாமா (IST)? “ஆம் ${date} ${taSlots[slot]}” என எழுதுங்கள்.`,
+    prompt: (date, slot) => `${day(date, 'ta-IN')} அன்று ${taSlots[slot]} மீண்டும் டெலிவரி செய்யலாமா (IST)? “ஆம் ${date} ${taSlots[slot]}” அல்லது “ஆம், சரி” என எழுதுங்கள்.`,
     restatement: (date, slot) => `தற்போதைய நேரத்தை உறுதிப்படுத்த “ஆம் ${date} ${taSlots[slot]}” என எழுதுங்கள்.`,
     reminder: (date, slot) => `${date} அன்று ${taSlots[slot]} நேரத்தை உறுதிப்படுத்துங்கள் அல்லது வேறு நேரத்தைத் தேர்ந்தெடுங்கள்.`,
     booked: (date, slot) => `உங்கள் டெலிவரி ${date} அன்று ${taSlots[slot]} நேரத்திற்கு முன்பதிவு செய்யப்பட்டுள்ளது (IST).`,

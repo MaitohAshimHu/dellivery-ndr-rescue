@@ -8,7 +8,7 @@ import {
   logoutOperator,
   sendTemplateReply,
   sendTextReply,
-  takeOverConversation,
+  takeOverConversation, reconcileConversation, syncTms,
   type ListFilters,
 } from '../api.ts'
 import type {
@@ -480,7 +480,25 @@ export function OpsConsole({
     onNavigate(`/ops/conversations/${id}`)
   }
 
-  const handleTakeOver = async () => {
+  const [syncing, setSyncing] = useState(false)
+  const [syncStatus, setSyncStatus] = useState('')
+  async function handleSync() {
+    if (syncing) return
+    setSyncing(true)
+    setSyncStatus('')
+    try {
+      const summary = await syncTms()
+      setSyncStatus(`${summary.inserted} new reports`)
+      await fetchList({ silent: true })
+      void polling.current?.refresh()
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return handleUnauthorized()
+      if (error instanceof ApiError && error.status === 409) await fetchList({ silent: true })
+      setSyncStatus(error instanceof ApiError && error.status === 429 ? 'Try again in a minute.' : 'Sync unavailable.')
+    } finally { setSyncing(false) }
+  }
+
+  const handleTakeOver = async (target?: import('../../shared/ops.ts').ReleaseTarget | 'reconcile') => {
     if (!detail || takingOver) return
     const epoch = selectionEpoch.current
     const id = detail.conversation_id
@@ -488,11 +506,19 @@ export function OpsConsole({
     setDetailError('')
     setDetailNotice('')
     try {
-      const res = await takeOverConversation(id, detail.version)
+      if (target === 'reconcile') {
+        const { results } = await reconcileConversation(id, detail.version)
+        if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
+        setDetailNotice('TMS check · ' + results.map(r => r.reason.replaceAll('_', ' ')).join(', '))
+        await Promise.all([fetchList({ silent: true }), fetchSelected(id, { silent: true })])
+        return
+      }
+      const res = await takeOverConversation(id, detail.version, target)
       if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
       if (res.conversation.conversation_id !== id) throw Error('Mismatched conversation')
       setDetail(res.conversation)
-      setDetailNotice(res.changed ? 'You now own this conversation.' : 'You already own this conversation.')
+      setDetailNotice(target === 'bot' ? 'Returned to bot.' : target ? 'Released to queue.' :
+        res.changed ? 'You now own this conversation.' : 'You already own this conversation.')
       await Promise.all([fetchList({ silent: true }), fetchSelected(id, { silent: true })])
     } catch (err) {
       if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
@@ -508,11 +534,11 @@ export function OpsConsole({
         } else if (err.code === 'closed') {
           setDetailNotice('Conversation is already closed. View refreshed.')
         } else {
-          setDetailNotice('Conversation changed while taking over. View refreshed; check the latest state.')
+          setDetailNotice('Conversation changed. Check the refreshed view.')
         }
         await Promise.all([fetchList({ silent: true }), fetchSelected(id, { silent: true })])
       } else {
-        setDetailError('Takeover did not complete or network failed. Refresh before retrying.')
+        setDetailError('Could not verify the update. Refresh before retrying.')
         await fetchSelected(id, { silent: true })
       }
     } finally {
@@ -602,7 +628,7 @@ export function OpsConsole({
         connectionState={connectionState}
         onSelectQueue={handleSelectQueue}
         onLogout={handleLogout}
-        loggingOut={loggingOut}
+        loggingOut={loggingOut} onSync={handleSync} syncing={syncing} syncStatus={syncStatus}
       />
 
       {overview && (
@@ -673,7 +699,7 @@ export function OpsConsole({
         }}
         onRetry={() => { if (selectedId) void fetchSelected(selectedId, { full: true }) }}
         onLoadOlder={() => void loadOlderMessages()}
-        onTakeOver={() => void handleTakeOver()}
+        onTakeOver={() => void handleTakeOver()} onRelease={handleTakeOver}
         onSendText={text => void sendReply({ kind: 'text', text })}
         onSendTemplate={(templateId, language) => void sendReply({ kind: 'template', templateId, language })}
       />
@@ -681,6 +707,7 @@ export function OpsConsole({
       <ContextPanel key={'context-' + selectedId}
         conversation={detail}
         timeline={detail ? timeline : []}
+        busy={sending || takingOver} onReconcile={session ? () => void handleTakeOver('reconcile') : undefined}
         onCloseMobile={() => setContextOpenTablet(false)}
       />
     </div>

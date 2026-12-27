@@ -36,7 +36,7 @@ function fixture() {
       return Response.json({ conversation_id: data.awb === fixtureAwb ? id : 'B'.repeat(43), messages: [] })
     }
     expect(url.pathname).toBe('/api/eval/conversations/' + id + '/messages')
-    if (data.text === `${date} morning`) return Response.json({ messages: [{ text: `Would you like another delivery attempt on Monday, 28 December in the morning (IST)? Reply “confirm ${date} morning”.` }] })
+    if (data.text === `${date} morning`) return Response.json({ messages: [{ text: `Would you like another delivery attempt on Monday, 28 December in the morning (IST)? Reply “confirm ${date} morning” or “Yes, correct”.` }] })
     expect(data.text).toBe(words)
     if (!booked.length) booked.push({ date, slot: 'morning', id: 'SYNTHETIC-BOOKING' })
     return Response.json({ messages: [{ text: success }] })

@@ -389,7 +389,9 @@ export async function sandboxWritebackChecks(pool: Pool, second: Pool, config: C
   assert.match(addrPrompt, /600010/)
   assert.equal((await actionsFor(addrFixture)).length, 0)
   const addrConfirm = command(addrPrompt)
-  assert.match(await turn(addrChat.token, 'yes'), /Confirm #/i)
+  assert.match(await turn(addrChat.token, 'maybe'), /identify an address change/i)
+  for (const ambiguous of ['ok', 'Confirm #999'])
+    assert.match(await turn(addrChat.token, ambiguous), /Confirm #/i)
   assert.equal(postsFor(addrFixture).length, 0)
   const addrReplies = await Promise.all([
     postJson(`${endpoint}/${addrChat.token}/messages`, { text: addrConfirm }, app),

@@ -1,5 +1,5 @@
 import { createSandboxDesk, deskCredential, deskValidator } from './persistence/sandbox-desk.ts'
-import { defaultInterpreter, type InterpretationClient } from './gemini.ts'
+import { createGeminiInterpreter, defaultInterpreter, type InterpretationClient } from './gemini.ts'
 import { createMiddleware } from 'hono/factory'
 import { Hono } from 'hono'
 import type { Context } from 'hono'
@@ -38,6 +38,7 @@ export type BrowserOptions = BrowserOrigin & {
     clients: ReturnType<typeof createDemoClients>
     interpreter?: InterpretationClient
   }
+  interpreter?: InterpretationClient
   demoDelivery?: DeliveryClient
   demoClients?: DemoTurnClients
   // Disabled by default (DEMO_CHAT_ENABLED=false) to preserve the Commit 18/19A 204/409 contract.
@@ -66,15 +67,22 @@ function sandboxChatOperators(single?: string, list?: readonly string[]) {
 }
 
 export function configuredBrowserAuth(env = process.env): BrowserOptions | null {
+  const single = env.SANDBOX_CHAT_OPERATOR_ID || undefined
+  const multiple = env.SANDBOX_CHAT_OPERATOR_IDS || undefined
+  if (single && multiple) console.warn('Staff chat disabled. Set only one of SANDBOX_CHAT_OPERATOR_ID and SANDBOX_CHAT_OPERATOR_IDS.')
   const origin = browserOrigin(env)
-  if (!origin || !env.DATABASE_URL) return null
+  if (!origin || !env.DATABASE_URL) {
+    if (env.BROWSER_AUTH_ORIGIN || env.DATABASE_URL) console.warn('Browser authentication disabled. Check BROWSER_AUTH_ORIGIN and DATABASE_URL.')
+    return null
+  }
   try {
     const sandboxEnabled = env.SANDBOX_DESK_ENABLED === 'true' && env.PUBLIC_DEMO_ENABLED !== 'true'
     const config = persistenceConfig(env, sandboxEnabled ? 'sandbox' : 'browser')
     const pool = new Pool({ ...poolOptions(env.DATABASE_URL, env.PG_CA_FILE), max: 4, allowExitOnIdle: true,
-      statement_timeout: 2500, lock_timeout: 1500 })
+      statement_timeout: 8000, lock_timeout: 1500 })
     pool.on('error', () => console.error('Browser authentication database unavailable'))
     const automatedCustomerTurns = demoChatEnabled(env)
+    const interpreter = automatedCustomerTurns ? (env === process.env ? defaultInterpreter() : createGeminiInterpreter(env)) : undefined
     const demoCredential = demoProviderEnabled(env) ? configuredDemoCredential(env) : null
     const demoClients = demoCredential && automatedCustomerTurns
       ? createDemoClients(fetch, sharedTmsReliability)
@@ -87,7 +95,7 @@ export function configuredBrowserAuth(env = process.env): BrowserOptions | null 
     return {
       ...origin,
       sandboxOperatorIds: demoClients && demoCredential && demoCredential.tenant !== localSyntheticTenant
-        ? sandboxChatOperators(env.SANDBOX_CHAT_OPERATOR_ID, env.SANDBOX_CHAT_OPERATOR_IDS?.split(',')) : undefined,
+        ? sandboxChatOperators(single, multiple?.split(',')) : undefined,
       sandboxDesk: desk && isValidApiKey(control) ? {
         access: createSandboxDesk({ pool, config, demoCredential: desk }, deskValidator({
           control, request: fetch, transport: sharedTmsReliability,
@@ -98,11 +106,12 @@ export function configuredBrowserAuth(env = process.env): BrowserOptions | null 
       publicDemo: env.PUBLIC_DEMO_ENABLED === 'true' && env.SANDBOX_DESK_ENABLED !== 'true'
         ? createPublicDemo(poolOptions(env.DATABASE_URL, env.PG_CA_FILE), config) : undefined,
       store: { pool, config, ...(demoCredential ? { demoCredential } : {}) },
-      demoDelivery,
+      demoDelivery, interpreter,
       ...(demoClients ? { demoClients } : {}),
       automatedCustomerTurns,
     }
   } catch {
+    console.warn('Browser authentication disabled. Check database, TLS and persistence key configuration.')
     return null
   }
 }
@@ -184,7 +193,7 @@ const customerMessageInput = z.strictObject({
 })
 const emptyInput = z.strictObject({})
 
-export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoClients, automatedCustomerTurns, publicDemo, sandboxDesk, sandboxOperatorId, sandboxOperatorIds }: BrowserOptions) {
+export function browserAuthRoutes({ origin, secure, store, interpreter, demoDelivery, demoClients, automatedCustomerTurns, publicDemo, sandboxDesk, sandboxOperatorId, sandboxOperatorIds }: BrowserOptions) {
   const app = new Hono<OperatorContext>()
   const operators = operatorAuth(store)
   const customers = customerAuth(store)
@@ -249,7 +258,7 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
       await next()
     })
     app.route('/ops/sandbox-chat', messages(store, c => cookieToken(c, operatorCookie),
-      { demoClients, automatedCustomerTurns: true, sandboxOperatorIds: staffChat }))
+      { demoClients, interpreter, automatedCustomerTurns: true, sandboxOperatorIds: staffChat }))
   }
   app.route('/ops', opsRoutes({
     sandboxOperatorIds: staffChat,
@@ -281,7 +290,7 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
     cookie(c, customerCookie, '', 0)
     return c.body(null, 204)
   })
-  app.route('/customer', messages(store, c => cookieToken(c, customerCookie), { demoDelivery, demoClients, automatedCustomerTurns }))
+  app.route('/customer', messages(store, c => cookieToken(c, customerCookie), { demoDelivery, demoClients, automatedCustomerTurns, interpreter }))
   if (sandboxDesk) app.route('/demo', demoRoutes(sandboxDesk.access, sandboxDesk))
   else if (publicDemo) app.route('/demo', demoRoutes(publicDemo))
   return app

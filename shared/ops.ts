@@ -101,6 +101,12 @@ export const opsTakeoverBodySchema = z.strictObject({
   expected_version: opsVersionSchema,
 })
 
+export const opsUnassignBodySchema = opsTakeoverBodySchema.extend({
+  target: z.enum(['unassigned_human', 'bot']),
+})
+export type ReleaseTarget = z.infer<typeof opsUnassignBodySchema>['target']
+export const opsSyncBodySchema = z.strictObject({})
+
 export const opsTemplateIds = [
   'checking_status',
   'reattempt_followup',
@@ -252,6 +258,15 @@ export const opsMetricsResponseSchema = z.strictObject({
   provisionally_rescued_cases: count,
   confirmed_rto_cases: count,
   pending_cases: count,
+  prepaid_links_sent: count.optional(),
+  needs_review_cases: count.optional(),
+  unassigned_handoff_cases: count.optional(),
+  suppressed_cases: count.optional(),
+  estimated_cost_per_rescue_inr: z.number().nonnegative().nullable().optional(),
+  by_language: z.strictObject({ en: count, hinglish: count, hi: count, ta: count, missing: count }).optional(),
+  by_reason: z.record(z.string().regex(/^[A-Z_]{1,64}$/), z.strictObject({
+    total: count, contacted: count, resolved: count, rescued: count,
+  }).refine(r => r.contacted <= r.total && r.resolved <= r.total && r.rescued <= r.resolved)).optional(),
   provisional_rescue_rate: rate.refine(validRate),
   median_resolution: z.strictObject({
     seconds: z.number().nonnegative().nullable(),
@@ -297,6 +312,8 @@ export type OpsConversationDetail = OpsConversationSummary & {
   jobs: OpsJobSummary[]
   permissions: {
     can_take_over: boolean
+    can_unassign: boolean
+    can_return_to_bot: boolean
     can_reply: boolean
     can_open_sandbox_chat?: boolean
     read_only_reason: OpsReadOnlyReason

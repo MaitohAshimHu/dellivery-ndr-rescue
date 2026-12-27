@@ -1,5 +1,5 @@
 import type { PoolClient } from 'pg'
-import { addressCopy, fields, looksLikeAddressEdit, matchesConfirmation, parseAddress, type Draft } from './address.ts'
+import { addressCopy, fields, looksLikeAddressEdit, matchesConfirmation, parseAddress, parseNaturalAddress, type Draft } from './address.ts'
 import { addressIdentity, authorizeDispatch, blockUnmarkedAddress, claimAction, currentAddress, deferAddress,
   recoverAddress, recordOutcome } from './persistence/actions.ts'
 import { conversations } from './persistence/conversations.ts'
@@ -10,15 +10,17 @@ import { decodeAddress, type AddressClient } from './tms/address.ts'
 import { deliveryRateLimited, type DeliveryEvidenceSource } from './tms/delivery-actions.ts'
 import type { DatabaseBudget } from './db.ts'
 import { isValidShipmentAwb } from './tms/request-values.ts'
-import type { Intent } from './conversation-intent.ts'
+import { isNaturalConfirmation, type Intent } from './conversation-intent.ts'
 import { ConversationError } from './conversation.ts'
 
 type Transaction = Store & { transactionClient: PoolClient }
 type Snapshot = {
   version: string
   revision: number
-  pin: string
+  pin?: string
   confirming: boolean
+  needsCity?: boolean
+  malformedPin?: boolean
   key: string
   customer: string
   awb: string
@@ -61,7 +63,8 @@ export async function collectAddress(store: Transaction, row: Conversation, text
   const prior = await loadProposal(store, row)
   const active = prior?.value.kind === 'address_update' && prior.value.binding === target.customer ? prior : null
   const draft: Draft = active?.value.kind === 'address_update' ? active.value : {}
-  const confirming = active?.status === 'presented' && matchesConfirmation(text, active.version)
+  const confirming = active?.status === 'presented' &&
+    (matchesConfirmation(text, active.version) || (!active.corrected && isNaturalConfirmation(text)))
   const neutral = ['confirm', 'ack', 'choose_language', 'status'].includes(input.kind) ||
     /^(?:confirm|pakka|पुष्टि|உறுதி) #\d+[.!।]?$/iu.test(text.trim())
   const rejectedPin = active?.value.kind === 'address_update' ? active.value.rejectedPin : undefined
@@ -71,8 +74,26 @@ export async function collectAddress(store: Transaction, row: Conversation, text
   }
   let revision = active?.version
   let candidate = draft
+  let needsCity = false
   if (!confirming) {
+    const hasPinLabelOnly = /^(?:pin\s*code|pincode|pin|पिन\s*कोड|पिन|பின்\s*கோடு|பின்)\s*:/iu.test(text.trim())
+    const natural = hasPinLabelOnly ? null : parseNaturalAddress(text)
     const patch = parseAddress(text, draft)
+    const malformedPin = Boolean(natural?.malformedPin || /(?<!\p{N})\d{5}[.!।]?\s*$/iu.test(text))
+    // A malformed PIN is a correction, never permission to reuse a prior PIN.
+    // Keep only independently validated fields, even if the rest was free-form.
+    if (malformedPin) {
+      const merged = { ...draft, ...patch, kind: 'address_update' as const, binding: target.customer, pin: undefined }
+      const saved = await saveProposal(store, row, { version: row.version, replace: true, change: merged })
+      if (!saved) throw Error('Address draft conflict')
+      if (merged.line && merged.landmark && !merged.city) {
+        const latest = await readConversation(store.transactionClient, row)
+        if (!latest) throw Error('Address draft missing')
+        return { lookup: { ...target, revision: saved.version, version: latest.version,
+          confirming: false, needsCity: true, malformedPin: true } }
+      }
+      return reply(store, row, copy.unserviceable)
+    }
     if (!patch && !looksLikeAddressEdit(text)) return reply(store, row, copy.ask(activeDraft))
     const saved = await saveProposal(store, row, { version: row.version, replace: !active,
       change: { kind: 'address_update', binding: target.customer, ...patch } })
@@ -84,8 +105,19 @@ export async function collectAddress(store: Transaction, row: Conversation, text
       return reply(store, row, copy.unserviceable)
     const askCandidate = pinStillRejected ? { ...candidate, pin: undefined } : candidate
     if (!patch || pinStillRejected) return reply(store, row, copy.ask(askCandidate))
+    // Only fall back to the existing shipment city as a draft field when a natural
+    // address sentence supplied line, landmark, and PIN together without city.
+    if (patch.line && patch.landmark && candidate.pin && !candidate.city) needsCity = true
   }
   const { line, landmark, city, pin } = candidate
+  if (needsCity && line && landmark && pin && revision) {
+    const partial = fields.partial().safeParse({ line, landmark, pin })
+    if (partial.success) {
+      const latest = await readConversation(store.transactionClient, row)
+      if (!latest) throw Error('Address draft missing')
+      return { lookup: { ...target, revision, version: latest.version, pin, confirming: false, needsCity: true } }
+    }
+  }
   const complete = fields.safeParse({ line, landmark, city, pin })
   if (!complete.success || !revision) return reply(store, row, copy.ask(candidate))
   const latest = await readConversation(store.transactionClient, row)
@@ -95,7 +127,11 @@ export async function collectAddress(store: Transaction, row: Conversation, text
 
 export async function checkAddress(store: Store, ref: Ref, snapshot: Snapshot, transport: AddressClient | undefined,
   budget: DatabaseBudget) {
-  const result = transport ? await transport.check(snapshot.key, snapshot.pin, budget, snapshot.confirming) : 'unavailable'
+  const draftCity = snapshot.needsCity && transport?.readCity
+    ? await transport.readCity(snapshot.key, snapshot.awb, budget) : undefined
+  const validCity = draftCity && fields.shape.city.safeParse(draftCity).success ? draftCity : undefined
+  const result = snapshot.malformedPin || !snapshot.pin ? 'unserviceable'
+    : transport ? await transport.check(snapshot.key, snapshot.pin, budget, snapshot.confirming) : 'unavailable'
   return locked(store, ref, async (db, row) => {
     const scoped = { ...store, transactionClient: db }
     const target = await identity(scoped, row)
@@ -103,10 +139,20 @@ export async function checkAddress(store: Store, ref: Ref, snapshot: Snapshot, t
       row.ndr !== snapshot.ndr || row.version !== snapshot.version || row.proposal !== snapshot.revision ||
       row.state !== (snapshot.confirming ? 'awaiting_confirmation' : 'collecting')) return output()
     const current = await loadProposal(scoped, ref)
-    if (current?.value.kind !== 'address_update' || current.value.pin !== snapshot.pin ||
-      current.value.binding !== target.customer || current.status !== (snapshot.confirming ? 'presented' : 'draft')) return output()
+    if (current?.value.kind !== 'address_update' || current.value.binding !== target.customer ||
+      current.status !== (snapshot.confirming ? 'presented' : 'draft')) return output()
+    if (!snapshot.malformedPin && current.value.pin !== snapshot.pin) return output()
     const copy = addressCopy(row.language)
-    const pinCheck = { pin: snapshot.pin, result }
+    if (snapshot.malformedPin) {
+      if (validCity && !current.value.city) {
+        const saved = await saveProposal(scoped, ref, { version: row.version,
+          change: { ...current.value, kind: 'address_update', city: validCity, pin: undefined } })
+        if (!saved) throw Error('Address draft conflict')
+      }
+      return reply(scoped, ref, copy.unserviceable)
+    }
+    const merged = validCity && !current.value.city ? { ...current.value, city: validCity } : current.value
+    const pinCheck = { pin: snapshot.pin!, result }
     if (snapshot.confirming) {
       if (result === 'serviceable' && !transport?.write) return reply(scoped, ref, copy.writeUnavailable)
       const action = await confirmProposal(scoped, ref, { version: row.version, proposal: snapshot.revision,
@@ -116,12 +162,13 @@ export async function checkAddress(store: Store, ref: Ref, snapshot: Snapshot, t
     }
     if (!snapshot.confirming && result === 'unserviceable') {
       const saved = await saveProposal(scoped, ref, { version: row.version,
-        change: { kind: 'address_update', rejectedPin: snapshot.pin } })
+        change: { ...merged, kind: 'address_update', rejectedPin: snapshot.pin } })
       if (!saved) throw Error('PIN rejection conflict')
     }
     if (result !== 'serviceable') return reply(scoped, ref, copy[result])
-    const prompt = copy.prompt(current.value, transport?.write ? current.version + 1 : undefined)
-    const saved = await saveProposal(scoped, ref, { version: row.version, change: current.value, prompt, pinCheck })
+    if (!merged.city) return reply(scoped, ref, copy.ask(merged))
+    const prompt = copy.prompt(merged, transport?.write ? current.version + 1 : undefined)
+    const saved = await saveProposal(scoped, ref, { version: row.version, change: merged, prompt, pinCheck })
     if (!saved?.presented) throw Error('Address presentation conflict')
     return output(prompt)
   }, store.authorizePreDispatch ? async db => {

@@ -473,6 +473,17 @@ export function createAddressClient(request: typeof fetch, transport: SandboxRel
 
   return {
     ...createAddressPinClient(request, transport, config?.reportPin),
+    async readCity(key: string, awb: string, budget: DatabaseBudget): Promise<string | undefined> {
+      if (!isValidShipmentAwb(awb) || remainingMs(budget) <= addressFinalizationMs) return undefined
+      const read = await transport.readShipment(request, key, awb, { ...options(budget), maxAttempts: 1 })
+      if (read.kind !== 'ok' || !isObject(read.body) || own(read.body, 'awb') !== awb) return undefined
+      const rawAddress = own(read.body, 'address')
+      if (!isObject(rawAddress)) return undefined
+      const rawCity = own(rawAddress, 'city')
+      if (typeof rawCity !== 'string') return undefined
+      const trimmed = rawCity.trim()
+      return fields.shape.city.safeParse(trimmed).success ? trimmed : undefined
+    },
     ...(evidence ? {
       async readBaseline(key: string, target: { awb: string; body: string }, budget: DatabaseBudget):
         Promise<{ status: 'eligible'; body: unknown } | { status: 'already_applied' } | { status: 'ineligible'; result: ReliableReadResult }> {
@@ -511,4 +522,4 @@ function classify(sent: ReattemptWire | null, result: MutationResult): Outcome |
 }
 
 export type AddressClient = ReturnType<typeof createAddressPinClient> &
-  Partial<Pick<ReturnType<typeof createAddressClient>, 'write' | 'readBaseline'>>
+  Partial<Pick<ReturnType<typeof createAddressClient>, 'write' | 'readBaseline' | 'readCity'>>

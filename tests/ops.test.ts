@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'pg'
+import { boundedSync } from '../server/ops.ts'
+import { counters } from '../server/tms/ingestion.ts'
 import { createApp } from '../server/app.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import { isSpaRoute, opsMessagesQuerySchema, opsMetricsResponseSchema } from '../shared/ops.ts'
@@ -61,6 +63,9 @@ describe('operations console HTTP and policy boundaries', () => {
       ['GET', `/api/ops/conversations/${conversationId}`],
       ['GET', `/api/ops/conversations/${conversationId}/messages`],
       ['GET', `/api/ops/conversations/${conversationId}/timeline`],
+      ['POST', '/api/ops/sync', {}],
+      ['POST', `/api/ops/conversations/${conversationId}/unassign`, { expected_version: '1', target: 'bot' }],
+      ['POST', `/api/ops/conversations/${conversationId}/reconcile`, { expected_version: '1' }],
       ['POST', `/api/ops/conversations/${conversationId}/takeover`, { expected_version: '1' }],
       ['POST', `/api/ops/conversations/${conversationId}/messages`, { expected_version: '1', mode: 'text', text: 'Checking status now.' }],
     ] as const) {
@@ -219,7 +224,7 @@ describe('operations console HTTP and policy boundaries', () => {
   })
 
   it('maps only allowlisted timeline event types to safe summaries', () => {
-    expect(timelineEventSummary('human_takeover')).toBe('Conversation moved to human support')
+    expect(timelineEventSummary('human_takeover')).toBe('Human support ownership changed')
     expect(timelineEventSummary('reminder_recorded')).toBe('Scheduled reminder saved to chat (external delivery not sent)')
     expect(timelineEventSummary('outreach_suppressed')).toBe('Outreach suppressed after STOP')
     expect(timelineEventSummary('payment_link_initiated')).toBe('Payment link initiation recorded (settlement pending)')
@@ -382,4 +387,29 @@ describe('operations console HTTP and policy boundaries', () => {
 
     expect(['10', '2', '9', '11', '1'].sort(compareBigIntStrings)).toEqual(['1', '2', '9', '10', '11'])
   })
+})
+
+it('bounds manual polls and shares the cooldown across operators', async () => {
+  const run = vi.fn(async () => counters())
+  const sync = boundedSync(run)
+  const first = sync()
+  expect(await sync()).toBeNull()
+  await first
+  expect(await sync()).toBeNull()
+  expect(run).toHaveBeenCalledExactlyOnceWith({ maxPages: 2, wait: false })
+})
+
+it('refuses bot hand-back during review and scopes re-check to the authenticated operator', async () => {
+  const session = { tenant: 'demo-a', operatorId }
+  const readShipment = vi.fn()
+  const row = { ...session, authorized: true, version: '7', state: 'needs_review', owner: 'human', ownerRef: operatorId }
+  const client = { release() {}, query: async (sql: string) => ({
+    rowCount: 1, rows: sql.includes('AS "databaseTime"') ? [row] : [],
+  }) }
+  const pool = { connect: async () => client } as unknown as Pool
+  const ops = opsStore({ pool, config: persistenceConfig(passwords) }, async () => session)
+  expect(await ops.unassign(opToken, session, conversationId, '7', 'bot')).toMatchObject({ kind: 'conflict' })
+  expect(await ops.reconcile(opToken, session, conversationId, '6', { readShipment })).toEqual({ kind: 'conflict' })
+  expect(await ops.reconcile(opToken, session, conversationId, '7', { readShipment })).toEqual({ kind: 'forbidden' })
+  expect(readShipment).not.toHaveBeenCalled()
 })

@@ -221,7 +221,13 @@ async function verifySyntheticAction(pool: Pool, config: Config, kind: ActionVer
   }
 }
 
-export async function verifyLocalFixture(options: Options) {
+export function verifyLocalFixture(options: Options) {
+  return withLocalSchema((pool, config) => options.case && options.case !== 'reattempt'
+    ? verifySyntheticAction(pool, config, options.case, options)
+    : verifySyntheticEvaluator(pool, config, options))
+}
+
+export async function withLocalSchema<T>(work: (pool: Pool, config: Config) => Promise<T>) {
   const url = new URL(process.env.TEST_DATABASE_URL ?? '')
   if (!['postgresql:', 'postgres:'].includes(url.protocol) || url.pathname !== '/rescue_test'
     || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.search || url.hash || !url.username)
@@ -239,9 +245,7 @@ export async function verifyLocalFixture(options: Options) {
     await migrate(pool)
     const config = persistenceConfig({ IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
       DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64') })
-    return options.case && options.case !== 'reattempt'
-      ? await verifySyntheticAction(pool, config, options.case, options)
-      : await verifySyntheticEvaluator(pool, config, options)
+    return await work(pool, config)
   } finally {
     try {
       if (created) await pool.query('DROP SCHEMA ' + schema + ' CASCADE')

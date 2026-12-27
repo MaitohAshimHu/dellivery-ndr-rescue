@@ -105,3 +105,13 @@ gemini-credentials*.json
 *.secret.json
 *.secrets.json
 .envrc
+.ssh/
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.pub
+*.patch
+*.diff
+*.orig
+*.rej
+*.bak

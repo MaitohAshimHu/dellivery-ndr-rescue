@@ -121,7 +121,6 @@ export function describeSandboxShipment(body: unknown, target: Pick<EvidenceTarg
 }
 
 export const sandboxEvidence: ReattemptEvidence = {
-  immediateReplay: true,
   scheduleCount,
   receiptDiagnostics: describeSandboxReceipt,
   shipmentDiagnostics: describeSandboxShipment,

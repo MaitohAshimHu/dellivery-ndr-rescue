@@ -13,10 +13,12 @@ import { StatusBadge } from './StatusBadge.tsx'
 export function ContextPanel({
   conversation,
   timeline,
-  onCloseMobile,
+  onCloseMobile, onReconcile, busy,
 }: {
   conversation: OpsConversationDetail | null
   timeline: OpsTimelineItem[]
+  onReconcile?: () => void
+  busy: boolean
   onCloseMobile?: () => void
 }) {
   if (!conversation) {
@@ -99,6 +101,9 @@ export function ContextPanel({
 
         <section className="context-section">
           <h3>Actions and evidence</h3>
+          {onReconcile && conversation.actions.some(a => ['pending', 'uncertain', 'blocked'].includes(a.state)) &&
+            <button type="button" className="btn btn-secondary btn-sm" disabled={busy}
+              onClick={onReconcile}>Re-check TMS status</button>}
           {conversation.actions.length === 0 ? (
             <p className="muted-note">No business actions recorded.</p>
           ) : (

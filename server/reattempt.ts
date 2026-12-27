@@ -1,6 +1,6 @@
 import { checkBudget, remainingMs } from './db.ts'
 import type { DatabaseBudget } from './db.ts'
-import { allowReattemptReplay, authorizeDispatch, authorizeImmediateReattemptRetry, blockReattempt, claimAction, deferReattempt,
+import { allowReattemptReplay, authorizeDispatch, blockReattempt, claimAction, deferReattempt,
   listReattemptRecovery, loadReattempt, reconcile, recordOutcome, recordReconciliationPending, recoverReattempt } from './persistence/actions.ts'
 import type { PreDispatchDeferral } from './persistence/actions.ts'
 import { evaluatorTenant, recoverCredential } from './persistence/conversations.ts'
@@ -140,7 +140,6 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
 
   let outcome: MutationResult
   let baseline: number | undefined
-  let immediatelyRetried = false
   try {
     const before = await client.readBaseline?.(key, action.target, mutationBudget)
     if (before && !('count' in before)) {
@@ -156,28 +155,6 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
       const payload = decodeReattempt(authorized.body)
       return { awb: payload.awb, idempotencyKey: authorized.idempotencyKey, body: payload.body }
     }, mutationBudget)
-
-    if (markedAttempt === 1 && client.canRetryImmediately?.(outcome) && !mutationBudget.signal.aborted &&
-        remainingMs(mutationBudget) > 2000) {
-      // Give action-specific evidence a chance to settle the first attempt before
-      // resending, while leaving time for a new quota reservation and authorization.
-      const probeBudget = reserve(mutationBudget, Math.max(1500, remainingMs(mutationBudget) - 1500))
-      const found = await client.read(key, action.target, probeBudget,
-        async () => await credential({ ...store, budget: probeBudget }, ref) === key)
-      if (found.kind === 'confirmed' || found.kind === 'rejected') {
-        await recordOutcome(store, claim, 'unconfirmed')
-        await reconcile(store, ref, action.id, found.kind, 1)
-        return {}
-      }
-      outcome = await client.write(key, async () => {
-        const authorized = await authorizeImmediateReattemptRetry(scoped, claim, key)
-        if (!authorized) return null
-        immediatelyRetried = true
-        markedAttempt = authorized.attempt
-        const payload = decodeReattempt(authorized.body)
-        return { awb: payload.awb, idempotencyKey: authorized.idempotencyKey, body: payload.body }
-      }, mutationBudget)
-    }
   } catch (error) {
     if (markedAttempt !== undefined) {
       await recordOutcome(store, claim, 'unconfirmed')
@@ -192,7 +169,7 @@ async function dispatch(store: Store, ref: Ref, action: Action, client: Reattemp
   }
 
   if (markedAttempt !== undefined) {
-    const rejected = !immediatelyRetried && outcome.kind === 'http_failure' &&
+    const rejected = outcome.kind === 'http_failure' &&
       !outcome.redirected && client.isDefiniteRejection(outcome.status)
     const confirmedReceipt = client.confirmsWrite?.(outcome, action.target)
     await recordOutcome(store, claim, rejected ? 'rejected' : 'unconfirmed')

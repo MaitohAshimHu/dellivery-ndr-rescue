@@ -71,13 +71,20 @@ const commands: Record<Language, Record<ConfirmedDeliveryAction, string>> = {
   ta: { prepaid: 'முன்பணத்தை உறுதி செய்', rto: 'திருப்பத்தை உறுதி செய்' },
 }
 
+const confirmChoice: Record<Language, string> = {
+  en: 'or “Yes, correct”.',
+  hinglish: 'ya “Haan, sahi hai”.',
+  hi: 'या “हाँ, सही है”।',
+  ta: 'அல்லது “ஆம், சரி”.',
+}
+
 export function deliveryCopy(language?: string | null) {
   return copy[storedLanguage(language) ?? 'en']
 }
 
 export function deliveryPrompt(language: string | null, kind: ConfirmedDeliveryAction, revision: number) {
   const lang = storedLanguage(language) ?? 'en'
-  return `${copy[lang][kind]} ${copy[lang].confirm} “${commands[lang][kind]} #${revision}”.`
+  return `${copy[lang][kind]} ${copy[lang].confirm} “${commands[lang][kind]} #${revision}” ${confirmChoice[lang]}`
 }
 
 export function deliveryCompletion(language: string | null, kind: ConfirmedDeliveryAction) {
@@ -96,12 +103,42 @@ export function deliveryConfirmation(text: string) {
   return null
 }
 
+function safeActionRequest(words: string) {
+  return !words.includes('?') &&
+    !/^(?:confirm|pakka|पुष्टि|உறுதி)\b/iu.test(words) &&
+    !/\b(?:don't|do not|never|mat|nahi|not)\b/iu.test(words.replace(/\b(?:no|nahi|cash|paise)\b(?=\s+(?:cash|ready|hai|ho|kar|paise|money|change)\b)/giu, ''))
+}
+
+const politePrepaidQuestion = /^(?:(?:i (?:did not|didn't|do not|don't) have cash|no cash|cash nahi (?:tha|hai)|नकद नहीं (?:था|है)|कैश नहीं (?:था|है)|பணம் (?:தயாராக )?இல்லை)[.!।,;\s]+)?(?:(?:can|could|may) i pay online(?: instead)?|(?:can|could) you send (?:me )?(?:a |the )?payment link|online (?:pay|payment) kar (?:sakta|sakti) hoon kya|payment link bhej (?:sakte ho|sakte hain|do) kya|क्या मैं ऑनलाइन (?:भुगतान|पेमेंट) कर (?:सकता|सकती) हूँ|क्या (?:आप )?(?:भुगतान|पेमेंट) लिंक भेज सकते हैं|ஆன்லைனில் (?:பணம் )?செலுத்தலாமா|முன்பணமாக மாற்றலாமா|கட்டண இணைப்பு அனுப்ப முடியுமா)\??$/iu
+
 export function requestsPrepaid(words: string) {
-  return /^(?:switch to prepaid|convert to prepaid|(?:i want to |i would like to |i'd like to )?pay (?:online|by link)|send (?:me )?(?:a |the )?payment link|online pay karna hai|ऑनलाइन भुगतान करना है|ஆன்லைனில் பணம் செலுத்த வேண்டும்|i want prepaid|change (?:the )?payment (?:mode|method) to prepaid|make it prepaid|prepaid kar do|prepaid karo|प्रीपेड कर दें|प्रीपेड में बदलें|முன்பணமாக மாற்றுங்கள்)$/u.test(words)
+  if (/^(?:confirm|pakka|पुष्टि|உறுதி)\b/iu.test(words)) return false
+  if (/\b(?:return|rto|refuse|cancel|wapas|refund|discount)\b|रद्द|वापस|ரத்து|திருப்பி|மறு/iu.test(words)) return false
+  if (politePrepaidQuestion.test(words)) return true
+  if (words.includes('?')) return false
+  if (/\b(?:do not|don't|mat|nahi)\s+(?:want\s+(?:to\s+)?)?(?:switch|convert|change|make|pay|prepaid|send)\b|\bprepaid\s+(?:mat|nahi)\b|प्रीपेड\s+(?:मत|नहीं)|முன்பண.*வேண்டாம்/iu.test(words)) return false
+  if (/^(?:switch to prepaid|convert to prepaid|(?:i want to |i would like to |i'd like to )?pay (?:online|by link)|send (?:me )?(?:a |the )?payment link|online pay karna hai|ऑनलाइन भुगतान करना है|ஆன்லைனில் பணம் செலுத்த வேண்டும்|i want prepaid|change (?:the )?payment (?:mode|method) to prepaid|make it prepaid|prepaid kar do|prepaid karo|प्रीपेड कर दें|प्रीपेड में बदलें|முன்பணமாக மாற்றுங்கள்)$/u.test(words)) return true
+  if (/\b(?:switch|convert|change|move|make|set|shift)\b.{0,35}\b(?:prepaid|online(?: payment)?|upi)\b/iu.test(words)) return true
+  if (/\b(?:pay(?:ing)?\s+(?:online|by\s+link|via\s+link|via\s+upi|through\s+upi|using\s+upi|by\s+upi|by\s+card|digitally)|(?:send|share|give)\s+(?:me\s+)?(?:a\s+|the\s+)?(?:payment|online|upi)\s+link|need\s+(?:a\s+|the\s+)?(?:payment|upi)\s+link|want\s+(?:to\s+)?(?:prepaid|pay\s+online|online\s+payment|switch\s+to\s+prepaid|convert\s+to\s+prepaid|a\s+payment\s+link|payment\s+link)|(?:i(?:'ll| will| can)|let me)\s+(?:pay\s+(?:online|via\s+upi|by\s+link|by\s+upi)|switch\s+to\s+prepaid))\b/iu.test(words)) return true
+  if (/\b(?:prepaid\s+(?:mein|me|pe|par)\s+(?:badal|badlo|change|convert|kar)|prepaid\s+(?:kar\s*do|kardo|karo|karna|kar\s*dein|kar\s*dijiye|chahiye|bhej\s*do)|online\s+(?:pay|payment|bhugtan|paisa|paise)\s+(?:kar|de|bhej|chahiye)|(?:payment|pay|upi)\s*(?:ka\s+)?link\s+(?:bhej|send|de|chahiye)|upi\s+se\s+(?:pay|payment|de))/iu.test(words)) return true
+  if (/(?:प्रीपेड\s*(?:में|मे)?\s*(?:बदल|कर|करवा|चाहिए|करना|दीजिए|दें|दो)|ऑनलाइन\s*(?:भुगतान|पेमेंट|पे|पैसे)?\s*(?:कर|दे|भेज|चाहिए|दीजिए|दें|दो)|(?:भुगतान|पेमेंट|यूपीआई)\s*(?:का\s*)?लिंक\s*(?:भेज|दें|दो|दीजिए|चाहिए))/u.test(words)) return true
+  if (/(?:முன்பண(?:மாக|ம்|த்திற்கு)?\s*(?:மாற்ற|மாத்து|செய்|வேணும்|வேண்டும்|அனுப்ப)|ஆன்லைன?(?:ில்)?\s*(?:பணம்|கட்டணம்|பேமெண்ட்|பே)?\s*(?:செலுத்த|கட்ட|மாற்ற|வேண்டும்|வேணும்|அனுப்ப)|(?:கட்டண|பேமெண்ட்)\s*(?:இணைப்ப[ுை]|லிங்க்)\s*(?:அனுப்ப|வேண்டும்|வேணும்|கொடு))/u.test(words)) return true
+  return false
 }
 
 export function requestsReturn(words: string) {
-  return /^(?:i refuse(?: (?:this|the) delivery)?|i (?:do not|don't) want (?:(?:this|the) )?delivery|refuse(?: delivery)?|reject delivery|return to sender|(?:(?:i want to|i would like to|i'd like to) )?(?:return (?:it|(?:this|the) (?:shipment|parcel|order|product))|send it back)|wapas bhej do|वापस भेज(?:ें| दो)|திருப்பி அனுப்புங்கள்|rto|delivery nahi chahiye|delivery lene se mana karta hoon|डिलीवरी नहीं चाहिए|டெலிவரி வேண்டாம்|டெலிவரியை மறுக்கிறேன்)$/u.test(words)
+  if (words.includes('?')) return false
+  if (/\b(?:prepaid|switch to prepaid|pay online|payment link)\b|प्रीपेड|முன்பணம்/iu.test(words)) return false
+  if (/\b(?:do not|don't|never|mat|nahi)\s+(?:want\s+(?:to\s+)?)?(?:return|refuse|rto|cancel|send back)\b|\b(?:return|rto|cancel)\s+(?:mat|nahi)\b|वापस\s+(?:मत|नहीं)|रद्द\s+(?:मत|नहीं)|திருப்பி\s*அனுப்பாதீர்கள்|ரத்து\s*செய்யாதீர்கள்/iu.test(words)) return false
+  if (/^(?:i refuse(?: (?:this|the) delivery)?|i (?:do not|don't) want (?:(?:this|the) )?delivery|refuse(?: delivery)?|reject delivery|return to sender|(?:(?:i want to|i would like to|i'd like to) )?(?:return (?:it|(?:this|the) (?:shipment|parcel|order|product))|send it back)|wapas bhej do|वापस भेज(?:ें| दो)|திருப்பி அனுப்புங்கள்|rto|delivery nahi chahiye|delivery lene se mana karta hoon|डिलीवरी नहीं चाहिए|டெலிவரி வேண்டாம்|டெலிவரியை மறுக்கிறேன்)$/u.test(words)) return true
+  if (!safeActionRequest(words) && !/\b(?:don't|do not)\s+want\b/iu.test(words) && !/\b(?:never|did not|didn't)\s+(?:order(?:ed)?|place[dr]?)\b/iu.test(words) && !/\bnahi\s+(?:chahiye|lena|kiya)\b/iu.test(words)) return false
+  if (/\b(?:refuse|reject|rto|return\s+to\s+(?:sender|origin)|send\s+(?:it|this|the\s+(?:parcel|order|shipment|product))\s+back|return\s+(?:it|this|the\s+(?:parcel|order|shipment|product)))\b/iu.test(words)) return true
+  if (/(?:^|[.!।,;]\s*)(?:(?:please\s+)?cancel\s+(?:it|this|that|(?:the|this|my)\s+(?:order|parcel|shipment|delivery|product))|(?:i\s+)?(?:do\s+not|don't)\s+want\s+(?:it|this|that|(?:the|this|my)\s+(?:order|parcel|shipment|delivery|product)))(?=$|[.!।,;])/iu.test(words)) return true
+  if (/\b(?:never|did\s+not|didn't|not\s+my)\b.{0,30}\b(?:order|ordered|placed)\b.{0,40}\b(?:cancel|return|refuse|rto|send\s+back)\b/iu.test(words)) return true
+  if (/\b(?:(?:order|parcel|delivery|shipment|yeh|ye|isko|ise)\s+)?(?:cancel\s+(?:kar\s*do|kardo|karo|karna|kar\s*dein|kar\s*dijiye)|wapas\s+(?:bhej\s*do|bhejo|bhej\s*dein|bhej\s*dijiye|kar\s*do|karo|le\s*jao)|return\s+(?:kar\s*do|kardo|karo|kar\s*dein|kar\s*dijiye)|nahi\s+(?:chahiye|lena|leni|lenge|lunga|lungi)|mana\s+kar(?:ta|ti|na|ne)?|refuse\s+kar(?:ta|ti|na|o|do)?)\b/iu.test(words)) return true
+  if (/(?:रद्द\s*(?:कर\s*दें|कर\s*दो|कर\s*दीजिए|करें|करना|करो|कीजिए)|वापस\s*(?:भेज\s*दें|भेज\s*दो|भेज\s*दीजिए|भेजें|भेजो|कर\s*दें|कर\s*दो|ले\s*जाओ|ले\s*जाएँ)|नहीं\s*(?:चाहिए|लेना|लेनी|लूँगा|लूंगी|लूंगा)|लेने\s+से\s+(?:मना|इनकार)|डिलीवरी\s+मना)/u.test(words)) return true
+  if (/(?:திருப்பி\s*(?:அனுப்ப(?:ுங்கள்|ுங்க|வும்|ி\s*விடுங்கள்)?|எடுத்துக்கொள்ளுங்கள்)|ரத்து\s*(?:செய்(?:யுங்கள்|யுங்க|யவும்|யலாம்)?)|வேண்டாம்|மறுக்கிறேன்|வாங்க\s*மாட்டேன்|எடுத்துக்கொள்ள\s*மாட்டேன்)/u.test(words)) return true
+  return false
 }
 
 export function withdrawsDeliveryChange(words: string, kind: ConfirmedDeliveryAction) {

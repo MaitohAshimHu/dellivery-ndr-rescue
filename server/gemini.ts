@@ -1,12 +1,15 @@
 import { z } from 'zod'
 import { remainingMs, type DatabaseBudget } from './db.ts'
 import {
+  intentOutput, maskedHint, permitsIntent, type MaskedHint, type MaskedIntent,
   clarificationOutput, permitsClarification, schedulingHint, type Clarification, type SchedulingHint,
 } from './interpretation-input.ts'
 import { retryAfterSeconds } from './tms/request-values.ts'
 
-const model = 'gemini-3.5-flash-lite'
-const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent'
+const models = z.enum(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'])
+export function configuredGeminiModel(env = process.env) {
+  return models.safeParse(env.GEMINI_MODEL ?? models.options[0]).data
+}
 const instruction = 'Choose a clarification topic for a delivery scheduling question. ' +
   'Relative day offsets are counted from today. An ambiguous_day cue leaves the date unclear. ' +
   'Prefer the date for ambiguous dates or day alternatives, and the slot for slot alternatives with a clear date. ' +
@@ -16,7 +19,13 @@ const responseSchema = {
   type: 'object', properties: { topic: { type: 'string', enum: clarificationOutput.shape.topic.options } },
   required: ['topic'], additionalProperties: false,
 }
-const singleTopicField = /^\s*\{\s*"topic"\s*:\s*"[^"\\]*"\s*\}\s*$/u
+const intentInstruction = 'Classify multilingual delivery cues into one information topic. Use none for ambiguity. Never confirm or perform an action.'
+const intentSchema = {
+  type: 'object', properties: { intent: { type: 'string', enum: intentOutput.shape.intent.options } },
+  required: ['intent'], additionalProperties: false,
+}
+type Hint = SchedulingHint | MaskedHint
+const singleTopicField = /^\s*\{\s*"(?:topic|intent)"\s*:\s*"[^"\\]*"\s*\}\s*$/u
 const maxBytes = 16 * 1024
 const maxInferenceMs = 2500
 const turnReserveMs = 1500
@@ -32,8 +41,7 @@ const envelope = z.object({
   candidates: z.array(z.object({
     finishReason: z.string(),
     content: z.object({
-      parts: z.tuple([z.strictObject({ text: z.string(), thought: z.literal(false).optional(),
-        thoughtSignature: z.string().optional() })]),
+      parts: z.array(z.object({ text: z.string().optional(), thought: z.boolean().optional() })),
     }).optional(),
   })).optional(),
   usageMetadata: z.unknown().optional(),
@@ -42,8 +50,9 @@ const envelope = z.object({
 type Outcome = 'suggested' | 'no_suggestion' | 'conflicting' | 'invalid_input' | 'invalid_output' | 'blocked' |
   'truncated' | 'unavailable' | 'authentication' | 'model_unavailable' | 'provider_error' | 'quota' | 'local_limit' |
   'cancelled' | 'timeout' | 'turn_budget'
-type Result = { outcome: Exclude<Outcome, 'suggested'> } | { outcome: 'suggested'; topic: Clarification }
+type Result = { outcome: Exclude<Outcome, 'suggested'> } | { outcome: 'suggested'; topic: Clarification | MaskedIntent }
 export interface InterpretationClient {
+  classifyMaskedIntent?(hint: MaskedHint, budget: DatabaseBudget): Promise<MaskedIntent | undefined>
   suggest(hint: SchedulingHint, budget: DatabaseBudget): Promise<Clarification | undefined>
 }
 
@@ -76,21 +85,28 @@ async function readBoundedJson(response: Response, signal: AbortSignal) {
   }
 }
 
-function requestBody(hint: SchedulingHint) {
+function requestBody(hint: Hint, model: string) {
+  const intent = 'cues' in hint
+  const schema = intent ? intentSchema : responseSchema
   return JSON.stringify({
-    systemInstruction: { parts: [{ text: instruction }] },
+    systemInstruction: { parts: [{ text: intent ? intentInstruction : instruction }] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify(hint) }] }],
     generationConfig: {
-      candidateCount: 1, maxOutputTokens: 128, thinkingConfig: { thinkingLevel: 'MINIMAL' },
-      responseFormat: { text: { mimeType: 'APPLICATION_JSON', schema: responseSchema } },
+      candidateCount: 1, maxOutputTokens: 256,
+      thinkingConfig: model.startsWith('gemini-2.5-') ? { thinkingBudget: 0 } : { thinkingLevel: 'MINIMAL' },
+      ...(model === 'gemini-3.5-flash-lite'
+        ? { responseFormat: { text: { mimeType: 'APPLICATION_JSON', schema } } }
+        : { responseMimeType: 'application/json', responseJsonSchema: schema }),
     },
   })
 }
 
 export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, request: typeof fetch = fetch) {
+  const model = configuredGeminiModel(env)
   const key = env.GEMINI_API_KEY
-  if (env.GEMINI_ENABLED !== 'true' || (env.GEMINI_MODEL ?? model) !== model ||
+  if (env.GEMINI_ENABLED !== 'true' || !model ||
     !key || !/^[A-Za-z0-9._-]{16,256}$/u.test(key)) return
+  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent'
   const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': key }
   const admissions: number[] = []
   let inFlight = 0
@@ -101,7 +117,12 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
   const outcomes: Partial<Record<Outcome, number>> = {}
   const tokens = { prompt: 0, candidate: 0, total: 0, reports: 0 }
 
-  function record(result: Result) {
+  type Diagnostic = { outcome: Outcome; http_status: number | null; model: string; latency_ms: number }
+  let last: Diagnostic | undefined
+  function record(result: Result, status: number | null = null, elapsed = 0) {
+    last = { outcome: result.outcome, http_status: status, model: model!, latency_ms: elapsed }
+    if (result.outcome !== 'suggested' && result.outcome !== 'no_suggestion')
+      console.warn(JSON.stringify(last))
     outcomes[result.outcome] = (outcomes[result.outcome] ?? 0) + 1
     return result.outcome === 'suggested' ? result.topic : undefined
   }
@@ -120,9 +141,10 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
     return { outcome: status >= 500 ? 'unavailable' : 'provider_error' }
   }
 
-  async function fetchSuggestion(hint: SchedulingHint, signal: AbortSignal): Promise<Result> {
+  async function fetchSuggestion(hint: Hint, signal: AbortSignal, meta: { status: number | null }): Promise<Result> {
     try {
-      const response = await request(endpoint, { method: 'POST', headers, redirect: 'error', signal, body: requestBody(hint) })
+      const response = await request(endpoint, { method: 'POST', headers, redirect: 'error', signal, body: requestBody(hint, model!) })
+      meta.status = response.status
       if (signal.aborted) {
         void response.body?.cancel().catch(() => {})
         return { outcome: 'cancelled' }
@@ -143,9 +165,18 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
       const candidate = candidates[0]!
       if (candidate.finishReason === 'MAX_TOKENS') return { outcome: 'truncated' }
       if (candidate.finishReason !== 'STOP') return { outcome: 'blocked' }
-      const part = candidate.content?.parts[0]
+      const parts = candidate.content?.parts.filter(part => !part.thought)
+      if (parts?.length !== 1 || !parts[0]?.text || !singleTopicField.test(parts[0].text)) return { outcome: 'invalid_output' }
       // JSON.parse alone silently takes the last value of duplicate keys.
-      const suggestion = clarificationOutput.safeParse(part && singleTopicField.test(part.text) ? parseJson(part.text) : undefined)
+      const value = parseJson(parts[0].text)
+      if ('cues' in hint) {
+        const result = intentOutput.safeParse(value)
+        if (!result.success) return { outcome: 'invalid_output' }
+        const { intent } = result.data
+        if (intent === 'none') return { outcome: 'no_suggestion' }
+        return permitsIntent(hint, intent) ? { outcome: 'suggested', topic: intent } : { outcome: 'conflicting' }
+      }
+      const suggestion = clarificationOutput.safeParse(value)
       if (!suggestion.success) return { outcome: 'invalid_output' }
       const { topic } = suggestion.data
       if (topic === 'none') return { outcome: 'no_suggestion' }
@@ -155,12 +186,12 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
     }
   }
 
-  async function suggest(input: SchedulingHint, budget: DatabaseBudget) {
+  async function infer(input: Hint, budget: DatabaseBudget, intent: boolean) {
     if (budget.signal.aborted) return record({ outcome: 'cancelled' })
     const now = Date.now()
     const timeout = Math.min(maxInferenceMs, Math.min(remainingMs(budget), budget.deadlineMs - now) - turnReserveMs)
     if (timeout < 400) return record({ outcome: 'turn_budget' })
-    const hint = schedulingHint.safeParse(input)
+    const hint = (intent ? maskedHint : schedulingHint).safeParse(input)
     if (!hint.success) return record({ outcome: 'invalid_input' })
     while (admissions[0] !== undefined && admissions[0] <= now - day) admissions.shift()
     if (inFlight >= 2 || now < cooldownUntil || admissions.length >= 120 ||
@@ -180,9 +211,11 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
     const timer = setTimeout(() => stop('timeout'), timeout)
     budget.signal.addEventListener('abort', cancel, { once: true })
     // A caller can fall back immediately on timeout. Keep the slot until the transport settles.
-    const pending = fetchSuggestion(hint.data, controller.signal).finally(() => { inFlight-- })
+    const meta = { status: null }
+    const pending = fetchSuggestion(hint.data, controller.signal, meta).finally(() => { inFlight-- })
     try {
-      return record(await Promise.race([pending, deadline]))
+      const result = await Promise.race([pending, deadline])
+      return record(result, meta.status, Math.round(performance.now() - started))
     } finally {
       clearTimeout(timer)
       budget.signal.removeEventListener('abort', cancel)
@@ -192,7 +225,17 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
     }
   }
 
-  return { suggest, stats: () => ({ attempts, latencyMs, maxLatencyMs, outcomes: { ...outcomes }, tokens: { ...tokens } }) }
+  async function suggest(input: SchedulingHint, budget: DatabaseBudget) {
+    const topic = await infer(input, budget, false)
+    return topic === 'date' || topic === 'slot' ? topic : undefined
+  }
+
+  async function classifyMaskedIntent(input: MaskedHint, budget: DatabaseBudget) {
+    const intent = await infer(input, budget, true)
+    return intent && permitsIntent(input, intent) ? intent : undefined
+  }
+
+  return { suggest, classifyMaskedIntent, diagnostic: () => last, stats: () => ({ attempts, latencyMs, maxLatencyMs, outcomes: { ...outcomes }, tokens: { ...tokens } }) }
 }
 
 // Evaluator and opted-in connected chat share a single process quota.

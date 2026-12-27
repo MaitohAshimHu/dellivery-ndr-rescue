@@ -203,9 +203,9 @@ async function sandboxVerification(pool: Pool, config: Config, stage: (name: str
       assert.equal(result.bookings_after_repeat, 1)
       if (mode === 'lost') assert.equal(result.tenant_isolation_verified, true)
     }
-    assert.equal(writes.length, mode === 'inconclusive' ? 2 : 1)
+    assert.equal(writes.length, 1)
     const { rows } = await pool.query('SELECT state,attempt_count FROM actions WHERE idempotency_key=$1', [writes[0]])
-    assert.deepEqual(rows, [{ state: succeeded ? 'succeeded' : 'uncertain', attempt_count: mode === 'inconclusive' ? 2 : 1 }])
+    assert.deepEqual(rows, [{ state: succeeded ? 'succeeded' : 'uncertain', attempt_count: 1 }])
     if (mode === 'semantic_rejection') {
       const snapshot = () => pool.query('SELECT updated_at,state,attempt_count FROM actions WHERE idempotency_key=$1', [writes[0]])
       const before = await snapshot()
@@ -301,11 +301,11 @@ async function immediateSandboxRetry(pool: Pool, second: Pool, config: Config, s
       await locked({ pool: second, config }, ref, (db, row) => takeOver(db, row, null))
     }
     const reply = await message(app, 'yes')
-    const succeeded = mode === 'lost' || mode === '500' || mode === 'timeout' || mode === 'concurrent'
-    const attempts = succeeded || mode === 'retry_rejected' ? 2 : 1
+    const succeeded = false // No keyed evidence after loss. Unkeyed changes cannot settle this write.
+    const attempts = 1
     assert.equal(/booked/.test(reply), succeeded)
     assert.equal(writes.length, attempts)
-    assert.equal(bookings.size, 1)
+    assert.equal(bookings.size, mode === '500' ? 0 : 1)
     const state = (await pool.query('SELECT state,attempt_count FROM actions WHERE idempotency_key=$1', [writes[0]?.key])).rows
     assert.deepEqual(state, [{ state: succeeded ? 'succeeded' : 'uncertain', attempt_count: attempts }])
     if (mode !== 'stop') await message(restarted, 'booking status')

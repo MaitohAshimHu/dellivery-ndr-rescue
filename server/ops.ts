@@ -5,7 +5,7 @@ import {
   opsListQuerySchema,
   opsMessagesQuerySchema,
   opsReplyBodySchema,
-  opsTakeoverBodySchema,
+  opsTakeoverBodySchema, opsUnassignBodySchema, opsSyncBodySchema,
   opsTimelineQuerySchema,
   uuidPattern,
 } from '../shared/ops.ts'
@@ -14,6 +14,7 @@ import type { OperatorSession } from './persistence/browser-operators.ts'
 import { customerAuth } from './persistence/browser-customers.ts'
 import { decodeCursor, opsStore } from './persistence/ops.ts'
 import type { Store } from './persistence/records.ts'
+import { syncDemo } from './tms/poll.ts'
 import type { PoolClient } from 'pg'
 
 export type OpsRouteOptions = {
@@ -44,6 +45,21 @@ export function strictQuery(c: Context, keys: readonly string[]) {
 const listQueryKeys = ['queue', 'awb', 'brand', 'reason', 'state', 'language', 'owner', 'limit', 'cursor'] as const
 export const messagesQueryKeys = ['after_seq', 'before_seq', 'limit'] as const
 const timelineQueryKeys = ['after_event_id', 'limit'] as const
+
+export function boundedSync(run = syncDemo) {
+  let next = 0
+  let running = false
+  return async () => {
+    if (running || performance.now() < next) return null
+    running = true
+    next = performance.now() + 60_000
+    try {
+      const summary = await run({ maxPages: 2, wait: false })
+      return { status: summary.status, inserted: summary.inserted }
+    } finally { running = false }
+  }
+}
+const sync = boundedSync()
 
 export function opsRoutes(options: OpsRouteOptions) {
   const app = new Hono<OpsContext>()
@@ -114,6 +130,44 @@ export function opsRoutes(options: OpsRouteOptions) {
     if (result.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
     if (result.kind === 'missing') return c.json({ error: 'missing' }, 404)
     return c.json(result.data)
+  })
+
+  app.post('/sync', auth, async c => {
+    await options.parseJsonInput(c, opsSyncBodySchema)
+    if (!await ops.canSync(options.cookieToken(c, options.operatorCookie), c.get('operator')))
+      return c.json({ error: 'forbidden' }, 403)
+    const summary = await sync()
+    if (!summary || summary.status === 'rate_limit') {
+      c.header('Retry-After', '60')
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    if (summary.status === 'busy') return c.json({ error: 'sync_busy' }, 409)
+    if (!['complete', 'limited'].includes(summary.status)) return c.json({ error: 'sync_failed' }, 503)
+    return c.json(summary)
+  })
+
+  app.post('/conversations/:id/reconcile', auth, async c => {
+    const body = await options.parseJsonInput(c, opsTakeoverBodySchema)
+    const id = checkId(c)
+    if (!id) return c.json({ error: 'missing' }, 404)
+    const result = await ops.reconcile(options.cookieToken(c, options.operatorCookie), c.get('operator'), id, body.expected_version)
+    if (result.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+    if (result.kind === 'forbidden') return c.json({ error: 'forbidden' }, 403)
+    if (result.kind !== 'ok') return c.json({ error: 'action_changed' }, 409)
+    return c.json({ results: result.results })
+  })
+
+  app.post('/conversations/:id/unassign', auth, async c => {
+    const body = await options.parseJsonInput(c, opsUnassignBodySchema)
+    const id = checkId(c)
+    if (!id) return c.json({ error: 'missing' }, 404)
+    const result = await ops.unassign(options.cookieToken(c, options.operatorCookie), c.get('operator'), id,
+      body.expected_version, body.target)
+    if (result.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+    if (result.kind === 'missing') return c.json({ error: 'missing' }, 404)
+    if (result.kind === 'forbidden') return c.json({ error: result.reason }, 403)
+    if (result.kind === 'conflict') return c.json({ error: result.reason }, 409)
+    return c.json({ changed: result.changed, conversation: result.conversation })
   })
 
   app.post('/conversations/:id/takeover', auth, async c => {

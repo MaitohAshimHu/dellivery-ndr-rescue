@@ -224,7 +224,9 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
   assert.match(prompt, /12 Test Lane.*Fixture Gate.*Testville.*222222/s)
   const phrase = prompt.match(/confirm #\d+/i)?.[0]
   assert(phrase)
-  await send('yes')
+  await send('ok')
+  await send('maybe')
+  await send('Confirm #999')
   assert.deepEqual(checks, ['111111', '222222'])
   assert.equal(posts, 0)
   const receipt = await send(phrase)

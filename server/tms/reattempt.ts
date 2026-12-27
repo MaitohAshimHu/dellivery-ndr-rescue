@@ -43,18 +43,9 @@ export interface ReattemptEvidence {
   receiptDiagnostics?(body: unknown, target: EvidenceTarget): object
   shipmentDiagnostics?(body: unknown, target: EvidenceTarget): object
   definitelyRejected?(status: number): boolean
-  immediateReplay?: boolean
   replayRetentionMs?: number
 }
 export type Evidence = { kind: 'confirmed' | 'rejected' | 'unknown' } | { kind: 'retry_not_applied'; retentionMs: number }
-
-const retryableWriteStatuses = [500, 502, 503, 504]
-
-function canRetryAmbiguousWrite(result: MutationResult) {
-  if (result.kind === 'http_failure') return !result.redirected && retryableWriteStatuses.includes(result.status)
-  return (result.kind === 'timeout' || result.kind === 'unavailable') &&
-    (result.status === undefined || (result.status >= 200 && result.status < 300) || retryableWriteStatuses.includes(result.status))
-}
 
 export function classifyShipment(body: unknown, target: EvidenceTarget, evidence?: ReattemptEvidence, acknowledgedBaseline?: number): Evidence {
   const timeline = shipmentTimeline(body, target.awb)
@@ -83,9 +74,6 @@ export function createReattemptClient(options: {
   }
   return {
     dispatchEnabled: evidence !== undefined,
-    canRetryImmediately(result: MutationResult) {
-      return evidence?.immediateReplay === true && canRetryAmbiguousWrite(result)
-    },
     readBaseline: count && (async (apiKey: string, target: EvidenceTarget, budget: OperationOptions) => {
       const result = await reliability.readShipment(request, apiKey, target.awb, {
         ...budget, maxAttempts: 2, deferRateLimit: true, stopOn429: true,

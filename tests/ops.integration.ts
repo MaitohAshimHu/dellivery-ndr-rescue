@@ -551,6 +551,34 @@ export async function opsChecks(pool: Pool, second: Pool, stage: (name: string) 
     assert.equal(claimHandoff.status, 200)
     assert.equal((await claimHandoff.json() as { changed: boolean }).changed, true)
 
+    const release = `/api/ops/conversations/${handoffRef.id}/unassign`
+    const owned = (await chat.load(handoffRef))!
+    const body = { expected_version: owned.version, target: 'unassigned_human' }
+    assert.equal((await post(app, release, body, bravo.cookie)).status, 403)
+    assert.equal((await post(app, release, { ...body, expected_version: handoffVersion }, alpha.cookie)).status, 409)
+    assert.equal((await post(app, release, body, alpha.cookie)).status, 200)
+    const queued = (await chat.load(handoffRef))!
+    assert.equal(queued.owner, 'human')
+    assert.equal(queued.ownerRef, null)
+    const queuedView = await get(app, `/api/ops/conversations/${handoffRef.id}`, bravo.cookie)
+    const { conversation } = await queuedView.json() as { conversation: { permissions: { can_return_to_bot: boolean } } }
+    assert.equal(conversation.permissions.can_return_to_bot, true)
+    const direct = { expected_version: queued.version, target: 'bot' }
+    assert.equal((await post(app, release, direct, bravo.cookie)).status, 200)
+    assert.equal((await post(app, release, direct, alpha.cookie)).status, 409)
+    const resumed = (await chat.load(handoffRef))!
+    assert.equal(resumed.owner, 'bot')
+    assert.equal(resumed.ownerRef, null)
+    const claimed = await post(app, `/api/ops/conversations/${handoffRef.id}/takeover`,
+      { expected_version: resumed.version }, bravo.cookie)
+    assert.equal(claimed.status, 200)
+    const again = (await chat.load(handoffRef))!
+    assert.equal((await post(app, release, { expected_version: again.version, target: 'bot' }, bravo.cookie)).status, 200)
+    const bot = (await chat.load(handoffRef))!
+    assert.equal(bot.owner, 'bot')
+    assert.equal(bot.ownerRef, null)
+    assert.equal(BigInt(bot.version), BigInt(again.version) + 1n)
+
     // Already-dispatched action preserved while undispatched action is cancelled on takeover.
     stage('ops_takeover_action_preservation')
     const eligibleDate = deliveryWindow(new Date()).find(d => d.eligible)!.date

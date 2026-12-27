@@ -282,7 +282,7 @@ export function createSandboxDesk(store: DeskStore, validate?: ReturnType<typeof
           if (!row || !eligible(row) || !supportsOpening(row.reasonCode) || row.sequence !== '1')
             throw Error('Assignment unavailable')
           await event(db, row, 'conversation_started')
-          if (!await openingMessage(db, config, row, openingCopy(row.reasonCode, row.language), false))
+          if (!await openingMessage(db, config, row, openingCopy(row.reasonCode, row.language, row.brand), false))
             throw Error('Opening unavailable')
           const opened = await readConversation(db, ref)
           if (!opened) throw Error('Opening unavailable')

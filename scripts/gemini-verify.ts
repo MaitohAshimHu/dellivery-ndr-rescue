@@ -37,11 +37,18 @@ export async function verifyGemini(args: string[]) {
   const budget = () => ({ deadlineMs: Date.now() + 5000, signal: AbortSignal.timeout(5000) })
   let deterministicClarifications = 0
   let expectedTopics = 0
+  const diagnostics = []
   for (const sample of samples) {
     const deterministic = interpret(sample.text, syntheticClock)
     if (deterministic.kind === 'unknown' || deterministic.kind === 'invalid') deterministicClarifications++
     const hint = prepareSchedulingHint(sample.text, syntheticClock, deterministic)
     if (hint && await client.suggest(hint, budget()) === sample.topic) expectedTopics++
+    if (live) {
+      const diagnostic = client.diagnostic()
+      diagnostics.push(diagnostic)
+      if (diagnostic?.outcome !== 'suggested') return { ok: false, mode: 'live_synthetic',
+        failure: diagnostic?.outcome ?? 'invalid_input', ...diagnostic, diagnostics, ...client.stats() }
+    }
   }
   let offline
   if (!live) {
@@ -57,7 +64,7 @@ export async function verifyGemini(args: string[]) {
   return {
     ok: expectedTopics === samples.length && (offline?.ok ?? true),
     mode: live ? 'live_synthetic' : 'simulated_integration',
-    cases: samples.length, deterministicClarifications, expectedTopics, ...(offline ? { offline } : {}),
+    ...(live ? { diagnostics } : {}), cases: samples.length, deterministicClarifications, expectedTopics, ...(offline ? { offline } : {}),
     ...client.stats(),
   }
 }
