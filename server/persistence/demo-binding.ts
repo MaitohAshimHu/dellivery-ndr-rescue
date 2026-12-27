@@ -2,6 +2,25 @@ import type { Config } from './protection.ts'
 
 export const localSyntheticTenant = 'demo-ops-local'
 export const reviewerTenant = 'demo-reviewer-synthetic'
+export const exerciseSeconds = 1800
+const publicDemoPrefix = 'demo-public-'
+const uuidV4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
+
+export function publicDemoTenant(id: string) {
+  if (!uuidV4.test(id)) throw Error('Invalid exercise identity')
+  return publicDemoPrefix + id
+}
+
+export function isPublicDemoTenant(tenant: string) {
+  return tenant.startsWith(publicDemoPrefix) && uuidV4.test(tenant.slice(publicDemoPrefix.length))
+}
+
+// A reserved name can only *deny* remote capabilities. Guest authorization separately
+// requires a live session and a verified fingerprint in the private temporary store.
+export function providerExcluded(tenant?: string) {
+  return tenant === reviewerTenant || (typeof tenant === 'string' && isPublicDemoTenant(tenant))
+}
+
 const disposableDatabasePattern = /^\/rescue_(?:demo|test)(?:_[a-z0-9_]+)?$/
 
 export function validateSyntheticDatabaseUrl(raw: string | undefined, requireNumericLoopback = false): URL {
@@ -27,4 +46,8 @@ export function syntheticAutoCase(config: Config, tenant: string, number: string
     awb: 'AWBAUTO' + number,
     customerRef: config.digest('customer', tenant, 'synthetic-auto-customer-' + number),
   }
+}
+
+export function isSandboxDesk(tenant: string) {
+  return /^sandbox-desk-[a-f0-9]{64}$/.test(tenant)
 }

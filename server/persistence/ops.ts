@@ -294,6 +294,7 @@ function summarizeProposal(store: Store, tenant: string, conversationId: string,
 }
 
 async function fetchDetailInClient(client: PoolClient, store: Store, session: OperatorSession, conversationId: string): Promise<OpsConversationDetail | null> {
+  if (session.caseIds && !session.caseIds.includes(conversationId)) return null
   const { rows: [row] } = await client.query<RawDetailRow>(
     `SELECT c.conversation_id,n.ndr_id,n.awb,n.brand,n.reason_code,n.preferred_language,n.status AS ndr_status,
       c.language,c.state,c.close_reason,c.owner,c.owner_ref,n.attempted_at,c.updated_at,
@@ -461,6 +462,7 @@ export function opsStore(
       let operatorParam: string | undefined
       const opParam = () => (operatorParam ??= add(session.operatorId))
       const conditions: string[] = ['c.tenant_id=$1', "c.scope='demo'"]
+      if (session.caseIds) conditions.push(`c.conversation_id=ANY(${add(session.caseIds)}::uuid[])`)
       const suppressed = suppressionExpr('$2')
       const needsReview = `(c.state='needs_review' OR ${uncertainOrBlockedActionExpr} OR ${reviewJobExpr})`
 
@@ -532,7 +534,7 @@ export function opsStore(
             (${needsReview}) AS is_review
           FROM conversations c
           JOIN ndr_events n USING (tenant_id,ndr_id)
-          WHERE c.tenant_id=$1 AND c.scope='demo'
+          WHERE c.tenant_id=$1 AND c.scope='demo' AND ($4::uuid[] IS NULL OR c.conversation_id=ANY($4))
         )
         SELECT
           count(*)::text AS "all",
@@ -543,13 +545,13 @@ export function opsStore(
           count(*) FILTER (WHERE state='resolved')::text AS resolved,
           count(*) FILTER (WHERE is_suppressed OR close_reason='stop')::text AS suppressed
         FROM scoped`,
-        [session.tenant, policy, session.operatorId],
+        [session.tenant, policy, session.operatorId, session.caseIds ?? null],
       )
       const brandsResult = await client.query<{ brand: string }>(
         `SELECT DISTINCT n.brand FROM conversations c JOIN ndr_events n USING (tenant_id,ndr_id)
-         WHERE c.tenant_id=$1 AND c.scope='demo' AND n.brand IS NOT NULL AND n.brand<>''
+         WHERE c.tenant_id=$1 AND c.scope='demo' AND ($2::uuid[] IS NULL OR c.conversation_id=ANY($2)) AND n.brand IS NOT NULL AND n.brand<>''
          ORDER BY n.brand LIMIT 50`,
-        [session.tenant],
+        [session.tenant, session.caseIds ?? null],
       )
 
       const hasMore = rowsResult.rows.length > limit
@@ -590,6 +592,7 @@ export function opsStore(
   ): Promise<{ kind: 'unauthorized' } | { kind: 'missing' } | { kind: 'ok'; data: OpsMessagesResponse }> {
     const limit = input.limit ?? defaultMessagesLimit
     const result = await withReadSession(token, async (client, session) => {
+      if (session.caseIds && !session.caseIds.includes(conversationId)) return null
       const check = await client.query('SELECT 1 FROM conversations WHERE tenant_id=$1 AND scope=\'demo\' AND conversation_id=$2',
         [session.tenant, conversationId])
       if (!check.rowCount) return null
@@ -681,6 +684,7 @@ export function opsStore(
   ): Promise<{ kind: 'unauthorized' } | { kind: 'missing' } | { kind: 'ok'; data: OpsTimelineResponse }> {
     const limit = input.limit ?? defaultTimelineLimit
     const result = await withReadSession(token, async (client, session) => {
+      if (session.caseIds && !session.caseIds.includes(conversationId)) return null
       const { rows: [conv] } = await client.query<{ ndr_id: string }>(
         `SELECT ndr_id FROM conversations WHERE tenant_id=$1 AND scope='demo' AND conversation_id=$2`,
         [session.tenant, conversationId],
@@ -744,6 +748,7 @@ export function opsStore(
     expectedVersion: string,
   ): Promise<OpsTakeoverResult> {
     return withLockedOperator<OpsTakeoverResult>(token, precheck, async (client, session) => {
+      if (session.caseIds && !session.caseIds.includes(conversationId)) return { kind: 'missing' }
       const ref = { tenant: session.tenant, scope: 'demo' as const, id: conversationId }
       const row = await readConversation(client, ref, true)
       if (!row) return { kind: 'missing' }
@@ -777,6 +782,7 @@ export function opsStore(
     language?: OpsLanguage,
   ): Promise<OpsReplyResult> {
     return withLockedOperator<OpsReplyResult>(token, precheck, async (client, session) => {
+      if (session.caseIds && !session.caseIds.includes(conversationId)) return { kind: 'missing' }
       const ref = { tenant: session.tenant, scope: 'demo' as const, id: conversationId }
       const row = await readConversation(client, ref, true)
       if (!row) return { kind: 'missing' }

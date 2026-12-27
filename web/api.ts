@@ -1,3 +1,4 @@
+import { browserRequest } from './public-demo.ts'
 import { opsMetricsResponseSchema, type OpsMetricsResponse } from '../shared/ops.ts'
 import type {
   OpsConversationDetail,
@@ -48,7 +49,7 @@ export class ApiError extends Error {
 async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   let response: Response
   try {
-    response = await fetch(url, {
+    response = await browserRequest(url, {
       ...init,
       credentials: 'same-origin',
       cache: 'no-store',

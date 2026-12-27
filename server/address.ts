@@ -26,6 +26,11 @@ export function parseAddress(text: string, draft: Draft): Draft | null {
   if (/[\p{Cc}\p{Cf}\p{Cs}?]/u.test(text)) return null
   // Normalize only the prefix. Address values retain their original script and case.
   text = addressText(text)
+  // Never turn an intent, question or negation into a positional field.
+  if (/^(?:मेरा पता|मैं अपना|पता (?:गलत|बदल)|என் முகவரி|முகவரியை|i (?:want|need)|please |why |where |when |what |how |don't |do not |stop |mera pata|mujhe |पता नहीं|मुझे पता नहीं)/iu.test(text)) return null
+  // An explicit correction replaces the line without moving the field cursor.
+  const street = /^my (?:new |correct )?address is (\d{1,3} [^,;|]+)$/iu.exec(text)
+  if (street) return field.safeParse(street[1]).success ? { line: street[1] } : null
   const parts = text.split(/[;|]/u.test(text) ? /\s*[;|]\s*/u : /\s*,\s*/u)
   const result: Draft = {}
   if (/[:=]/u.test(text)) {
@@ -39,8 +44,11 @@ export function parseAddress(text: string, draft: Draft): Draft | null {
   } else if (parts.length === 4) {
     const [line, landmark, city, pin] = parts
     Object.assign(result, { line, landmark, city, pin })
+  } else if (parts.length <= 3 && /^(?:house|flat|plot|building|door|मकान|घर|வீடு)\s*(?:no\.?\s*)?[\p{N}#]/iu.test(text)) {
+    if (parts.some(part => !part)) return null
+    result.line = text
   } else if (parts.length === 1) {
-    const name = pin.safeParse(text).success && draft.line ? 'pin' : missing(draft)
+    const name = pin.safeParse(text).success ? 'pin' : /^(?:near |opposite |पास |அருகில் )/iu.test(text) ? 'landmark' : missing(draft)
     if (!name || /^(?:ok|no|thanks|haan|हाँ|ஆம்|retry|status)$/iu.test(text)) return null
     result[name] = text
   } else return null

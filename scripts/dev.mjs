@@ -1,14 +1,16 @@
+import { configuredBrowserAuth } from '../server/browser-auth.ts'
 import { startPolling } from '../server/tms/poll.ts'
 import { serve } from '@hono/node-server'
 import { createServer } from 'vite'
 import { createApp } from '../server/app.ts'
-import { startDemoAutomation } from '../server/demo-automation.ts'
+import { startDemoAutomation, startSandboxMaintenance } from '../server/demo-automation.ts'
 import { startOptOutWorkers, stopOptOutWorkers } from '../server/eval.ts'
-import { isSpaRoute } from '../shared/ops.ts'
+import { isSpaRoute, operatorChatId } from '../shared/ops.ts'
 
 const devAssetPrefixes = ['/web/', '/shared/', '/node_modules/', '/@vite/', '/@id/']
 const port = Number(process.env.PORT || 3000)
-const api = serve({ fetch: createApp().fetch, port, hostname: '127.0.0.1' })
+const browser = configuredBrowserAuth()
+const api = serve({ fetch: createApp(undefined, undefined, browser).fetch, port, hostname: '127.0.0.1' })
 const vite = await createServer({
   plugins: [{
     name: 'explicit-spa-routes',
@@ -17,7 +19,7 @@ const vite = await createServer({
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
         if (pathname.startsWith('/api/') || pathname === '/api' ||
             devAssetPrefixes.some(prefix => pathname.startsWith(prefix)) ||
-            isSpaRoute(pathname)) {
+            (isSpaRoute(pathname) && (!operatorChatId(pathname) || browser?.sandboxOperatorId))) {
           return next()
         }
         res.statusCode = 404
@@ -44,6 +46,7 @@ try {
 const pollTimer = startPolling()
 startOptOutWorkers()
 const demoAutomation = startDemoAutomation()
+const stopSandbox = startSandboxMaintenance(browser?.sandboxDesk)
 
 let shuttingDown = false
 const shutdown = () => {
@@ -58,6 +61,7 @@ const shutdown = () => {
   failsafe.unref()
   void Promise.allSettled([
     demoAutomation?.stop(),
+    stopSandbox?.(),
     new Promise(resolve => api.close(() => resolve())),
     vite.close(),
   ]).finally(() => {

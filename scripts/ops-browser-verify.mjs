@@ -52,9 +52,16 @@ function fixtures(id, language) {
     if (path.endsWith('/messages')) return Response.json({ ...page, messages: messages.map(m => ({
       ...m, actor: m.sender, actor_label: { human: 'Operator', assistant: 'Assistant', customer: 'Customer' }[m.sender],
     })) })
-    if (path.endsWith('/timeline')) return Response.json({ events: [], newest_event_id: null })
-    if (path.endsWith(id)) return Response.json({ conversation: {
-      ...items[0], actions: [], jobs: [], permissions: { can_reply: true }, ndr_status: 'Open',
+    const selected = items.find(item => path.includes(item.conversation_id))
+    if (path.endsWith('/timeline')) return Response.json({
+      events: selected === items[2] ? [] : [{ event_id: '1', summary: 'Audit ' + selected.awb, actor_label: 'System', created_at: stamp(3) }],
+      newest_event_id: '1',
+    })
+    if (selected === items[1]) await new Promise(resolve => { window.releaseDetail = resolve })
+    if (selected === items[3]) return Response.json({}, { status: 503 })
+    if (selected === items[4]) return Response.json({ conversation: null })
+    if (selected) return Response.json({ conversation: {
+      ...selected, actions: [], jobs: [], permissions: { can_reply: true }, ndr_status: 'Open',
       current_language: 'en', preferred_language: 'en',
     } })
     throw Error('Unexpected request')
@@ -154,6 +161,27 @@ async function verify(customer = false) {
       await wait(() => find('.list-pane').offsetWidth)
     }
     layout()
+    if (innerWidth >= 1280) {
+      const context = () => find('.context-pane').textContent
+      const choose = n => document.querySelectorAll('.conv-row')[n - 1].click()
+      check(context().includes('Audit AWBDEMO001'), 'missing first timeline')
+      choose(2)
+      await wait(() => window.releaseDetail)
+      check(!context().includes('AWBDEMO') && !find('.timeline-summary'), 'stale context while loading')
+      check(document.querySelectorAll('.chat-pane').length === 1 && document.querySelectorAll('.context-pane').length === 1, 'duplicate case panels')
+      choose(3)
+      await wait(() => context().includes('AWBDEMO003'))
+      window.releaseDetail()
+      await new Promise(resolve => setTimeout(resolve, 80))
+      check(context().includes('AWBDEMO003') && !find('.timeline-summary'), 'slow response replaced selection')
+      for (const n of [4, 5]) {
+        choose(n)
+        await wait(() => find('.chat-pane').textContent.includes('Unable to load'))
+        check(!context().includes('AWBDEMO') && !find('.timeline-summary'), 'stale error context')
+        choose(1)
+        await wait(() => context().includes('Audit AWBDEMO001'))
+      }
+    }
     check(find('.queue-picker').offsetWidth || find('.queue-nav').offsetWidth, 'queues unavailable')
     toggle.click()
     await wait(() => find('.overview'))

@@ -11,12 +11,14 @@ import {
 } from '../shared/ops.ts'
 import { checkOperatorMessagePolicy, getOperatorTemplateText } from '../shared/ops-templates.ts'
 import type { OperatorSession } from './persistence/browser-operators.ts'
+import { customerAuth } from './persistence/browser-customers.ts'
 import { decodeCursor, opsStore } from './persistence/ops.ts'
 import type { Store } from './persistence/records.ts'
 import type { PoolClient } from 'pg'
 
 export type OpsRouteOptions = {
   store: Store
+  sandboxOperatorId?: string
   operatorCookie: string
   resolveOperator: (token?: string) => Promise<OperatorSession | null>
   resolveOperatorInTransaction: (client: PoolClient, token?: string, lock?: boolean) => Promise<OperatorSession | null>
@@ -79,6 +81,12 @@ export function opsRoutes(options: OpsRouteOptions) {
     const result = await ops.detail(options.cookieToken(c, options.operatorCookie), id)
     if (result.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
     if (result.kind === 'missing') return c.json({ error: 'missing' }, 404)
+    if (options.sandboxOperatorId && !result.conversation.suppressed && !result.conversation.closed_at) {
+      const token = options.cookieToken(c, options.operatorCookie)
+      const authorized = await customerAuth(options.store, options.sandboxOperatorId)
+        .resolveInTransaction(options.store.pool, token, false, id)
+      if (authorized) result.conversation.permissions.can_open_sandbox_chat = true
+    }
     return c.json({ conversation: result.conversation })
   })
 

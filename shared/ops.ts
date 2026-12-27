@@ -298,6 +298,7 @@ export type OpsConversationDetail = OpsConversationSummary & {
   permissions: {
     can_take_over: boolean
     can_reply: boolean
+    can_open_sandbox_chat?: boolean
     read_only_reason: OpsReadOnlyReason
   }
 }
@@ -345,7 +346,21 @@ export type OpsSessionInfo = {
   tenant_id: string
 }
 
+export const reviewCaseHeader = 'X-Review-Case'
+
+export function reviewCaseId(pathname: string) {
+  const id = /^\/demo\/chat\/([^/]+)$/.exec(pathname)?.[1]
+  return id && uuidPattern.test(id) ? id.toLowerCase() : undefined
+}
+
+export function operatorChatId(pathname: string) {
+  const id = /^\/ops\/sandbox-chat\/([^/]+)$/.exec(pathname)?.[1]
+  return id && uuidPattern.test(id) ? id.toLowerCase() : undefined
+}
+
 export function isSpaRoute(pathname: string) {
+  if (operatorChatId(pathname)) return true
+  if (reviewCaseId(pathname) || pathname === '/demo/chat' || pathname === '/demo/ops') return true
   if (pathname === '/' || pathname === '/chat' || pathname === '/ops' || pathname === '/ops/login' || pathname === '/preview') return true
   const match = /^\/ops\/conversations\/([^/]+)$/.exec(pathname)
   return !!match && uuidPattern.test(match[1]!)

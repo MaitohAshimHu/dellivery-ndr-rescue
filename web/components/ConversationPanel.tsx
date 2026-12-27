@@ -12,6 +12,7 @@ import {
 import { StatusBadge } from './StatusBadge.tsx'
 
 export function ConversationPanel({
+  review,
   conversation,
   messages,
   hasOlder,
@@ -30,6 +31,7 @@ export function ConversationPanel({
   onSendText,
   onSendTemplate,
 }: {
+  review?: boolean
   conversation: OpsConversationDetail | null
   messages: OpsMessageItem[]
   hasOlder: boolean
@@ -188,6 +190,12 @@ export function ConversationPanel({
           </div>
         </div>
         <div className="chat-header-actions">
+          {(review || conversation.permissions.can_open_sandbox_chat) && !conversation.suppressed && (
+            <a className="btn btn-secondary btn-sm review-chat" href={(review ? '/demo/chat/' : '/ops/sandbox-chat/') + conversation.conversation_id}
+              target="_blank" rel="noopener noreferrer" aria-label="Open customer chat in a new tab">
+              Open customer chat
+            </a>
+          )}
           <button type="button" className="btn btn-secondary btn-xs tablet-context-toggle" onClick={onOpenContext}>
             Context
           </button>

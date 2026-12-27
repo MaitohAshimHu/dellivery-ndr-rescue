@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ApiError,
   getConversation,
@@ -62,7 +62,7 @@ export function OpsConsole({
   onSessionExpired,
   onLoggedOut,
 }: {
-  session: OpsSessionInfo
+  session: OpsSessionInfo | null
   overview: boolean
   routeConversationId: string | null
   onNavigate: (path: string) => void
@@ -83,7 +83,8 @@ export function OpsConsole({
   const [listError, setListError] = useState('')
 
   const [selectedId, setSelectedId] = useState<string | null>(routeConversationId)
-  const [detail, setDetail] = useState<OpsConversationDetail | null>(null)
+  const [loadedDetail, setDetail] = useState<OpsConversationDetail | null>(null)
+  const detail = loadedDetail?.conversation_id === selectedId ? loadedDetail : null
   const [messages, setMessages] = useState<OpsMessageItem[]>([])
   const [timeline, setTimeline] = useState<OpsTimelineItem[]>([])
   const [hasOlder, setHasOlder] = useState(false)
@@ -116,6 +117,7 @@ export function OpsConsole({
   const detailInFlightRef = useRef(false)
   const listEpochRef = useRef(0)
   const detailEpochRef = useRef(0)
+  const selectionEpoch = useRef(0)
   const listAbortRef = useRef<AbortController | null>(null)
   const detailAbortRef = useRef<AbortController | null>(null)
   const unmountedRef = useRef(false)
@@ -163,7 +165,7 @@ export function OpsConsole({
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setContextOpenTablet(false)
     setSelectedId(routeConversationId)
     if (routeConversationId) setMobilePane('chat')
@@ -288,6 +290,7 @@ export function OpsConsole({
         getTimeline(id, afterEventId ? { after_event_id: afterEventId } : {}, controller.signal),
       ])
       if (unmountedRef.current || epoch !== detailEpochRef.current || selectedIdRef.current !== id) return
+      if (detailRes.conversation?.conversation_id !== id) throw Error('Mismatched conversation')
       setDetail(detailRes.conversation)
       if (opts.full) {
         setMessages(messagesRes.messages)
@@ -346,10 +349,10 @@ export function OpsConsole({
     const id = selectedIdRef.current
     if (!id || !oldestSeq || loadingOlder) return
     setLoadingOlder(true)
-    const epoch = detailEpochRef.current
+    const epoch = selectionEpoch.current
     try {
       const res = await getMessages(id, { before_seq: oldestSeq })
-      if (unmountedRef.current || selectedIdRef.current !== id || detailEpochRef.current !== epoch) return
+      if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
       setMessages(prev => {
         const seen = new Set(prev.map(m => m.sequence))
         return [...res.messages.filter(m => !seen.has(m.sequence)), ...prev]
@@ -358,13 +361,14 @@ export function OpsConsole({
       setHasOlder(res.has_older)
       setOldestSeq(curr => minBigIntString(curr, res.oldest_seq))
     } catch (err) {
+      if (unmountedRef.current || selectionEpoch.current !== epoch) return
       if (err instanceof ApiError && err.kind === 'unauthorized') {
         handleUnauthorized()
         return
       }
       setDetailError('Unable to load older messages. Retry shortly.')
     } finally {
-      setLoadingOlder(false)
+      if (selectionEpoch.current === epoch) setLoadingOlder(false)
     }
   }, [oldestSeq, loadingOlder, handleUnauthorized])
 
@@ -372,7 +376,13 @@ export function OpsConsole({
     void fetchList({ reset: true })
   }, [filters, fetchList])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    newestSeqRef.current = null
+    newestEventIdRef.current = null
+    selectionEpoch.current++
+    setSending(false)
+    setTakingOver(false)
+    setLoadingOlder(false)
     setDetail(null)
     setMessages([])
     setTimeline([])
@@ -472,18 +482,20 @@ export function OpsConsole({
 
   const handleTakeOver = async () => {
     if (!detail || takingOver) return
+    const epoch = selectionEpoch.current
     const id = detail.conversation_id
     setTakingOver(true)
     setDetailError('')
     setDetailNotice('')
     try {
       const res = await takeOverConversation(id, detail.version)
-      if (unmountedRef.current || selectedIdRef.current !== id) return
+      if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
+      if (res.conversation.conversation_id !== id) throw Error('Mismatched conversation')
       setDetail(res.conversation)
       setDetailNotice(res.changed ? 'You now own this conversation.' : 'You already own this conversation.')
       await Promise.all([fetchList({ silent: true }), fetchSelected(id, { silent: true })])
     } catch (err) {
-      if (unmountedRef.current || selectedIdRef.current !== id) return
+      if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
       if (err instanceof ApiError && err.kind === 'unauthorized') {
         handleUnauthorized()
         return
@@ -504,12 +516,13 @@ export function OpsConsole({
         await fetchSelected(id, { silent: true })
       }
     } finally {
-      setTakingOver(false)
+      if (selectionEpoch.current === epoch) setTakingOver(false)
     }
   }
 
   const sendReply = async (action: { kind: 'text'; text: string } | { kind: 'template'; templateId: OpsTemplateId; language: OpsLanguage }) => {
     if (!detail || sending) return
+    const epoch = selectionEpoch.current
     const id = detail.conversation_id
     setSending(true)
     setDetailError('')
@@ -518,7 +531,7 @@ export function OpsConsole({
       const res = action.kind === 'text'
         ? await sendTextReply(id, detail.version, action.text)
         : await sendTemplateReply(id, detail.version, action.templateId, action.language)
-      if (unmountedRef.current || selectedIdRef.current !== id) return
+      if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
       setMessages(prev => prev.some(m => m.sequence === res.message.sequence)
         ? prev
         : [...prev, res.message].sort((a, b) => compareBigIntStrings(a.sequence, b.sequence)))
@@ -531,7 +544,7 @@ export function OpsConsole({
       }
       await Promise.all([fetchList({ silent: true }), fetchSelected(id, { silent: true })])
     } catch (err) {
-      if (unmountedRef.current || selectedIdRef.current !== id) return
+      if (unmountedRef.current || selectedIdRef.current !== id || selectionEpoch.current !== epoch) return
       if (err instanceof ApiError && err.kind === 'unauthorized') {
         handleUnauthorized()
         return
@@ -558,7 +571,7 @@ export function OpsConsole({
         await fetchSelected(id, { silent: true })
       }
     } finally {
-      setSending(false)
+      if (selectionEpoch.current === epoch) setSending(false)
     }
   }
 
@@ -593,7 +606,7 @@ export function OpsConsole({
       />
 
       {overview && (
-        <OpsOverview state={metrics} refresh={() => void polling.current?.refresh()} />
+        <OpsOverview guest={!session} state={metrics} refresh={() => void polling.current?.refresh()} />
       )}
 
       <nav className="mobile-tabs" aria-label="Workspace view">
@@ -639,9 +652,10 @@ export function OpsConsole({
         onRetry={() => void fetchList({ reset: true })}
       />
 
-      <ConversationPanel
+      <ConversationPanel key={'chat-' + selectedId}
+        review={session === null}
         conversation={detail}
-        messages={messages}
+        messages={detail ? messages : []}
         hasOlder={hasOlder}
         loading={detailLoading}
         loadingOlder={loadingOlder}
@@ -664,9 +678,9 @@ export function OpsConsole({
         onSendTemplate={(templateId, language) => void sendReply({ kind: 'template', templateId, language })}
       />
 
-      <ContextPanel
+      <ContextPanel key={'context-' + selectedId}
         conversation={detail}
-        timeline={timeline}
+        timeline={detail ? timeline : []}
         onCloseMobile={() => setContextOpenTablet(false)}
       />
     </div>

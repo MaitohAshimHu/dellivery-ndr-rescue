@@ -1,9 +1,16 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
+import { exerciseSeconds } from './demo-binding.ts'
 
 type Environment = Record<string, string | undefined>
+export type ConfigUse = 'all' | 'browser' | 'sandbox' | 'ingestion' | 'quota'
 type Purpose = 'credential' | 'message' | 'proposal' | 'action'
 type Identity = 'tenant' | 'quota' | 'customer' | 'shipment' | 'ndr' | 'continuation' | 'lookup'
   | 'browser-operator' | 'browser-customer' | 'browser-grant' | 'browser-login'
+
+// Minimum scheduling/completion headroom inside the authoritative 30-minute assignment lifetime
+// (4 maintenance intervals at 15 s each for reminder execution, handoff scheduling and handoff).
+export const sandboxMinHeadroomMs = 60_000
+export const maxSandboxReminderBudgetMs = exerciseSeconds * 1000 - sandboxMinHeadroomMs
 
 export class ConfigurationError extends Error {
   readonly variables: string[]
@@ -24,16 +31,24 @@ function key(env: Environment, name: 'IDENTITY_HMAC_KEY' | 'DATA_ENCRYPTION_KEY'
 
 export const policy = 'delivery-chat'
 
-export function persistenceConfig(env: Environment = process.env, use: 'all' | 'ingestion' | 'quota' = 'all') {
+export function persistenceConfig(env: Environment = process.env, use: ConfigUse = 'all') {
   const identity = key(env, 'IDENTITY_HMAC_KEY')
   const encryption = key(env, 'DATA_ENCRYPTION_KEY')
   if (identity.equals(encryption)) throw new ConfigurationError(['IDENTITY_HMAC_KEY', 'DATA_ENCRYPTION_KEY'])
 
-  function duration(name: string, fallback: number) {
-    if (use === 'quota' || (use === 'ingestion' && name !== 'MESSAGE_RETENTION_DAYS')) return fallback
+  function duration(name: string, fallback: number, enabled: boolean) {
+    if (!enabled) return fallback
     const value = env[name] ?? String(fallback)
     if (!/^[1-9]\d*$/.test(value) || Number(value) > 2147483647) throw new ConfigurationError([name])
     return Number(value)
+  }
+
+  const normalDurations = use === 'all' || use === 'browser' || use === 'sandbox'
+  const sandboxDurations = use === 'all' || use === 'sandbox'
+  const sandboxReminderMs = duration('SANDBOX_DESK_REMINDER_DELAY_MS', 600000, sandboxDurations)
+  const sandboxHandoffMs = duration('SANDBOX_DESK_HANDOFF_DELAY_MS', 600000, sandboxDurations)
+  if (sandboxDurations && sandboxReminderMs + sandboxHandoffMs > maxSandboxReminderBudgetMs) {
+    throw new ConfigurationError(['SANDBOX_DESK_REMINDER_DELAY_MS', 'SANDBOX_DESK_HANDOFF_DELAY_MS'])
   }
 
   function derive(master: Buffer, purpose: string) {
@@ -80,11 +95,13 @@ export function persistenceConfig(env: Environment = process.env, use: 'all' | '
     customer,
     seal,
     open,
-    credentialSeconds: duration('EVALUATOR_CREDENTIAL_TTL_SECONDS', 3888000),
-    sessionSeconds: duration('EVALUATOR_SESSION_TTL_SECONDS', 3888000),
-    retentionDays: duration('MESSAGE_RETENTION_DAYS', 45),
-    reminderMs: duration('REMINDER_DELAY_MS', 900000),
-    handoffMs: duration('HANDOFF_DELAY_MS', 900000),
+    credentialSeconds: duration('EVALUATOR_CREDENTIAL_TTL_SECONDS', 3888000, normalDurations),
+    sessionSeconds: duration('EVALUATOR_SESSION_TTL_SECONDS', 3888000, normalDurations),
+    retentionDays: duration('MESSAGE_RETENTION_DAYS', 45, use !== 'quota'),
+    reminderMs: duration('REMINDER_DELAY_MS', 900000, normalDurations),
+    handoffMs: duration('HANDOFF_DELAY_MS', 900000, normalDurations),
+    sandboxReminderMs,
+    sandboxHandoffMs,
   }
 }
 

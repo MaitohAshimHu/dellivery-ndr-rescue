@@ -7,7 +7,7 @@ const copy = {
     rto: 'Return this shipment to the sender? If it is returned, this delivery will end.',
     confirm: 'Reply with',
     paymentInfo: 'For prepaid conversion, ask me to switch to prepaid. The transport system sends the payment link.',
-    clarify: 'Do you mean you did not place this order, or that you want to refuse delivery?',
+    clarify: 'I understand you did not place this order. Could someone else in your household have ordered it?',
     reconsider: 'I’ve noted that you still want the delivery. Please contact the seller to arrange another attempt.',
     reconsiderPending: 'I’ve recorded that you still want the delivery for review. A new attempt has yet to be arranged.',
     processing: 'This change is still being processed. You can send the same confirmation to check its status.',
@@ -22,7 +22,7 @@ const copy = {
     rto: 'Shipment sender ko lauta dein? Wapas hone par yeh delivery band ho jayegi.',
     confirm: 'Jawaab dein',
     paymentInfo: 'Prepaid ke liye prepaid mein badalne ko kahein. Payment link transport system bhejta hai.',
-    clarify: 'Kya aapne yeh order nahi kiya tha, ya aap delivery lene se mana kar rahe hain?',
+    clarify: 'Kya aapke ghar mein kisi aur ne yeh order kiya ho sakta hai?',
     reconsider: 'Maine note kiya hai ki aap delivery chahte hain. Dobara delivery ke liye seller se baat karein.',
     reconsiderPending: 'Maine review ke liye darj kiya hai ki aap delivery chahte hain. Nayi delivery abhi tay nahi hai.',
     processing: 'Yeh badlaav abhi process ho raha hai. Status jaanne ke liye wahi confirmation bhejein.',
@@ -37,7 +37,7 @@ const copy = {
     rto: 'क्या शिपमेंट प्रेषक को लौटा दें? लौटने पर यह डिलीवरी समाप्त हो जाएगी।',
     confirm: 'जवाब में लिखें',
     paymentInfo: 'प्रीपेड के लिए भुगतान का तरीका बदलने को कहें। भुगतान लिंक परिवहन प्रणाली भेजती है।',
-    clarify: 'क्या आपने यह ऑर्डर नहीं किया था, या आप डिलीवरी लेने से मना करना चाहते हैं?',
+    clarify: 'क्या आपके घर में किसी और ने यह ऑर्डर किया हो सकता है?',
     reconsider: 'मैंने दर्ज किया है कि आप डिलीवरी चाहते हैं। दोबारा डिलीवरी के लिए विक्रेता से संपर्क करें।',
     reconsiderPending: 'समीक्षा के लिए दर्ज किया गया है कि आप डिलीवरी चाहते हैं। नई डिलीवरी अभी तय नहीं हुई है।',
     processing: 'इस बदलाव पर कार्रवाई चल रही है। स्थिति जानने के लिए वही पुष्टि फिर भेजें।',
@@ -52,7 +52,7 @@ const copy = {
     rto: 'இந்தப் பார்சலை அனுப்பியவரிடமே திருப்பி அனுப்பவா? திருப்பியனுப்பினால் இந்த டெலிவரி முடிவடையும்.',
     confirm: 'இவ்வாறு பதிலளிக்கவும்',
     paymentInfo: 'முன்பணமாக மாற்றச் சொல்லுங்கள். கட்டண இணைப்பை போக்குவரத்து அமைப்பு அனுப்பும்.',
-    clarify: 'இந்த ஆர்டரை நீங்கள் செய்யவில்லையா, அல்லது டெலிவரியைப் பெற மறுக்கிறீர்களா?',
+    clarify: 'உங்கள் வீட்டில் வேறு யாராவது இந்த ஆர்டரைச் செய்திருக்க முடியுமா?',
     reconsider: 'நீங்கள் டெலிவரியை விரும்புவதாகப் பதிவு செய்துள்ளோம். மீண்டும் டெலிவரி செய்ய விற்பனையாளரைத் தொடர்புகொள்ளுங்கள்.',
     reconsiderPending: 'நீங்கள் டெலிவரியை விரும்புவதாக மதிப்பாய்வுக்குப் பதிவு செய்துள்ளோம். புதிய டெலிவரி இன்னும் ஏற்பாடு செய்யப்படவில்லை.',
     processing: 'இந்த மாற்றம் செயலாக்கத்தில் உள்ளது. அதன் நிலையை அறிய அதே உறுதிப்படுத்தலை மீண்டும் அனுப்புங்கள்.',
@@ -97,11 +97,11 @@ export function deliveryConfirmation(text: string) {
 }
 
 export function requestsPrepaid(words: string) {
-  return /^(?:switch to prepaid|convert to prepaid|i want to pay online|i want prepaid|change (?:the )?payment (?:mode|method) to prepaid|make it prepaid|prepaid kar do|prepaid karo|प्रीपेड कर दें|प्रीपेड में बदलें|முன்பணமாக மாற்றுங்கள்)$/u.test(words)
+  return /^(?:switch to prepaid|convert to prepaid|(?:i want to |i would like to |i'd like to )?pay (?:online|by link)|send (?:me )?(?:a |the )?payment link|online pay karna hai|ऑनलाइन भुगतान करना है|ஆன்லைனில் பணம் செலுத்த வேண்டும்|i want prepaid|change (?:the )?payment (?:mode|method) to prepaid|make it prepaid|prepaid kar do|prepaid karo|प्रीपेड कर दें|प्रीपेड में बदलें|முன்பணமாக மாற்றுங்கள்)$/u.test(words)
 }
 
 export function requestsReturn(words: string) {
-  return /^(?:i refuse(?: (?:this|the) delivery)?|i (?:do not|don't) want (?:(?:this|the) )?delivery|refuse(?: delivery)?|reject delivery|return to sender|return (?:this|the) (?:shipment|parcel)|rto|delivery nahi chahiye|delivery lene se mana karta hoon|डिलीवरी नहीं चाहिए|டெலிவரி வேண்டாம்|டெலிவரியை மறுக்கிறேன்)$/u.test(words)
+  return /^(?:i refuse(?: (?:this|the) delivery)?|i (?:do not|don't) want (?:(?:this|the) )?delivery|refuse(?: delivery)?|reject delivery|return to sender|(?:(?:i want to|i would like to|i'd like to) )?(?:return (?:it|(?:this|the) (?:shipment|parcel|order|product))|send it back)|wapas bhej do|वापस भेज(?:ें| दो)|திருப்பி அனுப்புங்கள்|rto|delivery nahi chahiye|delivery lene se mana karta hoon|डिलीवरी नहीं चाहिए|டெலிவரி வேண்டாம்|டெலிவரியை மறுக்கிறேன்)$/u.test(words)
 }
 
 export function withdrawsDeliveryChange(words: string, kind: ConfirmedDeliveryAction) {

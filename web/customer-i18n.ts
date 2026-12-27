@@ -59,6 +59,11 @@ export type CustomerCopy = {
   stopScreenTitle: string
   stopScreenBody: string
   stopScreenNote: string
+  demoOpeningChat: string
+  demoUnavailableNotice: string
+  demoUnavailableHelp: string
+  staffUnavailableNotice: string
+  staffUnavailableHelp: string
   enterNewCode: string
   signOut: string
   signingOut: string
@@ -154,6 +159,11 @@ const en: CustomerCopy = {
   stopScreenTitle: 'Messages stopped',
   stopScreenBody: 'You will not receive further messages for this delivery conversation.',
   stopScreenNote: 'Your conversation history and drafts have been cleared from this view.',
+  demoOpeningChat: 'Opening chat…',
+  demoUnavailableNotice: 'This chat has stopped or your review has expired.',
+  demoUnavailableHelp: 'Open another case from the operations desk or end this review.',
+  staffUnavailableNotice: 'This conversation is no longer available or your session has expired.',
+  staffUnavailableHelp: 'Return to the operations console to open another eligible conversation or sign in again.',
   enterNewCode: 'Open another conversation',
   signOut: 'Sign out',
   signingOut: 'Signing out…',
@@ -236,6 +246,11 @@ const hinglish: CustomerCopy = {
   stopScreenTitle: 'Messages band ho gaye',
   stopScreenBody: 'Is delivery conversation ke liye aapko aage messages nahi bheje jayenge.',
   stopScreenNote: 'Aapki conversation history aur draft is screen se clear kar diye gaye hain.',
+  demoOpeningChat: 'Chat khul raha hai…',
+  demoUnavailableNotice: 'Yeh chat band ho gayi hai ya aapka review expire ho gaya hai.',
+  demoUnavailableHelp: 'Operations desk se dusra case kholein ya yeh review band karein.',
+  staffUnavailableNotice: 'Yeh conversation ab available nahi hai ya aapka session expire ho gaya hai.',
+  staffUnavailableHelp: 'Operations console par laut kar dusra eligible conversation kholein ya dobara sign in karein.',
   enterNewCode: 'Dusri conversation kholein',
   signOut: 'Sign out',
   signingOut: 'Sign out ho raha hai…',
@@ -321,6 +336,11 @@ const hi: CustomerCopy = {
   stopScreenTitle: 'संदेश रोक दिए गए',
   stopScreenBody: 'इस डिलीवरी बातचीत के लिए आपको आगे संदेश नहीं भेजे जाएँगे।',
   stopScreenNote: 'आपकी बातचीत का इतिहास और ड्राफ़्ट इस स्क्रीन से साफ़ कर दिए गए हैं।',
+  demoOpeningChat: 'चैट खुल रही है…',
+  demoUnavailableNotice: 'यह चैट बंद हो गई है या आपकी समीक्षा समाप्त हो गई है।',
+  demoUnavailableHelp: 'ऑपरेशन्स डेस्क से दूसरा केस खोलें या यह समीक्षा समाप्त करें।',
+  staffUnavailableNotice: 'यह बातचीत अब उपलब्ध नहीं है या आपका सत्र समाप्त हो गया है।',
+  staffUnavailableHelp: 'दूसरी उपयुक्त बातचीत खोलने या फिर से साइन इन करने के लिए ऑपरेशन्स कंसोल पर लौटें।',
   enterNewCode: 'अन्य बातचीत खोलें',
   signOut: 'साइन आउट',
   signingOut: 'साइन आउट हो रहा है…',
@@ -419,6 +439,11 @@ const ta: CustomerCopy = {
   stopScreenTitle: 'செய்திகள் நிறுத்தப்பட்டன',
   stopScreenBody: 'இந்த டெலிவரி உரையாடலுக்கு இனி செய்திகள் அனுப்பப்படமாட்டாது.',
   stopScreenNote: 'உங்கள் உரையாடல் வரலாறு மற்றும் வரைவுகள் இத்திரையிலிருந்து அழிக்கப்பட்டுள்ளன.',
+  demoOpeningChat: 'உரையாடல் திறக்கிறது…',
+  demoUnavailableNotice: 'இந்த உரையாடல் நிறுத்தப்பட்டது அல்லது உங்கள் மதிப்பாய்வு காலாவதியானது.',
+  demoUnavailableHelp: 'செயல்பாட்டு மேசையிலிருந்து மற்றொரு வழக்கைத் திறக்கவும் அல்லது இந்த மதிப்பாய்வை முடிக்கவும்.',
+  staffUnavailableNotice: 'இந்த உரையாடல் இனி கிடைக்கவில்லை அல்லது உங்கள் அமர்வு காலாவதியானது.',
+  staffUnavailableHelp: 'மற்றொரு தகுதியான உரையாடலைத் திறக்க அல்லது மீண்டும் உள்நுழைய செயல்பாட்டு கன்சோலுக்குத் திரும்பவும்.',
   enterNewCode: 'வேறொரு உரையாடலைத் திற',
   signOut: 'வெளியேறு',
   signingOut: 'வெளியேறுகிறது…',

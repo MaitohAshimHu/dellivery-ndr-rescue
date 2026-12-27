@@ -15,14 +15,14 @@ const metricsSql = `
     FROM conversations c
     LEFT JOIN messages m ON m.tenant_id=c.tenant_id AND m.conversation_id=c.conversation_id
       AND m.sequence_no=1 AND m.actor IN ('assistant','human') AND m.proposal_version IS NULL
-    WHERE c.tenant_id=$1 AND c.scope='demo'
+    WHERE c.tenant_id=$1 AND c.scope='demo' AND ($4::uuid[] IS NULL OR c.conversation_id=ANY($4))
     GROUP BY c.tenant_id,c.ndr_id
   ), confirmations AS (
     SELECT tenant_id,ndr_id,
       min(completed_at) FILTER (WHERE kind='rto') AS rto_confirmed_at,
       min(completed_at) FILTER (WHERE kind IN ('reattempt','address_update')) AS recovered_at
     FROM actions
-    WHERE tenant_id=$1 AND state='succeeded' AND outcome_code='confirmed'
+    WHERE tenant_id=$1 AND ($4::uuid[] IS NULL OR conversation_id=ANY($4)) AND state='succeeded' AND outcome_code='confirmed'
       AND dispatch_started_at IS NOT NULL AND (
         (kind='reattempt' AND payload_version=1)
         OR (kind='address_update' AND address_wire AND evidence_source IS NOT NULL)
@@ -48,7 +48,7 @@ const metricsSql = `
       SELECT DISTINCT target_ndr_id FROM suppressions
       WHERE tenant_id=$1 AND policy_scope=$2 AND target_type='ndr' AND target_ndr_id IS NOT NULL
     ) ndr_stop ON ndr_stop.target_ndr_id=n.ndr_id
-    WHERE n.tenant_id=$1 AND t.scope='demo' AND t.disabled_at IS NULL AND t.credential_fingerprint IS NOT NULL
+    WHERE n.tenant_id=$1 AND ($4::uuid[] IS NULL OR c.ndr_id IS NOT NULL) AND t.scope='demo' AND t.disabled_at IS NULL AND t.credential_fingerprint IS NOT NULL
   ), measured AS (
     SELECT *,
       supported AND available AND resolved_at IS NULL AS pending,
@@ -91,7 +91,7 @@ function rate(numerator: number, denominator: number) {
 }
 
 export async function readOpsMetrics(client: PoolClient, session: OperatorSession): Promise<OpsMetricsResponse> {
-  const { rows: [row] } = await client.query<MetricsRow>(metricsSql, [session.tenant, policy, openingReasons])
+  const { rows: [row] } = await client.query<MetricsRow>(metricsSql, [session.tenant, policy, openingReasons, session.caseIds ?? null])
   if (!row) throw Error('Metrics unavailable')
   return opsMetricsResponseSchema.parse({
     cohort: 'demo_all_time',

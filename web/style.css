@@ -106,6 +106,35 @@ input::placeholder, textarea::placeholder { color: var(--text-muted) }
 .public-main nav a::after { content: ''; position: absolute; inset: 0 }
 .public-main nav > div:hover a, .preview-link:hover { color: var(--accent) }
 .public-main nav span { display: block; color: var(--text-secondary); margin-top: 4px; font-size: 14px }
+.entry-links { display: flex; gap: 4px 20px; justify-content: space-between; align-items: baseline; flex-wrap: wrap }
+.login-card .demo-entry { border-top: 1px solid var(--border); padding-top: 18px; margin-top: 8px }
+.demo-entry button { font-weight: 560 }
+.demo-entry .inline-error { color: var(--danger); font-size: 14px }
+.demo-workspace .chat-header { flex-wrap: wrap }
+.demo-workspace .chat-header-actions { gap: 6px }
+.demo-workspace { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr) }
+.demo-workspace > :is(.customer-chat-backdrop, .ops-shell) { height: 100%; min-height: 0; padding-top: 0 }
+.demo-bar, .demo-bar nav, .demo-bar a { display: flex; align-items: center; gap: 7px }
+.demo-bar {
+  padding: calc(5px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 5px max(16px, env(safe-area-inset-left));
+  justify-content: space-between;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.demo-bar nav { gap: 22px }
+.demo-bar a { color: var(--danger); font-weight: 630 }
+.demo-bar :is(a, button) { min-height: 40px }
+.demo-bar :is(a, button):hover { text-decoration: underline }
+.demo-bar .inline-error { width: 100% }
+.demo-notice { text-align: center; padding: 48px 16px; overflow: auto }
+.demo-notice h2 { margin-bottom: 12px }
+@media (max-width: 740px) {
+  .demo-bar { gap: 0; text-align: center; justify-content: center; padding-bottom: 0 }
+  .demo-bar > div { width: 100%; font-size: 12px }
+  .demo-bar nav { justify-content: center; width: min(100%, 360px) }
+}
 .preview-link { display: inline-flex; align-items: center; min-height: 44px; gap: 9px; color: var(--text-muted); font-size: 14px }
 .login-main { display: flex; justify-content: center; padding: clamp(24px, 10vh, 120px) 16px }
 .login-card { background: white; width: min(100%, 422px); padding: clamp(22px, 5vw, 36px); border: 1px solid var(--border); border-radius: 14px; display: grid; gap: 12px }
@@ -716,4 +745,10 @@ input::placeholder, textarea::placeholder { color: var(--text-muted) }
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+.customer-typing { padding: .5rem .75rem; font-size: .85rem; color: var(--text-muted) }
+@media (prefers-reduced-motion: no-preference) {
+  .customer-typing span { display: inline-block; animation: typing-fade 1s ease-in-out infinite alternate }
+  @keyframes typing-fade { from { opacity: .3 } to { opacity: 1 } }
 }

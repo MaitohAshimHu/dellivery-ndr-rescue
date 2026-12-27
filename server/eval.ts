@@ -3,7 +3,7 @@ import { messageInput, startInput, startOutput, turnOutput } from '../shared/con
 import { conversationService, ConversationError } from './conversation.ts'
 import type { TurnBudget } from './conversation.ts'
 import { deliveryWorkerPass, startOptOutWorker } from './delivery-dispatch.ts'
-import { createGeminiInterpreter, type InterpretationClient } from './gemini.ts'
+import { defaultInterpreter, type InterpretationClient } from './gemini.ts'
 import { createDeliveryClient } from './tms/delivery-actions.ts'
 import { createPool } from './db.ts'
 import { configuredDemoCredential, demoProviderEnabled, type DemoCredentialBinding } from './persistence/credentials.ts'
@@ -31,7 +31,12 @@ const statuses = {
 } as const
 
 function defaultStore() {
-  const config = persistenceConfig()
+  const config = persistenceConfig(
+    process.env,
+    process.env.SANDBOX_DESK_ENABLED === 'true' && process.env.PUBLIC_DEMO_ENABLED !== 'true'
+      ? 'sandbox'
+      : 'browser',
+  )
   if (!process.env.DATABASE_URL?.trim()) throw new ConfigurationError(['DATABASE_URL'], true)
   let pool
   try {
@@ -51,7 +56,7 @@ function createDefaultDeliveryRuntime() {
 
 function createDefaultRuntime() {
   const { store, delivery } = defaultDeliveryRuntime()
-  return { ...createEvaluatorRuntime(store, fetch, sharedTmsReliability, createGeminiInterpreter()), delivery }
+  return { ...createEvaluatorRuntime(store, fetch, sharedTmsReliability, defaultInterpreter()), delivery }
 }
 
 export function createDemoClients(request: typeof fetch, reliability: SandboxReliability) {

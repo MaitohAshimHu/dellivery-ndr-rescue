@@ -2,9 +2,9 @@
 
 After a failed delivery, the operations desk has a short window to learn what the customer wants before a shipment starts its return. Dellivery NDR Rescue turns a non-delivery report (NDR) into a multilingual web conversation, checks the customer’s choice and records the confirmed instruction in the transport management system (TMS).
 
-**Core development through Phase 04 is complete and locally verified.** The [local acceptance baseline](docs/verification.md#local-acceptance-baseline) covers the web interfaces, durable reminders, human takeover, operational metrics and restart recovery.
+The [local acceptance baseline](docs/verification.md#local-acceptance-baseline) covers the web interfaces, durable reminders, human takeover, operational metrics and restart recovery.
 
-[Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Limitations](#known-limitations) · [AI usage](#ai-usage-log)
+[Test logins](#test-logins) · [Run locally](#run-locally) · [Verify the evaluator](#verify-the-evaluator) · [Architecture](ARCHITECTURE.md) · [Limitations](#known-limitations) · [AI usage](#ai-usage-log)
 
 ## Recovery workflow
 
@@ -30,7 +30,7 @@ STOP takes priority throughout the conversation, including during human ownershi
 
 ## Implemented capabilities
 
-Customer chat supports English, Hinglish, Hindi and Tamil. Customers can switch languages, correct a proposal, reply to an operator or stop contact.
+Customer chat supports English, Hinglish, Hindi and Tamil. Customers can ask about the failed attempt, choose a weekday in the IST window, switch languages, correct a proposal, reply to an operator or stop contact. Live tracking and arrival estimates are unavailable.
 
 | NDR reason | Customer path | Before the TMS changes |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ Customer chat supports English, Hinglish, Hindi and Tamil. Customers can switch 
 
 Operators can search and filter queues, inspect shipment history and action evidence, take over conversations and send reviewed templates or policy-checked replies. **Overview** shows [all-time demo metrics](docs/ops-metrics.md) with explicit rate denominators and median sample size.
 
-**Stack** · Node.js 24, TypeScript, Hono, PostgreSQL 17, Zod, React, Vite and Vitest. Optional Gemini interpretation can suggest a scheduling clarification from a restricted set of categories. Local policy controls every action. The demo chat uses deterministic interpretation.
+**Stack** · Node.js 24, TypeScript, Hono, PostgreSQL 17, Zod, React, Vite and Vitest. Optional Gemini interpretation can suggest a scheduling clarification from a restricted set of categories. Local policy controls every action. Offline and regular staff chat use deterministic interpretation. Restricted scheduling hints require separate opt-in for the connected evaluation desk.
 
 ## Run locally
 
@@ -61,6 +61,21 @@ npm run dev
 
 Open the landing page at `http://127.0.0.1:5173/` or the scheduling preview at `http://127.0.0.1:5173/preview`. Vite proxies API requests to port 3000 by default. `GET /api/health` always reports preview mode. Stop the dev server before reusing its ports.
 
+### Test logins
+
+Open **Operations console** at `/ops/login`. Use fictional details only. There is no published staff password. The configured server determines which secondary option appears.
+
+1. Under **Hackathon evaluation**, choose **Continue as operator**. A **TMS sandbox** badge identifies a 30-minute desk with six exclusive, pre-opened shipments. If there is no fresh stock, wait for administrative replenishment. Hosted and live acceptance are pending.
+2. Select a case and choose **Open customer chat**. Keep the operations tab open. Ask why delivery failed, switch languages with “Please continue in English”, or choose a delivery day and slot. Change morning to evening before confirming the complete updated appointment.
+3. Try the Hindi address, Tamil payment, Hinglish future delivery and English disputed-order cases. Supply each requested field. Follow the exact confirmation shown. A payment link leaves payment pending. Use the unassigned case to **Take over**, send a human reply and test **STOP**. A real sandbox opt-out can affect related shipments.
+4. Inspect the messages, timeline and **Overview**. **End review** ends access in every tab. Re-entry during an active session resumes it. Ended and expired shipments never return to the pool.
+
+**Offline verification** uses the same controls for six isolated `SAMPLE` cases with provider access disabled. PIN serviceability, booking, payment, returns and remote opt-out are unavailable. Local STOP and human takeover work. Restart or connection loss discards these samples.
+
+**Regular access** uses a provisioned operator account or a trusted single-use customer code at `/chat`. An individually authorized sandbox operator can also open a customer tab for **every eligible conversation in their configured sandbox tenant**, including shipments outside the six-case pool. The [supervised synthetic desk](docs/customer-api.md#hosted-synthetic-reviewer-access) and [automated evaluator](#verify-the-evaluator) retain their own access controls.
+
+**Administrator setup** requires [browser authentication](#set-up-browser-authentication) and migrations through `015`. Follow the [local and connected runbook](docs/verification.md#phase-03c-and-04d-runbook). Set either `PUBLIC_DEMO_ENABLED=true` for offline testing or `SANDBOX_DESK_ENABLED=true` with separately provisioned stock for anonymous connected access. Both default off. Enabling both hides the shortcut. The existing imported credential alone cannot enable anonymous access.
+
 ### Demonstrate both browser roles
 
 Follow [Local synthetic access](docs/customer-api.md#local-synthetic-access) for a disposable PostgreSQL 17 cluster, synthetic cases and private one-time access codes. To include the operator desk, insert this command **after seeding and before starting the server** inside that Bash block, using the same environment.
@@ -75,7 +90,7 @@ Enter a unique 16–128 character password at the hidden prompts. Use two window
 2. Request case `005` in the terminal. Enter its code in customer chat at `http://127.0.0.1:3100/chat` within five minutes. Keep codes out of URLs, screenshots and logs.
 3. Take over the conversation and reply from the desk. Observe the ownership change and reply in chat. Use case `001` for a bot-led conversation. The synthetic setup keeps remote writes off.
 
-### Hosted synthetic reviewer access
+### Supervised hosted synthetic reviewer access
 
 The [administrator runbook](docs/customer-api.md#hosted-synthetic-reviewer-access) covers eight isolated cases, private grant transfer, operator takeover and retirement. The CLI requires per-invocation opt-in and verified database TLS. It uses the existing browser login and customer exchange. The reviewer desk contains synthetic data only. Its cases cannot reach providers or contribute to the imported sandbox tenant’s metrics.
 
@@ -83,7 +98,7 @@ Use the [local demo](#demonstrate-both-browser-roles) for disposable practice an
 
 ### Set up browser authentication
 
-For an existing installation, supply `DATABASE_URL`, `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` in the server environment. Use separate stable 32-byte random keys in padded Base64. Verify the database target before running `node scripts/db-init.ts` through migration `014`.
+For an existing installation, supply `DATABASE_URL`, `IDENTITY_HMAC_KEY` and `DATA_ENCRYPTION_KEY` in the server environment. Use separate stable 32-byte random keys in padded Base64. Verify the database target before running `node scripts/db-init.ts` through migration `015`.
 
 - Set `BROWSER_AUTH_ORIGIN` to one exact HTTPS origin without a trailing slash. For local Vite, use `BROWSER_AUTH_ORIGIN=http://127.0.0.1:5173`, `BROWSER_AUTH_ALLOW_LOOPBACK_HTTP=true` and `HOST=127.0.0.1`. Match the built server’s port when using `npm start`.
 - Provision an enabled, credential-bound demo tenant’s operator with `node scripts/browser-auth-admin.ts provision DEMO_TENANT OPERATOR_NAME`. Replace both identifiers. Names are ASCII, case-insensitive and unique across the installation. Use `node scripts/browser-auth-admin.ts prune` for bounded cleanup.
@@ -107,6 +122,7 @@ npm run test:db
 npm run --silent eval:verify -- --synthetic --allow-write --case=address --check-isolation
 node scripts/customer-browser-verify.mjs
 node scripts/ops-browser-verify.mjs
+node scripts/public-demo-browser-verify.mjs
 node scripts/demo-restart-verify.mjs
 ```
 
@@ -148,6 +164,8 @@ Inspect uncertain opt-outs with `npm run --silent tms:optout-inspect` for the te
 
 ## Verification and evidence
 
+See [current verification](docs/verification.md#current-local-checks) for the weekday and six-case changes. Previous PostgreSQL and Chromium evidence covers an earlier build. Repeat those checks before hosted acceptance.
+
 Independent local acceptance on Node 24.24.0 and disposable PostgreSQL 17 passed 1,210 unit tests across 25 files, strict TypeScript, production build, smoke, database integration, both browser suites, restart verification and 19 independent Chromium assertions.
 
 The [25 December sandbox checks](docs/verification.md#historical-sandbox-evidence) exercised five actions and two-way tenant isolation before later hardening. Fresh live verification remains open. See [verification and acceptance](docs/verification.md) for local evidence, T1–T14 and pending checks.
@@ -160,6 +178,7 @@ The [25 December sandbox checks](docs/verification.md#historical-sandbox-evidenc
 
 ## Known limitations
 
+- Anonymous sandbox access requires a dedicated key with isolated, distinct synthetic customer identities, supported fixture fields and recurring fresh stock. These prerequisites remain unverified. The [release checks](docs/verification.md#phase-03c-and-04d-runbook) include an authenticated alternative and explicit stop conditions.
 - Web outreach counts persisted chat openings. External WhatsApp or SMS transport, delivery receipts and read acknowledgements remain open.
 - A confirmed booking or address correction counts as a provisional rescue unless conflicting RTO evidence takes precedence. Physical delivery remains unknown. A payment link leaves payment pending. Confirmed RTO resolves the case without a rescue.
 - The 300-conversation replay, cost reporting, brand configuration and business outcome measurement remain pending. Demo figures include historical seeds.
@@ -176,4 +195,5 @@ Primary tools by day in India Standard Time (IST).
 | 23 Dec 2026 | Codex, Antigravity | Assisted with quota handling, ingestion, encrypted persistence, evaluator routes, testing and review. |
 | 24 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with multilingual reattempt and address workflows, migrations, diagnostics, review and documentation. |
 | 25 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with delivery workflows, multilingual chat, operations tooling, security and acceptance testing. |
-| 26 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with automation, metrics, interface refinement, isolated reviewer access, documentation and local acceptance testing. |
+| 26 Dec 2026 | ChatGPT, Codex, Antigravity | Assisted with automation, metrics, UI refinement, supervised reviewer access, passwordless synthetic exercises, documentation and local verification. |
+| 27 Dec 2026 | Codex | Assisted with multilingual intent and scheduling, STOP, worker limits, chat timing, sandbox access controls, provisioning, connected Chromium acceptance checks and verification notes. |

@@ -1,6 +1,8 @@
+import { isSandboxDesk, localSyntheticTenant, providerExcluded } from './demo-binding.ts'
 import type { Pool, PoolClient } from 'pg'
 import type { CustomerHistory, CustomerMessage } from '../../shared/customer.ts'
 import { defaultMessagesLimit } from '../../shared/ops.ts'
+import { openingReasons } from '../ndr-policy.ts'
 import { isStop, storedLanguage } from '../conversation-intent.ts'
 import { browserTokenPattern, newBrowserToken } from './browser-operators.ts'
 import { conversations } from './conversations.ts'
@@ -67,14 +69,38 @@ async function activeConversation(db: Pool | PoolClient, ref: Ref, lock = false)
   return !!row?.authorized && row.identified && !row.closed && !row.suppressed
 }
 
-export function customerAuth(store: Store) {
+// Only the separately configured staff sandbox route supplies this capability.
+// Normal customer sessions and the anonymous desk never accept operator tokens.
+export function customerAuth(store: Store, sandboxOperatorId?: string) {
   const { pool, config } = store
+  // The normal session check also runs under the tenant lock at pre-dispatch.
+  // A desk turn additionally needs its original registered shipment and live assignment.
+  const assigned = store.demoCredential && isSandboxDesk(store.demoCredential.tenant)
+    ? ` AND EXISTS (SELECT FROM sandbox_cases f JOIN sandbox_desks d USING(tenant_id,batch_id)
+        JOIN ndr_events e USING(tenant_id,ndr_id)
+        WHERE f.tenant_id=s.tenant_id AND f.conversation_id=s.conversation_id AND f.ndr_id=c.ndr_id
+          AND f.awb=e.awb AND f.customer_ref=e.customer_ref AND d.ended_at IS NULL
+          AND d.expires_at>clock_timestamp() AND d.operator_id IS NOT NULL)` : ''
+  const binding = store.demoCredential
+  const staff = sandboxOperatorId !== undefined
+  const staffAllowed = binding && !isSandboxDesk(binding.tenant) && !providerExcluded(binding.tenant) &&
+    binding.tenant !== localSyntheticTenant
+  const staffFilter = (offset: number) => `s.token_digest=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
+    AND o.disabled_at IS NULL AND o.operator_id=$${offset} AND s.tenant_id=$${offset + 1}
+    AND t.scope='demo' AND t.disabled_at IS NULL AND t.credential_fingerprint=$${offset + 2}
+    AND c.revoked_at IS NULL AND n.customer_ref IS NOT NULL AND n.reason_code=ANY($${offset + 3}::text[])
+    AND lower(n.status)='open' AND n.awb !~* '^SAMPLE[0-9]+$'`
+  const staffParams = staff && staffAllowed
+    ? [sandboxOperatorId, binding.tenant, config.digest('tenant', binding.apiKey), openingReasons] : []
+  const staffSql = `FROM browser_operator_sessions s JOIN browser_operators o USING (tenant_id,operator_id)
+    JOIN tenants t ON t.tenant_id=o.tenant_id AND t.scope=o.scope
+    JOIN conversations c ON c.tenant_id=t.tenant_id AND c.scope=t.scope AND c.conversation_id=$2::uuid`
   const sessionDigest = (token: string) => config.digest('browser-customer', token)
   const grantDigest = (token: string) => config.digest('browser-grant', token)
 
   // Internal only. The caller must already have verified the recipient and delivery channel.
   async function issueGrant(ref: Ref, verifyTarget?: (client: PoolClient) => Promise<boolean>) {
-    if (ref.scope !== 'demo') return null
+    if (ref.scope !== 'demo' || isSandboxDesk(ref.tenant)) return null
     return inTransaction(pool, async client => {
       if (!await lockDemoTenant(client, ref.tenant) || !await activeConversation(client, ref, true)) return null
       if (verifyTarget && !await verifyTarget(client)) return null
@@ -138,7 +164,7 @@ export function customerAuth(store: Store) {
       const { rows: [target] } = await client.query<Target>(`SELECT tenant_id AS tenant,conversation_id AS id
         FROM browser_customer_grants WHERE token_digest=$1 AND expires_at>clock_timestamp()
           AND revoked_at IS NULL AND redeemed_at IS NULL`, [digest])
-      if (!target || !await lockDemoTenant(client, target.tenant)) return null
+      if (!target || isSandboxDesk(target.tenant) || !await lockDemoTenant(client, target.tenant)) return null
       const ref = demoRef(target)
       if (!await activeConversation(client, ref, true)) return null
       const consumed = await client.query(`UPDATE browser_customer_grants SET redeemed_at=clock_timestamp()
@@ -153,9 +179,17 @@ export function customerAuth(store: Store) {
     })
   }
 
-  async function findSession(db: Pool | PoolClient, token: string, lock = false) {
+  async function findSession(db: Pool | PoolClient, token: string, lock = false, caseId?: string) {
+    if (staff) {
+      if (!caseId || !staffAllowed) return null
+      const { rows } = await db.query<Target>(`SELECT s.tenant_id AS tenant,c.conversation_id AS id
+        ${staffSql} JOIN ndr_events n ON n.tenant_id=c.tenant_id AND n.ndr_id=c.ndr_id
+        WHERE ${staffFilter(3)} ${lock ? 'FOR SHARE OF s,o' : ''}`,
+      [config.digest('browser-operator', token), caseId, ...staffParams])
+      return rows[0] ? demoRef(rows[0]) : null
+    }
     const { rows } = await db.query<Target>(`SELECT s.tenant_id AS tenant,s.conversation_id AS id
-      ${liveSessionSql} WHERE ${liveSessionFilter}
+      ${liveSessionSql} WHERE ${liveSessionFilter}${assigned}
       ${lock ? 'FOR UPDATE OF s' : ''}`, [sessionDigest(token)])
     return rows[0] ? demoRef(rows[0]) : null
   }
@@ -170,6 +204,7 @@ export function customerAuth(store: Store) {
   async function history(token: string | undefined, binding: string | undefined, input: HistoryInput,
     automated: boolean): Promise<HistoryResult> {
     if (!token || !browserTokenPattern.test(token)) return { kind: 'unauthorized' }
+    if (staff && (!binding || !staffAllowed)) return { kind: 'unauthorized' }
     const limit = input.limit ?? defaultMessagesLimit
     const cursor = input.after_seq ?? input.before_seq
     const direction = input.after_seq ? 'ASC' : 'DESC'
@@ -182,9 +217,9 @@ export function customerAuth(store: Store) {
         c.owner_ref IS NOT NULL AS assigned,c.closed_at IS NOT NULL AS closed,
         (c.close_reason IS NOT DISTINCT FROM 'stop' OR ${conversationSuppressionSql('$4')}) AS suppressed,
         ($2::uuid IS NULL OR c.conversation_id=$2::uuid) AS matches
-      ${liveSessionSql}
+      ${staff ? staffSql : liveSessionSql}
       JOIN ndr_events n ON n.tenant_id=c.tenant_id AND n.ndr_id=c.ndr_id
-      WHERE ${liveSessionFilter} AND n.customer_ref IS NOT NULL
+      WHERE ${staff ? staffFilter(cursor ? 6 : 5) : liveSessionFilter + assigned} AND n.customer_ref IS NOT NULL
     )
     SELECT ctx.*,page.sequence_no::text AS sequence,page.sender,page.created_at,page.content
     FROM customer_context ctx
@@ -199,7 +234,8 @@ export function customerAuth(store: Store) {
       ORDER BY m.sequence_no ${direction} LIMIT $3
     ) page ON true
     ORDER BY page.sequence_no ${direction}`,
-    [sessionDigest(token), binding ?? null, limit + 1, policy, ...(cursor ? [cursor] : [])])
+    [staff ? config.digest('browser-operator', token) : sessionDigest(token), binding ?? null,
+      limit + 1, policy, ...(cursor ? [cursor] : []), ...staffParams])
     const context = rows[0]
     if (!context || context.suppressed) return { kind: 'unauthorized' }
     if (!context.matches) return { kind: 'conversation_changed' }
@@ -254,9 +290,9 @@ export function customerAuth(store: Store) {
     })
   }
 
-  async function resolveInTransaction(db: Pool | PoolClient, token?: string, lock = false) {
+  async function resolveInTransaction(db: Pool | PoolClient, token?: string, lock = false, caseId?: string) {
     if (!token || !browserTokenPattern.test(token)) return null
-    return findSession(db, token, lock)
+    return findSession(db, token, lock, caseId)
   }
 
   return { issueGrant, revokeGrant, exchange, resolve, resolveInTransaction, history, logout, stop, inbound }

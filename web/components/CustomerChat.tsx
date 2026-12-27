@@ -26,6 +26,7 @@ import {
 } from '../customer-i18n.ts'
 import {
   applyHistoryPage,
+  replyView, type PendingReply,
   computeAnchoredScrollTop,
   computePollDelayMs,
   computeVisibilityResumeAction,
@@ -78,7 +79,11 @@ function resolveNoticeText(copy: ReturnType<typeof getCustomerCopy>, key: Access
   }
 }
 
-export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => void }) {
+export function CustomerChat({ onNavigate, demo = false, staff = false }: {
+  demo?: boolean
+  staff?: boolean
+  onNavigate: (path: string) => void
+}) {
   const [view, setView] = useState<ViewMode>('access')
   const [fallbackLanguage, setFallbackLanguage] = useState<CustomerUiLanguage>('en')
   const [checking, setChecking] = useState(true)
@@ -94,6 +99,13 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
   const [connectionState, setConnectionState] = useState<'live' | 'reconnecting' | 'paused'>('live')
 
   const [draft, setDraft] = useState('')
+  const [pending, setPending] = useState<PendingReply | null>(null)
+  const pendingRef = useRef<PendingReply | null>(null)
+  const cancelReply = useCallback(() => {
+    pendingRef.current = null
+    setPending(null)
+  }, [])
+  const visible = replyView(timeline, pending, performance.now())
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState('')
   const [sendNotice, setSendNotice] = useState('')
@@ -161,6 +173,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
   }, [])
 
   const abortAllAndInvalidate = useCallback(() => {
+    cancelReply()
     epochRef.current += 1
     historyReqIdRef.current += 1
     olderReqIdRef.current += 1
@@ -180,7 +193,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
     stopInFlightRef.current = false
     logoutInFlightRef.current = false
     exchangeInFlightRef.current = false
-  }, [clearPollTimer, clearReconcileTimer])
+  }, [clearPollTimer, clearReconcileTimer, cancelReply])
 
   const wipeSession = useCallback((target: ViewMode, noticeKey: AccessNoticeKey = '') => {
     abortAllAndInvalidate()
@@ -221,7 +234,8 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
   }, [abortAllAndInvalidate])
 
   const announceAdded = useCallback((prevNewest: string | null, added: CustomerMessage[]) => {
-    const fresh = newMessagesForAnnouncement(prevNewest, added)
+    const shown = replyView(timelineRef.current, pendingRef.current, performance.now())
+    const fresh = newMessagesForAnnouncement(prevNewest, added).filter(m => shown.messages.includes(m))
     if (fresh.length === 0) return
     const latest = fresh.at(-1)!
     const langCopy = getCustomerCopy(timelineRef.current.language ?? fallbackLanguage)
@@ -234,6 +248,30 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
     // Toggle trailing zero-width space only if identical text arrives sequentially? No—use distinct count.
     setAnnouncement(`${langCopy.announcementPrefix(sender)}${body}`)
   }, [fallbackLanguage])
+
+  useLayoutEffect(() => {
+    if (!pending) return
+    if (timeline.conversationId !== pending.binding || pollError) {
+      cancelReply()
+      return
+    }
+    if (timeline.support === 'human' || timeline.support === 'waiting' || timeline.state === 'processing') {
+      if (!sending || !visible.optimistic) cancelReply()
+      return
+    }
+    const delay = pending.revealAt - performance.now()
+    if (delay <= 0 && sending && visible.typing) return
+    const timer = window.setTimeout(() => {
+      if (pendingRef.current !== pending) return
+      const current = timelineRef.current
+      const before = replyView(current, pending, pending.revealAt - 1)
+      if (sending && before.typing && before.messages === current.messages) return
+      cancelReply()
+      if (before.messages !== current.messages)
+        announceAdded(pending.baseline, current.messages.slice(before.messages.length))
+    }, Math.max(0, delay))
+    return () => window.clearTimeout(timer)
+  }, [pending, timeline, sending, visible.typing, visible.optimistic, pollError, cancelReply, announceAdded])
 
   const handleSessionBoundaryError = useCallback((
     err: CustomerApiError,
@@ -651,7 +689,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
       return
     }
     if (tailAdded) setNewBelow(true)
-  }, [timeline.conversationId, timeline.messages, view])
+  }, [timeline.conversationId, timeline.messages, view, pending])
 
   const handleExchangeCode = async (rawCode: string) => {
     if (exchangeInFlightRef.current) return
@@ -789,6 +827,8 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
     if (rateLimitUntil > Date.now()) return
 
     const draftText = draft
+    const maybeStop = isLikelyStopPhrase(draftText)
+    if (pendingRef.current && !maybeStop) return
     const validationErr = validateCustomerDraft(draftText)
     if (validationErr) {
       if (validationErr !== 'blank') {
@@ -807,6 +847,12 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
     deferredReconcileDueAtRef.current = 0
     lastActivityRef.current = Date.now()
     stickBottomRef.current = true
+    if (!maybeStop) {
+      const item = { binding, baseline: baselineSeq, text: draftText,
+        revealAt: performance.now() + (timelineRef.current.support === 'automated' ? 2400 : 0) }
+      pendingRef.current = item
+      setPending(item)
+    } else cancelReply()
     setSending(true)
     setSendError('')
     setSendNotice('')
@@ -814,10 +860,9 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
 
     try {
       await sendCustomerMessage(binding, draftText, controller.signal)
-      if (unmountedRef.current || epoch !== epochRef.current || bindingRef.current !== binding) return
+      if (controller !== writeAbortRef.current || unmountedRef.current || epoch !== epochRef.current || bindingRef.current !== binding) return
       // Accepted by the server (200 or 204). Clear draft and reconcile canonically via GET (never double-append POST rows).
       setDraft('')
-      const maybeStop = isLikelyStopPhrase(draftText)
       await runBoundFetch(binding, epoch, {
         mode: baselineSeq === null ? 'recent_refresh' : 'incremental',
         overrideAfterSeq: baselineSeq,
@@ -825,7 +870,8 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
         stopHintOn401: maybeStop,
       })
     } catch (err) {
-      if (unmountedRef.current || epoch !== epochRef.current || bindingRef.current !== binding) return
+      if (controller !== writeAbortRef.current || unmountedRef.current || epoch !== epochRef.current || bindingRef.current !== binding) return
+      cancelReply()
       if (!(err instanceof CustomerApiError)) {
         await reconcileAfterUncertainSend(binding, epoch, {
           baselineSeq,
@@ -891,6 +937,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
   const handleStop = async () => {
     const binding = bindingRef.current
     if (!binding || stopInFlightRef.current || logoutInFlightRef.current) return
+    cancelReply()
     const wasSending = sendInFlightRef.current
     const interruptedBaseline = timelineRef.current.newestSeq
     const interruptedDraft = draft
@@ -1011,6 +1058,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
   const handleLogout = async () => {
     const binding = bindingRef.current
     if (logoutInFlightRef.current) return
+    cancelReply()
     historyReqIdRef.current += 1
     olderReqIdRef.current += 1
     clearPollTimer()
@@ -1078,6 +1126,15 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
     el.scrollTop = el.scrollHeight
     stickBottomRef.current = true
     setNewBelow(false)
+  }
+
+  if ((demo || staff) && view !== 'chat') {
+    return <main className="demo-notice">
+      <h2 role="status">{view === 'stopped' ? copy.stopScreenTitle : checking ? copy.demoOpeningChat :
+        bootstrapError || (staff ? copy.staffUnavailableNotice : copy.demoUnavailableNotice)}</h2>
+      {bootstrapError ? <button className="btn btn-secondary" onClick={() => void bootstrapSession()}>{copy.bootstrapRetry}</button> :
+        !checking && <p>{staff ? copy.staffUnavailableHelp : copy.demoUnavailableHelp}</p>}
+    </main>
   }
 
   if (view === 'access') {
@@ -1157,7 +1214,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
   const sendBlockedByUncertainty = Boolean(uncertainSend && (uncertainSend.reconciling || uncertainSend.reconcileFailed))
   const sendDisabled =
     !timeline.canSend ||
-    sending ||
+    sending || (pending !== null && !isLikelyStopPhrase(draft)) ||
     stopping ||
     loggingOut ||
     sendBlockedByUncertainty ||
@@ -1185,7 +1242,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
                 )}
               </div>
             </div>
-            <div className="customer-header-actions">
+            {!demo && !staff && <div className="customer-header-actions">
               <button
                 type="button"
                 className="btn btn-secondary btn-xs customer-header-btn"
@@ -1199,7 +1256,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
                 </svg>
                 <span>{loggingOut ? copy.signingOut : copy.signOut}</span>
               </button>
-            </div>
+            </div>}
           </div>
 
           <div className="customer-context-strip">
@@ -1316,8 +1373,8 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
             <div className="customer-empty-state">{copy.emptyMessages}</div>
           ) : (
             <ol className="customer-message-list">
-              {timeline.messages.map((msg, index) => {
-                const prev = index > 0 ? timeline.messages[index - 1] : undefined
+              {visible.messages.map((msg, index) => {
+                const prev = index > 0 ? visible.messages[index - 1] : undefined
                 const showDay = !prev || istDateKey(prev.created_at) !== istDateKey(msg.created_at)
                 const grouped = Boolean(prev && !showDay && shouldGroupMessages(prev, msg))
                 const senderLabel = customerSenderLabel(copy, msg.sender)
@@ -1359,6 +1416,15 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
               })}
             </ol>
           )}
+          {visible.optimistic && (
+            <div className="customer-msg customer-msg-customer" aria-busy="true">
+              <div className="customer-bubble customer-bubble-customer"><p className="customer-msg-text">{visible.optimistic}</p></div>
+            </div>
+          )}
+          {visible.typing && <div role="status" className="customer-typing">
+            {{ en: 'Typing', hi: 'लिख रहे हैं', ta: 'தட்டச்சு செய்கிறோம்', hinglish: 'Likh rahe hain' }[activeLanguage]}
+            <span aria-hidden="true"> …</span>
+          </div>}
         </main>
 
         {newBelow && (
@@ -1440,7 +1506,7 @@ export function CustomerChat({ onNavigate }: { onNavigate: (path: string) => voi
                   placeholder={copy.composerPlaceholder}
                   aria-describedby="customer-composer-meta"
                   aria-invalid={draftErrText ? 'true' : undefined}
-                  value={draft}
+                  value={sending && pending ? '' : draft}
                   disabled={sending || stopping || loggingOut}
                   onKeyDown={handleComposerKeyDown}
                   onChange={e => {

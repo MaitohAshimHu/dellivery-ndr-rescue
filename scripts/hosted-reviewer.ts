@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import { join } from 'node:path'
 import { browserOrigin } from '../server/browser-auth.ts'
 import { createPool, poolOptions } from '../server/db.ts'
-import { reviewerTenant } from '../server/persistence/demo-binding.ts'
+import { providerExcluded } from '../server/persistence/demo-binding.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import type { Store } from '../server/persistence/records.ts'
 import { reviewerAdmin } from './hosted-reviewer-store.ts'
@@ -10,7 +10,7 @@ import { reviewerAdmin } from './hosted-reviewer-store.ts'
 export function reviewerCommand(args: string[], env: NodeJS.ProcessEnv) {
   const [action, allow, selector] = args
   if (env.HOSTED_REVIEWER_ADMIN_ENABLED !== 'true' || allow !== '--allow-hosted-reviewer' ||
-      env.TMS_DEMO_TENANT_ID?.trim() === reviewerTenant || !browserOrigin(env)?.secure ||
+      providerExcluded(env.TMS_DEMO_TENANT_ID?.trim()) || !browserOrigin(env)?.secure ||
       !env.DATABASE_URL || !new URL(env.DATABASE_URL).hostname ||
       !poolOptions(env.DATABASE_URL, env.PG_CA_FILE).ssl) throw Error()
   if (args.length === 2 && (action === 'seed' || action === 'status' || action === 'disable')) {

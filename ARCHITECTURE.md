@@ -1,6 +1,6 @@
 # Dellivery NDR Rescue architecture
 
-**26 December 2026** · [Setup and verification](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md) · [Acceptance](docs/verification.md)
+**27 December 2026** · [Setup and verification](README.md) · [Decision record](docs/DECISIONS.md) · [Security](docs/SECURITY.md) · [Acceptance](docs/verification.md)
 
 The first design question came from the TMS team. If the courier system accepts a booking and the response goes missing, what should a second confirmation do? The service saves the exact request before dispatch, checks the shipment for evidence and keeps uncertain outcomes available for review. This lets the desk distinguish a request that never left the application from one that may already have reached the courier.
 
@@ -34,6 +34,16 @@ flowchart TD
 ```
 
 The landing page links to customer chat at `/chat`, operator sign-in at `/ops/login` and a standalone scheduling preview at `/preview`. The desk supports `/ops`, `/ops#overview` and conversation links at `/ops/conversations/:uuid`. Browser sessions are restricted to demo data. Evaluator credentials establish a separate scope. See [authentication boundaries](docs/SECURITY.md#browser-authentication).
+
+With the [public demo](docs/SECURITY.md#public-demo) enabled, a deliberate start opens `/demo/ops`. The selected sample links to `/demo/chat/:uuid` in another tab. Guest routes reuse the conversation service, customer history and desk with a separate session and temporary PostgreSQL tables. The desk sees six cases. One cookie binds the workspace and each sample has a separate server-side customer session. Provider clients and background workers have no access to this data.
+
+### Connected browser access
+
+The operator login offers one optional secondary entry. The two modes share the desk, customer interface and turn adapter. `PUBLIC_DEMO_ENABLED` uses the temporary data above. `SANDBOX_DESK_ENABLED` uses [durable assignments](server/persistence/sandbox-desk.ts). A separate [administrative CLI](scripts/sandbox-desk.ts) reserves a batch, creates fixtures and independently checks the NDR, shipment and cross-key isolation. Each verified event passes through the same ingestion, suppression, opening and reminder code. Only six exact, fresh and untouched cases can become one desk. One case starts in the unassigned human queue. A locked assignment installs six per-case session digests and a temporary operator identity. Search, queues, details, history, metrics and writes use the authorized conversation IDs.
+
+The authenticated operator route `/ops/sandbox-chat/:uuid` is independent of anonymous inventory. An allowlisted staff operator in an explicitly authorized synthetic sandbox can open any eligible conversation in that credential-bound demo tenant. The route reads the original operator session and joins the selected conversation and NDR under the configured tenant fingerprint on history, turn admission and pre-dispatch. It creates no customer grants, conversations or duplicate outreach. The normal customer, evaluator and offline routes cannot exchange these identities.
+
+Both connected paths use the ordinary proposal, confirmation, durable action and provider evidence checks. A 15-second non-overlapping sandbox maintenance pass uses the browser pool, a 12-second budget and the desk binding for silence jobs, delivery recovery, opt-out dispatch and retirement of at most one expired batch. Fixture provisioning runs only from the CLI. Polls and opens consume no provider requests.
 
 ## Implemented evaluator lifecycle
 
@@ -83,6 +93,7 @@ flowchart TD
 1. **Start.** Use the supplied credential for an exact air waybill (AWB) lookup. Require one matching open NDR with a supported reason. The demo credential is never a fallback. Repeated verified starts reuse the active grant and its original expiry.
 2. **Identify.** The trusted Indian TMS field `customer.phone` may contain exactly ten ASCII digits beginning with 6–9. Qualify that form with `+91` and run the same strict validator as for international input. Masked or invalid values cannot establish identity. The tenant-specific HMAC lets ingestion and evaluator lookup apply the same suppression policy.
 3. **Interpret.** Resolve the token and check grant, scope, suppression and ownership. Process explicit STOP before ordinary intent. Unidentified customers receive no proactive opening. An inbound message can begin a conversation, but address changes still require a trusted customer reference.
+   Weekdays match only the four civil dates from `deliveryWindow()` in Asia/Kolkata. A request can supply either date or slot first. Explicit forward-looking delivery requests disambiguate kal. Bare ambiguous words require clarification. Failure and tracking questions use the authorized NDR reason and can repeat a current proposal without confirming it or requesting tracking. The existing booking-status command still supports action recovery. A direct request for an agent in an open browser chat can queue an unassigned handoff when no action is pending or under review. Evaluator support requests direct customers to the seller.
 4. **Present.** Store an encrypted draft. A complete valid proposal gets a version and a localized preview. Corrections supersede the old version. A request to switch from an address correction to scheduling retires the address proposal even though that NDR cannot be rescheduled.
 5. **Confirm.** Recheck the current proposal, policy and authorization. Consume the proposal and insert one immutable action in the same transaction. A repeated confirmation can retrieve the existing result.
 6. **Dispatch and settle.** Claim the action, check the shipment baseline, obtain quota and revalidate the lease, grant, ownership, suppression and current action. Commit the dispatch marker before sending the POST. Verify the result before saving the customer receipt. No database transaction spans provider requests, inference or retry waits.
@@ -159,6 +170,8 @@ flowchart TD
 
 ## PostgreSQL persistence
 
+Migration `015.sql` adds `sandbox_desks`, `sandbox_cases` and an extra action insert and dispatch guard for the reserved sandbox tenant namespace. It preserves the checks installed by `013.sql`. The ordinary and offline authentication schemas are unchanged.
+
 Use [the migration runner](scripts/db-init.ts) on a verified application database. It serializes installation with an advisory lock and records each applied filename in `schema_migrations`. Keep applied files immutable. Migrations `001`–`011` cover core persistence, actions and browser auth; `012.sql` adds partial demo-scoped inbox indexes and `suppressions_by_ndr`; `013.sql` extends `reattempt_authorized()`, `guard_action()`, `guard_address_wire()` and `delivery_action_authorized()` (used by `guard_delivery_wire()`) so bound, enabled `demo` tenants (`t.disabled_at IS NULL AND t.credential_fingerprint IS NOT NULL`) can execute authorized shipment mutations while keeping demo conversation credential columns `NULL` (`db/003.sql`) and leaving evaluator credential/expiry/session rules intact; `014.sql` adds the partial index `ndr_events_open_eligible` on `(tenant_id, received_at, ndr_id)` for bounded demo opening catch-up scans.
 
 | Records | Responsibility |
@@ -219,7 +232,7 @@ The demo opening transaction schedules one reminder using `REMINDER_DELAY_MS` (d
 
 The customer and operator history APIs can read the persisted reminder. A scheduled job is pending work, and a persisted message establishes availability in chat without establishing a read or acknowledgement. Reply, STOP and takeover cancel outstanding jobs. If the customer remains silent, handoff execution uses the existing takeover path with an unassigned human owner. Customer polls can report `waiting` without a new message, and the desk can claim the case. The existing lease recovery policy sends a job to review after three expired claims.
 
-The opt-in PostgreSQL-only background worker (`server/demo-automation.ts`) is wired into both `server/index.ts` and `scripts/dev.mjs` with chained non-overlapping `setTimeout` ticks (`DEMO_AUTOMATION_INTERVAL_MS`, default `15000`, bounded `1000..300000`), a dedicated `max: 3` connection pool, exponential outage backoff (capped at `max(intervalMs, 60000)`), and idempotent `SIGINT`/`SIGTERM` shutdown (also clearing `startPolling()` and calling `stopOptOutWorkers()`). Each tick enforces a 12-second budget with fixed non-starving sub-batches: expired leased jobs (max `2`, using `jobs_expired`), due pending jobs (max `4`, using `jobs_due`), and durable opening catch-up (max `4`, using `ndr_events_open_eligible` from `db/014.sql` with a rolling microsecond `(received_at, ndr_id)` keyset cursor wrapping to `NULL` after reaching the tail). Actual opening reuses `openDemoConversation()` unchanged; `server/tms/ingestion.ts` stays untouched so checkpoints, advisory locks, dry-run and replay semantics are preserved. While disabled (`DEMO_AUTOMATION_ENABLED=false` or `DEMO_CHAT_ENABLED=false`), pending jobs stay untouched and resume under current guards after re-enablement; expired leases wait for natural recovery. External notification transport remains pending.
+The opt-in PostgreSQL-only background worker (`server/demo-automation.ts`) is wired into both `server/index.ts` and `scripts/dev.mjs` with chained non-overlapping `setTimeout` ticks (`DEMO_AUTOMATION_INTERVAL_MS`, default `15000`, bounded `1000..300000`), a dedicated `max: 3` connection pool, exponential outage backoff (capped at `max(intervalMs, 60000)`), and idempotent `SIGINT`/`SIGTERM` shutdown (also clearing `startPolling()` and calling `stopOptOutWorkers()`). Each tick enforces a 12-second budget with fixed non-starving sub-batches: expired leased jobs (max `2`, using `jobs_expired`), due pending jobs (max `4`, using `jobs_due`), and durable opening catch-up (max `4`, using `ndr_events_open_eligible` from `db/014.sql` with a rolling microsecond `(received_at, ndr_id)` keyset cursor wrapping to `NULL` after reaching the tail). When a sub-batch reaches its configured limit and makes progress, even with some skips or item failures, the next pause is the smaller of 2 seconds and the configured interval. A short tail or no progress restores the idle interval. Fatal errors and deadlines prohibit catch-up. This leaves the TMS poller, checkpoints, quota and transactional `openDemoConversation()` unchanged. See [capacity evidence](docs/verification.md#current-local-checks). While disabled (`DEMO_AUTOMATION_ENABLED=false` or `DEMO_CHAT_ENABLED=false`), pending jobs stay untouched and resume under current guards after re-enablement; expired leases wait for natural recovery. External notification transport remains pending.
 
 ### Configuration and retention
 
@@ -227,12 +240,17 @@ The opt-in PostgreSQL-only background worker (`server/demo-automation.ts`) is wi
 | --- | --- |
 | `EVALUATOR_CREDENTIAL_TTL_SECONDS`, `EVALUATOR_SESSION_TTL_SECONDS` | 3,888,000 seconds each, from verified creation. Reusing the session does not extend either deadline. |
 | `MESSAGE_RETENTION_DAYS` | 45 days from closure. Expiry checks and scheduled deletion are separate concerns. |
+| `SANDBOX_DESK_ENABLED`, `SANDBOX_DESK_API_KEY` | Off by default. Dedicated isolated synthetic TMS tenant for preprovisioned guest desks. |
+| `SANDBOX_DESK_ADMIN` | Off. CLI-only switch. Provisioning additionally requires `--allow-write`, a batch UUID and the existing `TMS_API_KEY` for negative lookups. |
+| `SANDBOX_CHAT_OPERATOR_ID` | Unset. One provisioned operator UUID, with `DEMO_CHAT_ENABLED`, `DEMO_TMS_ENABLED` and the configured synthetic sandbox tenant and key. Never set for private or production data. |
+| `SANDBOX_DESK_GEMINI` | Off. Requires `GEMINI_ENABLED` and the existing model configuration. Eligible guest scheduling clarifications share the evaluator’s process limits. |
+| `PUBLIC_DEMO_ENABLED` | Disabled by default. Literal `true` enables passwordless synthetic exercises lasting up to 30 minutes with browser configuration and a session-preserving database connection. |
 | `REMINDER_DELAY_MS`, `HANDOFF_DELAY_MS` | 900,000 ms each. |
 | `TMS_POLL_ENABLED`, `TMS_POLL_INTERVAL_MS` | Disabled by default, 60,000 ms between ticks when enabled. |
 | `DEMO_TMS_ENABLED` | Disabled by default. Literal `true` enables remote demo TMS execution (opt-out worker and, when `DEMO_CHAT_ENABLED=true`, automated demo shipment mutations) for `TMS_DEMO_TENANT_ID` and matching `TMS_API_KEY` only. |
 | `DEMO_CHAT_ENABLED` | Disabled by default. Literal `true` enables automated deterministic customer turns on `POST /api/customer/messages` (`200 { messages }` without Gemini inference). When `false`, preserves `204` human-owned / `409 human_ownership_required` behavior. |
 | `DEMO_AUTOMATION_ENABLED` | Disabled by default. Literal `true` enables durable demo opening catch-up, reminder persistence and silence handoff scanning. Requires `DEMO_CHAT_ENABLED=true`; independent of `DEMO_TMS_ENABLED`. |
-| `DEMO_AUTOMATION_INTERVAL_MS` | `15,000` ms default; strict integer bounded to `1,000..300,000` ms. |
+| `DEMO_AUTOMATION_INTERVAL_MS` | `15,000` ms default between ordinary ticks, with up to 2,000 ms between full successful batches. Strict integer bounded to `1,000..300,000` ms. |
 | `DEMO_AUTOMATION_SYNTHETIC` | Disabled by default. Local-only synthetic browser mode (`demo-ops-local`); refuses production, evaluator, `DEMO_TMS_ENABLED`, `TMS_POLL_ENABLED`, `TMS_*` credentials, non-loopback `HOST`/`BROWSER_AUTH_ORIGIN`, `PG_CA_FILE` and non-`rescue_demo*`/`rescue_test*` DBs. |
 | `GEMINI_ENABLED`, `GEMINI_MODEL`, `GEMINI_API_KEY` | Disabled by default. The configured model defaults to `gemini-3.5-flash-lite` and live use requires a server-only key. |
 

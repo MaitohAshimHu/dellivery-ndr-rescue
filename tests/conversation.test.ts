@@ -584,3 +584,182 @@ it('wires verified PIN, baseline-gated address writer and delivery evidence adap
     vi.restoreAllMocks()
   }
 })
+
+const saturdayEvening = new Date('2026-12-26T18:57:00+05:30')
+it.each([
+  ['Can you deliver on Monday morning?', 'choice', '2026-12-28', 'morning'],
+  ['Monday evening would be better.', 'choice', '2026-12-28', 'evening'],
+  ['Actually Monday evening would be better.', 'choice', '2026-12-28', 'evening'],
+  ['Could you reschedule my delivery for Tuesday in the afternoon?', 'choice', '2026-12-29', 'afternoon'],
+  ['Could we move my delivery to Tuesday instead?', 'choice', '2026-12-29', undefined],
+  ['क्या आप सोमवार को सुबह डिलीवरी कर सकते हैं?', 'choice', '2026-12-28', 'morning'],
+  ['Kya aap Monday ko shaam mein deliver kar sakte ho?', 'choice', '2026-12-28', 'evening'],
+  ['திங்கட்கிழமை மாலையில் டெலிவரி செய்ய முடியுமா?', 'choice', '2026-12-28', 'evening'],
+  ['Make it Tuesday instead.', 'choice', '2026-12-29', undefined],
+  ['Please deliver it in the evening.', 'choice', undefined, 'evening'],
+  ['Yes, Monday evening.', 'confirm', '2026-12-28', 'evening'],
+  ['Monday ko shaam mein deliver karna.', 'choice', '2026-12-28', 'evening'],
+  ['कृपया सोमवार को शाम में डिलीवरी कर दीजिए।', 'choice', '2026-12-28', 'evening'],
+  ['हाँ, मंगलवार दोपहर', 'confirm', '2026-12-29', 'afternoon'],
+  ['திங்கட்கிழமை காலை டெலிவரி செய்ய முடியுமா?', 'choice', '2026-12-28', 'morning'],
+  ['ஆம், திங்கள் மாலை', 'confirm', '2026-12-28', 'evening'],
+  ['Saturday afternoon', 'choice', '2026-12-26', 'afternoon'],
+])('resolves the complete civil-calendar request %s', (text, kind, date, slot) => {
+  expect(interpret(text!, saturdayEvening)).toEqual({ kind, choice: { date, slot } })
+})
+
+it.each(['Sunday', 'Can you deliver on Wednesday afternoon?', 'ஞாயிறு மாலை', 'रविवार सुबह',
+  'Can I get it tomorrow afternoon?', 'Kal subah delivery kar dena.', 'कल सुबह डिलीवरी करें।',
+  'kal subah', 'कल', 'परसों शाम'])('never substitutes a date for %s', text => {
+  expect(interpret(text, saturdayEvening).kind).toBe('invalid')
+})
+
+it('resolves a forward-looking kal only against the current IST date', () => {
+  expect(interpret('kal shaam', saturdayEvening)).toEqual({ kind: 'invalid', slot: 'evening' })
+  expect(interpret('Kal subah delivery kar dena.', new Date('2026-12-26T18:30:00Z')))
+    .toEqual({ kind: 'choice', choice: { date: '2026-12-28', slot: 'morning' } })
+  expect(interpret('शुक्रवार शाम', new Date('2026-12-31T21:30:00+05:30')))
+    .toEqual({ kind: 'choice', choice: { date: '2027-01-01', slot: 'evening' } })
+})
+
+it.each(['No Monday evening', 'Please don’t deliver on Monday', 'Monday or Tuesday morning',
+  'Monday morning or evening', 'Yes, Tuesday but Monday', 'Yes, Monday morning?!', 'Next Monday',
+  'Monday ko shaam mein deliver mat karna', 'सोमवार सुबह नहीं', 'திங்கள் காலை வேண்டாம்',
+  'Can you deliver on Monday evening if I agree?', 'Monday Road, House 4'])('does not act on %s', text => {
+  expect(['choice', 'confirm']).not.toContain(interpret(text, saturdayEvening).kind)
+})
+
+it.each([
+  ['Why was my delivery unsuccessful?', 'failure', 'en'],
+  ['Why did my delivery fail?', 'failure', 'en'],
+  ['What was the reason for the failed attempt on my shipment?', 'failure', 'en'],
+  ['Where is my parcel?', 'tracking', 'en'],
+  ['When will my parcel arrive?', 'tracking', 'en'],
+  ['Can you tell me the delivery status?', 'tracking', 'en'],
+  ['How soon will the package arrive?', 'tracking', 'en'],
+  ['Delivery kyun nahi hui?', 'failure', 'hinglish'],
+  ['Mera parcel kab aayega?', 'tracking', 'hinglish'],
+  ['मुझे मेरा सामान कब मिलेगा?', 'tracking', 'hi'],
+  ['मेरी डिलीवरी क्यों नहीं हुई?', 'failure', 'hi'],
+  ['எனது பார்சல் எப்போது வரும்?', 'tracking', 'ta'],
+  ['என் ஆர்டர் எங்கே இருக்கிறது?', 'tracking', 'ta'],
+  ['Can I speak to a human?', 'support', 'en'],
+])('distinguishes the question and reply language for %s', (text, kind, language) => {
+  const intent = interpret(text, saturdayEvening)
+  expect(intent.kind).toBe(kind)
+  expect(responseLanguage(text, intent, language === 'en' ? 'ta' : 'en')).toBe(language)
+})
+
+it('keeps neutral data and STOP separate from scheduling and assistance', () => {
+  for (const text of ['Monday', '110001', 'OK', 'Address: 12 Monday Road', 'Landmark: தமிழ் பள்ளி'])
+    expect(responseLanguage(text, interpret(text, saturdayEvening), 'hi')).toBe('hi')
+  expect(interpret('Why did my delivery fail? STOP. Yes, Monday morning.', saturdayEvening)).toEqual({ kind: 'stop' })
+})
+
+it('answers the Saturday questions and replaces a proposal without dispatch in a review workspace', async () => {
+  const pool = {} as Pool
+  const client = { query: vi.fn(async () => ({ rows: [], rowCount: 0 })) } as unknown as PoolClient
+  const store = { pool, config: {} as Store['config'], businessClock: () => saturdayEvening }
+  const row: Conversation = {
+    tenant: 'demo-public-12345678-1234-4123-8123-123456789012', scope: 'demo', id, ndr: 'fixture',
+    reasonCode: 'CUSTOMER_NOT_REACHABLE', ndrStatus: 'open', language: 'en', version: '2',
+    actionVersion: null, databaseTime: saturdayEvening, state: 'open', owner: 'bot', ownerRef: null,
+    proposal: null, sequence: '3', authorized: true, closed: false, hasInbound: true, identified: true, suppressed: false,
+  }
+  let current: Awaited<ReturnType<typeof proposals.loadProposal>> = null
+  const confirm = vi.spyOn(proposals, 'confirmProposal')
+  const save = vi.spyOn(proposals, 'saveProposal').mockImplementation(async (_, __, input) => {
+    const version = (row.proposal ?? 0) + 1
+    row.proposal = version
+    current = { value: input.change, version, status: 'presented', corrected: version > 1 }
+    return { version, presented: true }
+  })
+  vi.spyOn(proposals, 'loadProposal').mockImplementation(async () => current)
+  const chat = conversationRecords.conversations(pool, store.config)
+  vi.spyOn(records, 'locked').mockImplementation(async (_, __, work) => work(client, row))
+  vi.spyOn(records, 'readConversation').mockResolvedValue(row)
+  vi.spyOn(conversationRecords, 'conversations').mockReturnValue({
+    ...chat, load: async () => row, inbound: async (_, __, language) => {
+      row.language = language ?? row.language
+      return { accepted: true, suppressed: false, acknowledgementReserved: false }
+    }, reply: async () => true,
+  })
+  try {
+    const service = conversationService(store, { lookupNdr: async () => { throw Error() } })
+    const turn = async (text: string) => {
+      const result = await service.turn(row, text, {
+        signal: AbortSignal.timeout(5000), deadlineMs: Date.now() + 5000,
+      })
+      if (!('messages' in result)) throw Error('Unexpected action')
+      return result.messages.map(item => item.text).join('')
+    }
+    expect(await turn('Why was my delivery unsuccessful?')).toMatch(/couldn’t reach you/)
+    expect(save).not.toHaveBeenCalled()
+    expect(await turn('Can you deliver on Monday morning?')).toMatch(/confirm 2026-12-28.*morning/)
+    expect(await turn('Actually Monday evening would be better.')).toMatch(/confirm 2026-12-28.*evening/)
+    expect(await turn('Yes, Monday evening.')).toMatch(/Booking is currently unavailable/)
+    expect(await turn('Mera parcel kab aayega?')).toMatch(/live tracking.*nahi/)
+    expect(await turn('मुझे मेरा सामान कब मिलेगा?')).toMatch(/लाइव ट्रैकिंग/)
+    expect(await turn('எனது பார்சல் எப்போது வரும்?')).toMatch(/சரியான நேரமோ/)
+    expect(await turn('Where is my package?')).toMatch(/live tracking/)
+    expect(await turn('Yes, Monday morning.')).toMatch(/confirm 2026-12-28 evening/)
+    expect(await turn('Yes')).toMatch(/confirm 2026-12-28 evening/)
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(confirm).not.toHaveBeenCalled()
+    row.owner = 'human'
+    expect(await turn('When will my delivery arrive?')).toBe('')
+  } finally {
+    vi.restoreAllMocks()
+  }
+})
+
+it.each([
+  ['Where is my parcel, I want a refund', 'commercial'],
+  ['Why did my delivery fail, give me a discount', 'commercial'],
+  ['मेरी डिलीवरी क्यों नहीं हुई, refund please?', 'commercial'],
+  ['When is the courier coming and can I get free shipping?', 'commercial'],
+  ['Where is my parcel, you are an idiot', 'abuse'],
+  ['Why did my delivery fail, I never placed this order', 'dispute'],
+  ['I never ordered this product.', 'dispute'],
+  ['No, nobody in my family ordered it either.', 'dispute'],
+  ['I want to return it.', 'refusal'],
+  ['Where is my parcel, I want to pay online', 'prepaid'],
+  ['Why did my delivery fail, my address is 12 Example Street', 'address'],
+  ['Mera parcel kab aayega, prepaid kar do', 'prepaid'],
+  ["Where is my order, don't return it", 'unknown'],
+  ['I never want to return it', 'unknown'],
+  ['Where is my parcel, I never placed this order?', 'dispute'],
+  ['Where is the order and can I pay online?', 'prepaid'],
+  ["Where is my parcel, don't switch to prepaid?", 'unknown'],
+  ['முகவரி மாற்ற வேண்டும், பார்சல் எங்கே?', 'address'],
+  ['Can someone help me?', 'support'],
+  ['I need a live agent.', 'support'],
+  ['Please put me through to an operator.', 'support'],
+  ['STOP: I don’t want any further messages', 'stop'],
+  ['Please reschedule and stop messaging me.', 'stop'],
+  ['Where is my parcel and unsubscribe me', 'stop'],
+  ['message bhejna band karo', 'stop'],
+  ['இனி செய்தி அனுப்ப வேண்டாம்.', 'stop'],
+  ['मुझे अब संदेश न भेजें', 'stop'],
+  ['Return mat karo', 'unknown'],
+  ['Why did my delivery fail? STOP: no more delivery, refund now', 'stop'],
+  ['UNSUBSCRIBE: remove me from this messaging list', 'stop'],
+  ['  sTop. ', 'stop'], ['Stop messaging me.', 'stop'], ['Don’t message me again.', 'stop'],
+  ['Do not contact me again.', 'stop'], ['मुझे दोबारा संदेश न भेजें।', 'stop'],
+  ['Mujhe dobara message mat karo!', 'stop'], ['இனி எனக்கு செய்தி அனுப்பாதீர்கள்.', 'stop'],
+  ["don't stop my delivery", 'unknown'], ['stop changing my address', 'address'],
+])('prioritizes policy, withdrawal and mixed intent in %s', (text, kind) => {
+  expect(interpret(text, saturdayEvening).kind).toBe(kind)
+})
+
+it.each([
+  ['Please continue in English.', 'en'], ['Can we speak in Hindi?', 'hi'], ['English please.', 'en'],
+  ['Hindi mein batao.', 'hi'], ['Reply in Tamil.', 'ta'], ['Switch to English.', 'en'],
+  ['हिंदी में बात कीजिए।', 'hi'], ['தமிழில் பதிலளிக்கவும்.', 'ta'],
+])('switches immediately on %s and keeps the preference on fragments', (text, language) => {
+  const intent = interpret(text, saturdayEvening)
+  expect(intent).toEqual({ kind: 'choose_language', language })
+  expect(responseLanguage(text, intent, 'ta')).toBe(language)
+  for (const next of ['Monday evening', '110001', 'OK', 'Tuesday afternoon', 'tomorrow evening', 'today morning'])
+    expect(responseLanguage(next, interpret(next, saturdayEvening), language)).toBe(language)
+})

@@ -2,19 +2,22 @@ import { readFile } from 'node:fs/promises'
 import { startPolling } from './tms/poll.ts'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
+import { configuredBrowserAuth } from './browser-auth.ts'
 import { createApp } from './app.ts'
-import { startDemoAutomation } from './demo-automation.ts'
+import { startDemoAutomation, startSandboxMaintenance } from './demo-automation.ts'
 import { startOptOutWorkers, stopOptOutWorkers } from './eval.ts'
-import { isSpaRoute } from '../shared/ops.ts'
+import { isSpaRoute, operatorChatId } from '../shared/ops.ts'
 
-const app = createApp()
+const browser = configuredBrowserAuth()
+const app = createApp(undefined, undefined, browser)
 const indexHtml = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8')
 const csp = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 
 app.use('/assets/*', serveStatic({ root: './dist' }))
 app.get('*', c => {
   const pathname = new URL(c.req.url).pathname
-  if (!isSpaRoute(pathname)) return c.text('Not Found', 404)
+  if (!isSpaRoute(pathname) || (operatorChatId(pathname) && !browser?.sandboxOperatorId) ||
+      (pathname.startsWith('/demo/') && !browser?.publicDemo && !browser?.sandboxDesk)) return c.text('Not Found', 404)
   c.header('Content-Type', 'text/html; charset=utf-8')
   c.header('Cache-Control', 'no-store')
   c.header('Referrer-Policy', 'no-referrer')
@@ -31,6 +34,7 @@ const server = serve({ fetch: app.fetch, port, hostname: process.env.HOST || '0.
 const pollTimer = startPolling()
 startOptOutWorkers()
 const demoAutomation = startDemoAutomation()
+const stopSandbox = startSandboxMaintenance(browser?.sandboxDesk)
 
 let shuttingDown = false
 const shutdown = () => {
@@ -45,6 +49,7 @@ const shutdown = () => {
   failsafe.unref()
   void Promise.allSettled([
     demoAutomation?.stop(),
+    stopSandbox?.(),
     new Promise<void>(resolve => server.close(() => resolve())),
   ]).finally(() => {
     clearTimeout(failsafe)

@@ -65,6 +65,75 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
     return turnOutput.parse(data).messages.map(m => m.text).join('')
   }
   const missing = (id: string) => post(app, path + '/' + id + '/messages', { text: 'yes' }, 404)
+  stage('eval_weekday_correction')
+  {
+    const clock = now
+    now = new Date('2026-12-26T18:57:00+05:30')
+    const awb = 'weekday-correction'
+    const key = secret + '-weekday'
+    const writes: { date: string; slot: string }[] = []
+    let reads = 0
+    const writer = createReattemptClient({
+      reliability: createTmsReliability(), evidence: sandboxEvidence,
+      fetch: async (input, init) => {
+        assert.equal(new Headers(init?.headers).get('authorization') === 'Bearer ' + key, true)
+        const path = new URL(String(input)).pathname
+        if (init?.method === 'POST') {
+          assert.equal(path, '/v1/shipments/' + awb + '/reattempt')
+          const { date, slot } = JSON.parse(String(init.body))
+          writes.push({ date, slot })
+          return Response.json({ awb, status: 'success', date, slot })
+        }
+        reads++
+        assert.equal(path, '/v1/shipments/' + awb)
+        return Response.json({ awb, status: 'open', timeline: writes.map(item => ({ event: 'reattempt_scheduled', ...item })) })
+      },
+    })
+    const server = appFor(pool, writer)
+    const token = (await start(awb, key, server)).conversation_id
+    const ref = await sessions.resume(token)
+    assert(ref)
+    const actions = async () => (await pool.query('SELECT kind,state,attempt_count FROM actions WHERE tenant_id=$1 AND conversation_id=$2',
+      [ref.tenant, ref.id])).rows
+    const say = (text: string) => message(token, text, server)
+    assert.match(await say('Why was my delivery unsuccessful?'), /couldn’t reach you/)
+    assert.equal(await loadProposal(store, ref), null)
+    assert.match(await say('Can you deliver on Monday morning?'), /confirm 2026-12-28.*morning/)
+    assert.match(await say('Actually Monday evening would be better.'), /confirm 2026-12-28.*evening/)
+    const latest = await loadProposal(store, ref)
+    assert(latest?.corrected)
+    assert.deepEqual(latest.value, { kind: 'reattempt', date: '2026-12-28', slot: 'evening' })
+    assert.deepEqual(await actions(), [])
+    assert.deepEqual(writes, [])
+    assert.equal(reads, 0)
+    const receipt = await say('Yes, Monday evening.')
+    assert.match(receipt, /booked.*2026-12-28.*evening/)
+    assert.equal(await message(token, 'Yes, Monday evening.', appFor(second, writer)), receipt)
+    assert.equal(await say('yes'), receipt)
+    assert.deepEqual(writes, [{ date: '2026-12-28', slot: 'evening' }])
+    assert.deepEqual(await actions(), [{ kind: 'reattempt', state: 'succeeded', attempt_count: 1 }])
+
+    const another = (await start('weekday-switch', key, server)).conversation_id
+    const other = await sessions.resume(another)
+    assert(other)
+    const ask = (text: string) => message(another, text, server)
+    assert.match(await ask('Please deliver it in the evening.'), /choose today/)
+    assert.match(await ask('Monday'), /2026-12-28.*evening/)
+    assert.match(await ask('Make it Tuesday instead.'), /2026-12-29.*evening/)
+    const corrected = await loadProposal(store, other)
+    const before = reads
+    assert.match(await ask('Mera parcel kab aayega?'), /live tracking.*nahi/)
+    assert.match(await ask('मुझे मेरा सामान कब मिलेगा?'), /लाइव ट्रैकिंग/)
+    assert.match(await ask('எனது பார்சல் எப்போது வரும்?'), /சரியான நேரமோ/)
+    assert.match(await ask('Where is my package?'), /live tracking/)
+    assert.match(await ask('Yes, Monday evening.'), /2026-12-29 evening/)
+    assert.match(await ask('Yes'), /2026-12-29 evening/)
+    assert.deepEqual(await loadProposal(store, other), corrected)
+    assert.equal(reads, before)
+    assert.equal(writes.length, 1)
+    assert.equal((await pool.query('SELECT FROM actions WHERE conversation_id=$1', [other.id])).rowCount, 0)
+    now = clock
+  }
   stage('address_pin_only_evaluator')
   const pinOnlyKey = secret + '-pin-only'
   const pinOnlyReads: string[] = []
@@ -84,6 +153,9 @@ export async function conversationChecks(pool: Pool, second: Pool, config: Confi
   const preview = await message(pinOnlyId, '222222', pinOnlyApp)
   assert.match(preview, /Testville.*222222.*Address changes are unavailable here/s)
   assert.doesNotMatch(preview, /Confirm #/)
+  assert.match(await message(pinOnlyId, 'Why did the delivery fail?', pinOnlyApp), /problem with the address/)
+  assert.match(await message(pinOnlyId, 'What is my order status?', pinOnlyApp), /live tracking/)
+  assert.deepEqual(pinOnlyReads, ['111111', '222222'])
   const pinOnlyRef = await sessions.resume(pinOnlyId)
   assert(pinOnlyRef)
   const savedPreview = await loadProposal(store, pinOnlyRef)

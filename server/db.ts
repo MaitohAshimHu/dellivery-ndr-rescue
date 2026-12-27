@@ -78,6 +78,8 @@ export async function budgetedTransaction<T>(pool: Pool, budget: DatabaseBudget,
     return transaction(connection, async () => {
       checkBudget(budget)
       const remaining = remainingMs(budget)
+      // Never pass '0' to PostgreSQL timeout settings (0 disables timeouts).
+      if (remaining < 1) throw Error('Database deadline exceeded')
       await connection.query(`SELECT CASE WHEN current_setting('transaction_timeout',true) IS NOT NULL
           THEN set_config('transaction_timeout',$1,true) END,
         set_config('statement_timeout',$2,true),set_config('lock_timeout',$3,true)`,
@@ -88,8 +90,11 @@ export async function budgetedTransaction<T>(pool: Pool, budget: DatabaseBudget,
       return result
     })
   }
+  const task = run()
+  // Absorb late rejections after cutoff wins so destroyed in-flight queries never crash the process.
+  task.catch(() => {})
   try {
-    return await Promise.race([run(), cutoff])
+    return await Promise.race([task, cutoff])
   } finally {
     clearTimeout(timer)
     budget.signal.removeEventListener('abort', stop)

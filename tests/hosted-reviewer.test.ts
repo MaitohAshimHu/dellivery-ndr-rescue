@@ -1,3 +1,6 @@
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { expect, test } from 'vitest'
 import { configuredDemoCredential } from '../server/persistence/credentials.ts'
@@ -73,11 +76,23 @@ test('rejects raw ingestion and direct demo lookup before connecting or sending'
 
 test('CLI never reflects an invalid selector or a configuration error', () => {
   for (const args of [[...grant, '--secret=sentinel'], grant]) {
-    const result = spawnSync(process.execPath, ['scripts/hosted-reviewer.ts', ...args], {
-      env: { ...env, IDENTITY_HMAC_KEY: 'sentinel' }, encoding: 'utf8',
-    })
-    expect(result.status).toBe(1)
-    expect(result.stdout).toBe('')
-    expect(result.stderr).toBe('Hosted reviewer operation refused.\n')
+    // Restricted runners can deny the socket pairs Node uses for child pipes.
+    const directory = mkdtempSync(join(tmpdir(), 'ndr-cli-test-'))
+    const stdout = join(directory, 'out')
+    const stderr = join(directory, 'err')
+    const files: number[] = []
+    try {
+      for (const file of [stdout, stderr]) files.push(openSync(file, 'wx', 0o600))
+      const result = spawnSync(process.execPath, ['scripts/hosted-reviewer.ts', ...args], {
+        env: { ...env, IDENTITY_HMAC_KEY: 'sentinel' }, stdio: ['ignore', ...files],
+      })
+      expect(result.error).toBeUndefined()
+      expect(result.status).toBe(1)
+      expect(readFileSync(stdout, 'utf8')).toBe('')
+      expect(readFileSync(stderr, 'utf8')).toBe('Hosted reviewer operation refused.\n')
+    } finally {
+      for (const fd of files) closeSync(fd)
+      rmSync(directory, { recursive: true, force: true })
+    }
   }
 })

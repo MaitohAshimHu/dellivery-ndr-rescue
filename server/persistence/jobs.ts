@@ -1,9 +1,10 @@
+import { isSandboxDesk } from './demo-binding.ts'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import type { PoolClient } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import { deliveryReminder } from '../conversation-copy.ts'
 import { supportsOpening } from '../ndr-policy.ts'
 import { takeOver } from './conversations.ts'
-import { append, eligible, event, locked, readConversation } from './records.ts'
+import { append, eligible, event, inTransaction, locked, readConversation } from './records.ts'
 import type { Conversation, Ref, Store, Tenant } from './records.ts'
 
 interface Job extends Ref {
@@ -18,16 +19,66 @@ type JobState = { kind: 'reminder' | 'silence_handoff'; expected_version: string
 const liveClaim = `tenant_id=$1 AND conversation_id=$2 AND job_id=$3 AND lease_token=$4
   AND state='leased' AND lease_expires_at>clock_timestamp() AND due_at<=clock_timestamp()`
 
-export function scheduleReminder(store: Store, ref: Ref, version: string) {
+const activeSandboxDeskExists = (tenantExpr: string, conversationExpr: string) => `EXISTS (
+  SELECT 1 FROM sandbox_cases f JOIN sandbox_desks d USING (tenant_id,batch_id)
+  WHERE f.tenant_id=${tenantExpr} AND f.conversation_id=${conversationExpr}
+    AND d.token_digest IS NOT NULL AND d.operator_id IS NOT NULL
+    AND d.ended_at IS NULL AND d.retired_at IS NULL AND d.expires_at>clock_timestamp()
+)`
+
+export type ReminderScheduleOptions = {
+  reschedulePending?: boolean
+  assignedAt?: string
+}
+
+function reminderDelayMs(store: Store, tenant: string) {
+  return isSandboxDesk(tenant) ? store.config.sandboxReminderMs : store.config.reminderMs
+}
+
+function handoffDelayMs(store: Store, tenant: string) {
+  return isSandboxDesk(tenant) ? store.config.sandboxHandoffMs : store.config.handoffMs
+}
+
+export function scheduleReminder(store: Store, ref: Ref, version: string, options?: ReminderScheduleOptions) {
   return locked(store, ref, async (client, row) => {
-    if (!eligible(row) || !row.identified || version !== row.version) return false
+    if (!eligible(row) || !row.identified || row.hasInbound || row.state !== 'open' || version !== row.version) {
+      return false
+    }
+    const delayMs = reminderDelayMs(store, row.tenant)
+    const baseExpr = options?.assignedAt ? '$5::timestamptz' : 'clock_timestamp()'
+    if (options?.reschedulePending && isSandboxDesk(row.tenant)) {
+      // Re-anchor existing pending OR pre-assignment leased reminder rows for an
+      // eligible, un-replied open sandbox desk conversation. Invalidate stale lease
+      // authority and restore attempt_count for pre-assignment leases. Never revive
+      // completed, cancelled, review, suppressed, replied, closed or human-owned rows.
+      const params: unknown[] = [row.tenant, row.id, row.version, delayMs]
+      if (options.assignedAt) params.push(options.assignedAt)
+      const updated = await client.query(
+        `UPDATE scheduled_jobs
+         SET due_at=${baseExpr}+$4 * interval '1 millisecond',
+             state='pending',
+             lease_token=NULL,
+             lease_expires_at=NULL,
+             attempt_count=CASE WHEN state='leased' THEN GREATEST(attempt_count-1,0) ELSE attempt_count END
+         WHERE tenant_id=$1 AND conversation_id=$2 AND kind='reminder'
+           AND state IN ('pending','leased') AND expected_version=$3
+           AND EXISTS (
+             SELECT 1 FROM conversations c
+             WHERE c.tenant_id=$1 AND c.conversation_id=$2 AND c.last_inbound_at IS NULL
+           )`,
+        params,
+      )
+      if (updated.rowCount === 1) return true
+    }
+    const params: unknown[] = [row.tenant, row.id, randomUUID(), delayMs]
+    if (options?.assignedAt) params.push(options.assignedAt)
     const result = await client.query(
       `INSERT INTO scheduled_jobs
       (tenant_id,conversation_id,job_id,kind,expected_version,due_at)
-      SELECT tenant_id,conversation_id,$3,'reminder',version,clock_timestamp()+$4 * interval '1 millisecond'
+      SELECT tenant_id,conversation_id,$3,'reminder',version,${baseExpr}+$4 * interval '1 millisecond'
       FROM conversations WHERE tenant_id=$1 AND conversation_id=$2 AND last_inbound_at IS NULL
       ON CONFLICT DO NOTHING`,
-      [row.tenant, row.id, randomUUID(), store.config.reminderMs],
+      params,
     )
     return !!result.rowCount
   })
@@ -40,15 +91,15 @@ export type JobClaimResult =
   | { kind: 'empty' }
 
 const claimWhereBySource: Readonly<Record<JobClaimSource, string>> = {
-  due: `state='pending' AND due_at<=clock_timestamp()`,
-  expired: `state='leased' AND lease_expires_at<=clock_timestamp()`,
-  any: `((state='pending' AND due_at<=clock_timestamp()) OR (state='leased' AND lease_expires_at<=clock_timestamp()))`,
+  due: `j.state='pending' AND j.due_at<=clock_timestamp()`,
+  expired: `j.state='leased' AND j.lease_expires_at<=clock_timestamp()`,
+  any: `((j.state='pending' AND j.due_at<=clock_timestamp()) OR (j.state='leased' AND j.lease_expires_at<=clock_timestamp()))`,
 }
 
 const claimOrderBySource: Readonly<Record<JobClaimSource, string>> = {
-  due: 'due_at,job_id',
-  expired: 'lease_expires_at,job_id',
-  any: 'due_at,job_id',
+  due: 'j.due_at,j.job_id',
+  expired: 'j.lease_expires_at,j.job_id',
+  any: 'j.due_at,j.job_id',
 }
 
 export async function claimNextJob(
@@ -57,31 +108,37 @@ export async function claimNextJob(
   options: { source?: JobClaimSource; credentialFingerprint?: Buffer } = {},
 ): Promise<JobClaimResult> {
   if (tenant.scope !== 'demo') return { kind: 'empty' }
+  store.signal?.throwIfAborted()
   const source = options.source ?? 'any'
   const fingerprint = options.credentialFingerprint ?? null
   if (fingerprint !== null && fingerprint.length !== 32) return { kind: 'empty' }
+  const notSandbox = !isSandboxDesk(tenant.tenant)
   const lease = randomUUID()
-  const result = await store.pool.query<{ id: string; job: string; state: string }>(
-    `WITH candidate AS (
-    SELECT job_id,attempt_count>=3 AS exhausted FROM scheduled_jobs JOIN tenants USING (tenant_id)
-    WHERE tenant_id=$1 AND scope=$2 AND disabled_at IS NULL
-      AND ($4::bytea IS NULL OR credential_fingerprint=$4)
-      AND ${claimWhereBySource[source]}
-    ORDER BY ${claimOrderBySource[source]} LIMIT 1 FOR UPDATE OF scheduled_jobs SKIP LOCKED
-  ) UPDATE scheduled_jobs j SET lease_token=CASE WHEN NOT exhausted THEN $3::uuid END,
-    lease_expires_at=CASE WHEN NOT exhausted THEN clock_timestamp()+interval '30 seconds' END,
-    state=CASE WHEN exhausted THEN 'review' ELSE 'leased' END,
-    attempt_count=attempt_count+CASE WHEN exhausted THEN 0 ELSE 1 END
-    FROM candidate WHERE j.job_id=candidate.job_id
-    RETURNING j.conversation_id AS id,j.job_id AS job,j.state`,
-    [tenant.tenant, tenant.scope, lease, fingerprint],
-  )
-  const row = result.rows[0]
-  if (!row) return { kind: 'empty' }
-  if (row.state === 'review') return { kind: 'exhausted', jobId: row.job }
-  return row.state === 'leased'
-    ? { kind: 'leased', job: { tenant: tenant.tenant, scope: tenant.scope, id: row.id, job: row.job, lease } }
-    : { kind: 'empty' }
+  const runClaim = async (db: Pool | PoolClient): Promise<JobClaimResult> => {
+    const result = await db.query<{ id: string; job: string; state: string }>(
+      `WITH candidate AS (
+      SELECT j.job_id,j.attempt_count>=3 AS exhausted FROM scheduled_jobs j JOIN tenants t USING (tenant_id)
+      WHERE j.tenant_id=$1 AND t.scope=$2 AND t.disabled_at IS NULL
+        AND ($4::bytea IS NULL OR t.credential_fingerprint=$4)
+        AND ${claimWhereBySource[source]}
+        AND ($5::boolean OR ${activeSandboxDeskExists('j.tenant_id', 'j.conversation_id')})
+      ORDER BY ${claimOrderBySource[source]} LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+    ) UPDATE scheduled_jobs j SET lease_token=CASE WHEN NOT exhausted THEN $3::uuid END,
+      lease_expires_at=CASE WHEN NOT exhausted THEN clock_timestamp()+interval '30 seconds' END,
+      state=CASE WHEN exhausted THEN 'review' ELSE 'leased' END,
+      attempt_count=j.attempt_count+CASE WHEN exhausted THEN 0 ELSE 1 END
+      FROM candidate WHERE j.job_id=candidate.job_id
+      RETURNING j.conversation_id AS id,j.job_id AS job,j.state`,
+      [tenant.tenant, tenant.scope, lease, fingerprint, notSandbox],
+    )
+    const row = result.rows[0]
+    if (!row) return { kind: 'empty' }
+    if (row.state === 'review') return { kind: 'exhausted', jobId: row.job }
+    return row.state === 'leased'
+      ? { kind: 'leased', job: { tenant: tenant.tenant, scope: tenant.scope, id: row.id, job: row.job, lease } }
+      : { kind: 'empty' }
+  }
+  return store.budget ? inTransaction(store.pool, runClaim, store.budget) : runClaim(store.pool)
 }
 
 export async function claimJob(
@@ -98,6 +155,10 @@ async function canProcess(client: PoolClient, row: Conversation, job: JobState) 
       row.ndrStatus?.toLowerCase() !== 'open' || !supportsOpening(row.reasonCode) || row.state !== 'open' ||
       row.proposal !== null || row.actionVersion !== null) return false
 
+  if (isSandboxDesk(row.tenant) && !(await client.query(`SELECT FROM sandbox_cases f
+    JOIN sandbox_desks d USING(tenant_id,batch_id) WHERE f.tenant_id=$1 AND f.conversation_id=$2
+    AND d.token_digest IS NOT NULL AND d.operator_id IS NOT NULL
+    AND d.ended_at IS NULL AND d.retired_at IS NULL AND d.expires_at>clock_timestamp()`, [row.tenant, row.id])).rowCount) return false
   const reminder = job.kind === 'reminder'
   if (row.sequence !== (reminder ? '2' : '3')) return false
   const ready = await client.query(`SELECT 1 FROM tenants t WHERE t.tenant_id=$1 AND t.scope='demo'
@@ -137,6 +198,25 @@ export function completeJob(store: Store, claim: Job, credentialFingerprint?: Bu
       `SELECT kind,expected_version FROM scheduled_jobs WHERE ${liveClaim} FOR UPDATE`, key,
     )
     if (!job) return false
+    if (isSandboxDesk(row.tenant) && eligible(row) && !row.hasInbound &&
+        row.version === job.expected_version && row.state === 'open') {
+      const { rows: [desk] } = await client.query<{ unassigned_live: boolean }>(
+        `SELECT (d.token_digest IS NULL AND d.ended_at IS NULL AND d.retired_at IS NULL) AS unassigned_live
+         FROM sandbox_cases f JOIN sandbox_desks d USING (tenant_id,batch_id)
+         WHERE f.tenant_id=$1 AND f.conversation_id=$2`,
+        [row.tenant, row.id],
+      )
+      // Unassigned live inventory (including previously provisioned rows) must not be
+      // permanently cancelled as stale merely because assignment has not occurred yet.
+      if (desk?.unassigned_live) {
+        await client.query(
+          `UPDATE scheduled_jobs SET state='pending',lease_token=NULL,lease_expires_at=NULL,
+           attempt_count=GREATEST(attempt_count-1,0) WHERE ${liveClaim}`,
+          key,
+        )
+        return false
+      }
+    }
     if (!await canProcess(client, row, job)) {
       const cancelled = await client.query(`UPDATE scheduled_jobs SET state='cancelled',cancel_reason='stale',
         completed_at=clock_timestamp(),lease_token=NULL,lease_expires_at=NULL WHERE ${liveClaim}`, key)
@@ -150,13 +230,23 @@ export function completeJob(store: Store, claim: Job, credentialFingerprint?: Bu
       await event(client, row, 'message_saved', 'assistant')
       await event(client, row, 'reminder_recorded')
     }
+    const activeDeskFence = isSandboxDesk(row.tenant)
+      ? ` AND ${activeSandboxDeskExists('scheduled_jobs.tenant_id', 'scheduled_jobs.conversation_id')}`
+      : ''
     const { rows: [done] } = await client.query<{ completed_at: string }>(
       `UPDATE scheduled_jobs SET state='completed',completed_at=clock_timestamp(),lease_token=NULL,lease_expires_at=NULL
-      WHERE ${liveClaim} RETURNING completed_at::text`, key,
+      WHERE ${liveClaim}${activeDeskFence} RETURNING completed_at::text`, key,
     )
     if (!done) throw Error('Job completion unavailable')
 
     if (job.kind === 'silence_handoff') {
+      if (isSandboxDesk(row.tenant)) {
+        const { rowCount } = await client.query(
+          `SELECT 1 WHERE ${activeSandboxDeskExists('$1', '$2')}`,
+          [row.tenant, row.id],
+        )
+        if (rowCount !== 1) throw Error('Sandbox assignment expired')
+      }
       await takeOver(client, row, null)
     } else {
       const updated = await readConversation(client, row)
@@ -168,8 +258,10 @@ export function completeJob(store: Store, claim: Job, credentialFingerprint?: Bu
       const handoff = await client.query(
         `INSERT INTO scheduled_jobs
         (tenant_id,conversation_id,job_id,kind,expected_version,due_at)
-        VALUES ($1,$2,$3,'silence_handoff',$4,$5::timestamptz+$6 * interval '1 millisecond')`,
-        [row.tenant, row.id, randomUUID(), updated.version, done.completed_at, config.handoffMs],
+        SELECT $1,$2,$3,'silence_handoff',$4,$5::timestamptz+$6 * interval '1 millisecond'
+        WHERE $7::boolean OR ${activeSandboxDeskExists('$1', '$2')}`,
+        [row.tenant, row.id, randomUUID(), updated.version, done.completed_at,
+          handoffDelayMs(store, row.tenant), !isSandboxDesk(row.tenant)],
       )
       if (handoff.rowCount !== 1) throw Error('Silence handoff unavailable')
     }

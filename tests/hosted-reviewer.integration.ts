@@ -3,7 +3,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { mock } from 'node:test'
-import type { Pool } from 'pg'
+import type { Pool, PoolConfig } from 'pg'
+import { publicDemoChecks } from './public-demo.integration.ts'
 import { reviewerGrantFile } from '../scripts/hosted-reviewer.ts'
 import { reviewerAdmin } from '../scripts/hosted-reviewer-store.ts'
 import { createCustomerTurnAdapter } from '../server/customer-turn.ts'
@@ -45,7 +46,7 @@ async function readGrant(path: string) {
   }
 }
 
-export async function reviewerChecks(pool: Pool, stage: (name: string) => void) {
+export async function reviewerChecks(pool: Pool, options: PoolConfig, stage: (name: string) => void) {
   const store = { pool, config, businessClock: () => new Date('2026-12-21T10:00:00+05:30') }
   const admin = reviewerAdmin(store)
   const auth = customerAuth(store)
@@ -228,6 +229,14 @@ export async function reviewerChecks(pool: Pool, stage: (name: string) => void) 
   assert.equal((await turns.stop(stopCase.token, 'STOP')).kind, 'suppressed')
   assert.equal((await turns.stop(stopCase.token, 'STOP')).kind, 'suppressed')
   assert((await readConversation(pool, stopCase.ref))?.suppressed)
+
+  const reviewerBefore = await snapshot()
+  await publicDemoChecks(options, store, stage, {
+    cookie: '__Host-ndr_operator=' + importedOperator.token + '; __Host-ndr_customer=' + address.token,
+    id: address.ref.id,
+  })
+  assert.deepEqual(await snapshot(), reviewerBefore)
+  assert.deepEqual(await controls(), before)
 
   stage('reviewer_takeover_stop')
   const reviewer = await login('reviewer.operator', tenant)

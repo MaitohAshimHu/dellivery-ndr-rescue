@@ -601,7 +601,7 @@ export async function demoParityChecks(pool: Pool, second: Pool, stage: (name: s
     let evalClock = new Date('2026-12-25T21:22:00+05:30')
     const schedulingTime = () => evalClock
     const naturalRequest = { text: 'Can you deliver my parcel tomorrow evening?' }
-    const eveningPrompt = { messages: [{ text: 'Please confirm 2026-12-26 in the evening (IST).' }] }
+    const eveningPrompt = { messages: [{ text: 'Would you like another delivery attempt on Saturday, 26 December in the evening (IST)? Reply “confirm 2026-12-26 evening”.' }] }
     const evalRt = createEvaluatorRuntime({ pool, config, demoCredential: bindingA, businessClock: schedulingTime },
       fakeFetch, makeReliability())
     const both = createApp(undefined, { enabled: true, service: evalRt.service }, {

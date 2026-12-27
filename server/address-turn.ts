@@ -64,22 +64,26 @@ export async function collectAddress(store: Transaction, row: Conversation, text
   const confirming = active?.status === 'presented' && matchesConfirmation(text, active.version)
   const neutral = ['confirm', 'ack', 'choose_language', 'status'].includes(input.kind) ||
     /^(?:confirm|pakka|पुष्टि|உறுதி) #\d+[.!।]?$/iu.test(text.trim())
+  const rejectedPin = active?.value.kind === 'address_update' ? active.value.rejectedPin : undefined
+  const activeDraft: Draft = rejectedPin && draft.pin === rejectedPin ? { ...draft, pin: undefined } : draft
   if (!confirming && neutral) {
-    return reply(store, row, active?.status === 'presented' ? copy.prompt(draft, canWrite ? active.version : undefined) : copy.ask(draft))
+    return reply(store, row, active?.status === 'presented' ? copy.prompt(draft, canWrite ? active.version : undefined) : copy.ask(activeDraft))
   }
   let revision = active?.version
   let candidate = draft
   if (!confirming) {
     const patch = parseAddress(text, draft)
-    if (!patch && !looksLikeAddressEdit(text)) return reply(store, row, copy.ask(draft))
+    if (!patch && !looksLikeAddressEdit(text)) return reply(store, row, copy.ask(activeDraft))
     const saved = await saveProposal(store, row, { version: row.version, replace: !active,
       change: { kind: 'address_update', binding: target.customer, ...patch } })
     if (!saved) throw Error('Address draft conflict')
     revision = saved.version
     candidate = { ...draft, ...patch }
-    if (active?.value.kind === 'address_update' && active.value.rejectedPin && candidate.pin === active.value.rejectedPin)
+    const pinStillRejected = !!rejectedPin && candidate.pin === rejectedPin
+    if (pinStillRejected && patch?.pin === rejectedPin)
       return reply(store, row, copy.unserviceable)
-    if (!patch) return reply(store, row, copy.ask(candidate))
+    const askCandidate = pinStillRejected ? { ...candidate, pin: undefined } : candidate
+    if (!patch || pinStillRejected) return reply(store, row, copy.ask(askCandidate))
   }
   const { line, landmark, city, pin } = candidate
   const complete = fields.safeParse({ line, landmark, city, pin })

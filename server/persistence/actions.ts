@@ -554,8 +554,10 @@ type ReattemptRow = Omit<Action, 'state'> & { state: 'pending' | 'processing' | 
 
 async function currentReattempt(client: PoolClient, row: Conversation) {
   return (await client.query<ReattemptRow>(
-    `SELECT * FROM actions WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3
-      AND kind='reattempt' AND payload_version=1`, [row.tenant, row.id, row.proposal],
+    `SELECT action_id,kind,state,attempt_count,outcome_code,proposal_version,
+      expected_version,idempotency_key,payload_ciphertext,result_message_seq
+     FROM actions WHERE tenant_id=$1 AND conversation_id=$2 AND proposal_version=$3
+       AND kind='reattempt' AND payload_version=1`, [row.tenant, row.id, row.proposal],
   )).rows[0]
 }
 

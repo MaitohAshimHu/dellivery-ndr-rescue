@@ -194,3 +194,9 @@ export function createGeminiInterpreter(env: NodeJS.ProcessEnv = process.env, re
 
   return { suggest, stats: () => ({ attempts, latencyMs, maxLatencyMs, outcomes: { ...outcomes }, tokens: { ...tokens } }) }
 }
+
+// Evaluator and opted-in connected chat share a single process quota.
+let sharedInterpreter: ReturnType<typeof createGeminiInterpreter>
+export function defaultInterpreter() {
+  return sharedInterpreter ??= createGeminiInterpreter()
+}

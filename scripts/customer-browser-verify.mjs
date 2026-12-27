@@ -130,8 +130,8 @@ class CdpClient {
   }
 }
 
-async function createPage(cdp, browserContextId) {
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId })
+async function createPage(cdp, browserContextId, existingTarget) {
+  const targetId = existingTarget ?? (await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId })).targetId
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true })
   await cdp.send('Page.enable', {}, sessionId)
   await cdp.send('Runtime.enable', {}, sessionId)
@@ -163,6 +163,9 @@ async function createPage(cdp, browserContextId) {
       method: req?.method ?? 'GET',
       status: params.response.status,
       reqHeaders: req?.headers ?? {},
+      requestId: params.requestId,
+      loaderId: params.loaderId,
+      resourceType: params.type,
     })
   })
   return {
@@ -360,6 +363,45 @@ async function seedFixtureCase(pool, config, tenant, fingerprint, opts) {
   return { tenant, scope: 'demo', id: row.id }
 }
 
+async function launchBrowser(chromeBin, userDataDir) {
+  const chrome = spawn(chromeBin, [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] })
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      let buf = ''
+      const timer = setTimeout(() => reject(Error('Timed out waiting for Chromium DevTools URL')), 15_000)
+      chrome.stderr.on('data', chunk => {
+        if (buf === null) return
+        buf += String(chunk)
+        const match = /DevTools listening on (ws:\/\/\S+)/.exec(buf)
+        if (match) {
+          clearTimeout(timer)
+          buf = null
+          resolve(match[1])
+        }
+      })
+      chrome.once('exit', code => {
+        clearTimeout(timer)
+        reject(Error(`Chromium exited early with code ${code}`))
+      })
+    })
+    const cdp = await CdpClient.connect(wsUrl)
+    return { chrome, cdp }
+  } catch (error) {
+    chrome.kill('SIGTERM')
+    throw error
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   const dbUrl = validateDisposableDbUrl(process.env.TEST_DATABASE_URL)
@@ -461,34 +503,7 @@ async function main() {
     server = await startStaticAndApiServer(apiApp, distDir, chosenPort, origin)
 
     // Launch headless Chromium.
-    chrome = spawn(chromeBin, [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--disable-extensions',
-      '--disable-background-networking',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${userDataDir}`,
-      'about:blank',
-    ], { stdio: ['ignore', 'ignore', 'pipe'] })
-    const wsUrl = await new Promise((resolve, reject) => {
-      let buf = ''
-      const timer = setTimeout(() => reject(Error('Timed out waiting for Chromium DevTools URL')), 15_000)
-      chrome.stderr.on('data', chunk => {
-        buf += String(chunk)
-        const match = /DevTools listening on (ws:\/\/\S+)/.exec(buf)
-        if (match) {
-          clearTimeout(timer)
-          resolve(match[1])
-        }
-      })
-      chrome.once('exit', code => {
-        clearTimeout(timer)
-        reject(Error(`Chromium exited early with code ${code}`))
-      })
-    })
-    cdp = await CdpClient.connect(wsUrl)
+    ;({ chrome, cdp } = await launchBrowser(chromeBin, userDataDir))
 
     // Create separate browser contexts: customerCtx (primary), opCtx (operator), extraCtx (closed/long/i18n).
     const { browserContextId: customerCtx } = await cdp.send('Target.createBrowserContext')
@@ -553,7 +568,7 @@ async function main() {
 
     await setInputValue(custPage, '#customer-message-input', 'Can you deliver my parcel tomorrow evening?')
     await clickSelector(custPage, '.customer-send-btn')
-    await waitFor(() => custPage.eval('document.body.innerText.includes("Please confirm 2026-12-26 in the evening (IST).")'),
+    await waitFor(() => custPage.eval('document.body.innerText.includes("Would you like another delivery attempt on Saturday, 26 December in the evening (IST)? Reply “confirm 2026-12-26 evening”.")'),
       'Saturday evening proposal at the reproduced IST time')
     assert.equal((await pool.query('SELECT 1 FROM actions WHERE conversation_id=$1', [caseA.id])).rowCount, 0)
     matrix.natural_delivery_question = 'pass'
@@ -1124,7 +1139,10 @@ async function main() {
   }
 }
 
-main().catch(error => {
+export { assertCleanStorageAndUrl, assertNoHorizontalOverflow, clickButtonByText, clickSelector, createPage,
+  findChrome, launchBrowser, setInputValue, startStaticAndApiServer, waitFor }
+
+if (import.meta.main) main().catch(error => {
   console.error(error instanceof Error ? error.stack ?? error.message : error)
   process.exitCode = 1
 })

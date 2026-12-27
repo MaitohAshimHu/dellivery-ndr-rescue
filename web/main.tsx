@@ -1,23 +1,29 @@
 import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { uuidPattern, type OpsSessionInfo } from '../shared/ops.ts'
+import { operatorChatId, reviewCaseId, uuidPattern, type OpsSessionInfo } from '../shared/ops.ts'
 import { ApiError, watchOperatorSession } from './api.ts'
 import { CustomerChat } from './components/CustomerChat.tsx'
 import { OpsConsole } from './components/OpsConsole.tsx'
 import { OpsLogin } from './components/OpsLogin.tsx'
+import { PublicDemo } from './components/PublicDemo.tsx'
 import { PublicEntry } from './components/PublicEntry.tsx'
 import { SchedulingPreview } from './components/SchedulingPreview.tsx'
 import './style.css'
 
 type Route =
   | { kind: 'home' }
+  | { kind: 'demo'; desk: boolean }
   | { kind: 'chat' }
+  | { kind: 'sandboxChat'; id: string }
   | { kind: 'preview' }
   | { kind: 'login' }
   | { kind: 'ops'; conversationId: string | null }
   | { kind: 'not_found' }
 
 function parseRoute(pathname: string): Route {
+  const id = operatorChatId(pathname)
+  if (id) return { kind: 'sandboxChat', id }
+  if (reviewCaseId(pathname) || pathname === '/demo/chat' || pathname === '/demo/ops') return { kind: 'demo', desk: pathname === '/demo/ops' }
   if (pathname === '/') return { kind: 'home' }
   if (pathname === '/chat') return { kind: 'chat' }
   if (pathname === '/preview') return { kind: 'preview' }
@@ -57,6 +63,14 @@ function App() {
   }, [route.kind])
 
   useEffect(() => {
+    if (route.kind === 'sandboxChat') {
+      return watchOperatorSession({
+        checkImmediately: false,
+        invalidate: () => setSessionGeneration(value => value + 1),
+        success: () => {},
+        reject: () => window.location.replace('/ops/login'),
+      })
+    }
     if (route.kind !== 'ops') return
     // Keep one watcher for the entire desk, including conversation navigation.
     return watchOperatorSession({
@@ -97,6 +111,15 @@ function App() {
     navigate('/ops/login', true)
   }, [navigate])
 
+  if (route.kind === 'sandboxChat') return (
+    <div className="demo-workspace">
+      <header className="demo-bar"><strong>TMS sandbox</strong> Use fictional details only.
+        <a href={'/ops/conversations/' + route.id}>Operations console</a>
+      </header>
+      <CustomerChat key={route.id + sessionGeneration} staff onNavigate={() => window.location.assign('/ops')} />
+    </div>
+  )
+  if (route.kind === 'demo') return <PublicDemo desk={route.desk} />
   if (route.kind === 'home') return <PublicEntry />
   if (route.kind === 'chat') return <CustomerChat onNavigate={navigate} />
   if (route.kind === 'preview') return <SchedulingPreview />

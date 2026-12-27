@@ -15,11 +15,14 @@ export function PublicEntry() {
           </div>
           <div>
             <Icon name="inbox" />
-            <div><a href="/ops/login">Operator sign in</a><span>Review failed deliveries and reply to customers.</span></div>
+            <div><a href="/ops/login">Operations console</a><span>Review failed deliveries and reply to customers.</span></div>
             <Icon name="arrow" />
           </div>
         </nav>
-        <a className="preview-link" href="/preview"><Icon name="calendar" />Preview delivery time slots</a>
+        <div className="entry-links">
+          <a className="preview-link" href="/preview"><Icon name="calendar" />Preview delivery time slots</a>
+        </div>
+        {/* Integration guide reserved for a later release. */}
       </main>
     </div>
   )

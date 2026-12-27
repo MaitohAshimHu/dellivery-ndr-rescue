@@ -1,3 +1,4 @@
+import { DemoEntry } from './PublicDemo.tsx'
 import { PublicHeader } from './Identity.tsx'
 import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError, loginOperator, watchOperatorSession } from '../api.ts'
@@ -123,6 +124,7 @@ export function OpsLogin({
               </button>
             </form>
           )}
+          {!checking && <DemoEntry />}
         </section>
       </main>
     </div>

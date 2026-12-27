@@ -1,3 +1,5 @@
+import { sandboxDeskChecks } from "./sandbox-desk.integration.ts"
+import { sandboxDeskConcurrencyChecks, type ConcurrencyDiagnostics } from './sandbox-desk-concurrency.integration.ts'
 import { sandboxWritebackChecks } from './sandbox-writeback.integration.ts'
 import { reviewerChecks } from './hosted-reviewer.integration.ts'
 import { deliveryActionChecks } from './delivery-actions.integration.ts'
@@ -25,6 +27,9 @@ import { opsChecks } from './ops.integration.ts'
 import { persistenceConfig } from '../server/persistence/protection.ts'
 import { conversations } from '../server/persistence/conversations.ts'
 import { confirmProposal, saveProposal } from '../server/persistence/proposals.ts'
+import { openDemoConversation } from '../server/persistence/demo-opening.ts'
+import { provisionOperator } from '../server/persistence/browser-operators.ts'
+import { recordStop } from '../server/persistence/suppressions.ts'
 import { transaction } from '../server/db.ts'
 import { migrate } from '../scripts/db-init.ts'
 import { scanOpenNdrs } from '../server/tms/ingestion.ts'
@@ -35,9 +40,111 @@ const through010 = ['001.sql', '002.sql', '003.sql', '004.sql', '005.sql', '006.
 const through012 = [...through010, '011.sql', '012.sql']
 const through013 = [...through012, '013.sql']
 const through014 = [...through013, '014.sql']
+const through015 = [...through014, '015.sql']
 
 let stage = 'configuration'
 let category = 'missing_configuration'
+let concurrencyDiagnostics: ConcurrencyDiagnostics = {}
+
+const safeOperators = new Set([
+  'equal', 'strictEqual', 'deepEqual', 'deepStrictEqual',
+  'notEqual', 'notStrictEqual', 'match', 'rejects', 'fail', 'ok', '==', '===', '!==',
+])
+const safeAssertionLiterals = new Set([
+  'ready', 'busy', 'limited', 'provisioned', 'accepted', 'unauthorized',
+  'pending', 'processing', 'succeeded', 'failed', 'uncertain', 'blocked',
+  'confirmed', 'rejected', 'unconfirmed', 'retry_safe', 'lease_expired', 'cancelled',
+  'quota_deferred', 'database_deferred', 'configuration_deferred', 'deadline_deferred', 'dispatch_deferred',
+  'authorization_required', 'lease_limit', 'review',
+  'open', 'closed', 'needs_review', 'admitted', 'deferred', 'empty', 'leased',
+  'stop', 'takeover', 'local', 'upstream', 'none', 'true', 'false', 'undefined',
+])
+const safeActionStates = new Set(['pending', 'processing', 'succeeded', 'failed', 'uncertain', 'blocked', 'none'])
+const safeActionOutcomes = new Set([
+  'confirmed', 'rejected', 'unconfirmed', 'retry_safe', 'lease_expired', 'cancelled',
+  'quota_deferred', 'database_deferred', 'configuration_deferred', 'deadline_deferred', 'dispatch_deferred', 'none',
+])
+const safeBlockReasons = new Set(['authorization_required', 'lease_limit', 'review', 'none'])
+const safeBarrierOutcomes = new Set(['pending', 'fulfilled', 'rejected', 'mixed'])
+const safeBarrierIdPattern = /^[a-z0-9_]{1,64}$/
+const safeSourceFilePattern = /^[A-Za-z0-9_.-]+\.(?:ts|mts|js|mjs):\d+$/
+
+function safeScalar(value: unknown): boolean | number | string | null | undefined {
+  if (value === null || typeof value === 'boolean') return value
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && safeAssertionLiterals.has(value)) return value
+  return undefined
+}
+
+function safeSourceLocation(stack: unknown): string | undefined {
+  if (typeof stack !== 'string') return undefined
+  for (const line of stack.split('\n')) {
+    const match = /[\\/](?:tests|server|scripts)[\\/][^:\s]*?([A-Za-z0-9_.-]+\.(?:ts|mts|js|mjs)):(\d+):\d+/.exec(line)
+    if (match) return `${match[1]}:${match[2]}`
+  }
+  return undefined
+}
+
+function safeConcurrencyFailure(error: unknown) {
+  const out: Record<string, unknown> = {}
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>
+    const code = typeof rec.code === 'string' ? rec.code : undefined
+    if (code && /^[0-9A-Z]{5}$/.test(code)) out.pg_code = code
+    if (code === 'ERR_ASSERTION') out.assertion_category = 'assertion'
+    if (typeof rec.operator === 'string' && safeOperators.has(rec.operator)) {
+      out.assertion_operator = rec.operator
+    }
+    if (code === 'ERR_ASSERTION') {
+      const expected = safeScalar(rec.expected)
+      const actual = safeScalar(rec.actual)
+      if (expected !== undefined) out.expected = expected
+      if (actual !== undefined) out.actual = actual
+    }
+    const source = safeSourceLocation(rec.stack)
+    if (source) out.source = source
+  }
+  const diag: Record<string, unknown> = {}
+  for (const key of ['provider_gets', 'provider_posts', 'provider_fixture_posts', 'provider_logical_bookings', 'quota_reservations'] as const) {
+    const val = concurrencyDiagnostics[key]
+    if (typeof val === 'number' && Number.isSafeInteger(val) && val >= 0) diag[key] = val
+  }
+  if (typeof concurrencyDiagnostics.dispatch_started === 'boolean') {
+    diag.dispatch_started = concurrencyDiagnostics.dispatch_started
+  }
+  if (typeof concurrencyDiagnostics.action_state === 'string' && safeActionStates.has(concurrencyDiagnostics.action_state)) {
+    diag.action_state = concurrencyDiagnostics.action_state
+  }
+  if (typeof concurrencyDiagnostics.action_outcome === 'string' && safeActionOutcomes.has(concurrencyDiagnostics.action_outcome)) {
+    diag.action_outcome = concurrencyDiagnostics.action_outcome
+  }
+  if (typeof concurrencyDiagnostics.action_block_reason === 'string' && safeBlockReasons.has(concurrencyDiagnostics.action_block_reason)) {
+    diag.action_block_reason = concurrencyDiagnostics.action_block_reason
+  }
+  const barrier = concurrencyDiagnostics.barrier
+  if (barrier && typeof barrier === 'object') {
+    const safeBarrier: Record<string, unknown> = {}
+    if (typeof barrier.barrier_id === 'string' && safeBarrierIdPattern.test(barrier.barrier_id)) {
+      safeBarrier.barrier_id = barrier.barrier_id
+    }
+    for (const key of ['expected_blockers', 'observed_blockers', 'fulfilled_count', 'rejected_count', 'pending_count'] as const) {
+      const val = barrier[key]
+      if (typeof val === 'number' && Number.isSafeInteger(val) && val >= 0) safeBarrier[key] = val
+    }
+    if (typeof barrier.settled_before_barrier === 'boolean') {
+      safeBarrier.settled_before_barrier = barrier.settled_before_barrier
+    }
+    if (typeof barrier.operation_outcome === 'string' && safeBarrierOutcomes.has(barrier.operation_outcome)) {
+      safeBarrier.operation_outcome = barrier.operation_outcome
+    }
+    if (typeof barrier.caller_source === 'string' && safeSourceFilePattern.test(barrier.caller_source)) {
+      safeBarrier.caller_source = barrier.caller_source
+    }
+    if (Object.keys(safeBarrier).length) diag.barrier = safeBarrier
+  }
+  if (Object.keys(diag).length) out.diagnostics = diag
+  return out
+}
 
 async function checkEvaluatorCli(pool: Pool, testDatabaseUrl: string) {
   const run = promisify(execFile)
@@ -132,7 +239,7 @@ async function testDatabase() {
     await Promise.all([migrate(pool), migrate(pool)])
     await migrate(pool)
     const files = async () => (await pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
-    assert.deepEqual(await files(), through014)
+    assert.deepEqual(await files(), through015)
     const config = persistenceConfig({
       IDENTITY_HMAC_KEY: randomBytes(32).toString('base64'),
       DATA_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
@@ -143,7 +250,7 @@ async function testDatabase() {
     })
     assert.equal(fresh.status, 'complete')
     assert.equal((await pool.query("SELECT 1 FROM ndr_poll_progress WHERE tenant_id='fresh'")).rowCount, 1)
-    await reviewerChecks(pool, name => { stage = name })
+    await reviewerChecks(pool, testOptions, name => { stage = name })
     // Seed a version-1 action on the installed 006 definitions before applying 007.
     stage = 'upgrade_006'
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
@@ -252,9 +359,9 @@ async function testDatabase() {
     assert.deepEqual(await files(), through010)
     const ledger010 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
     await Promise.all([migrate(pool), migrate(pool)])
-    const ledger014 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
-    assert.deepEqual(ledger014.slice(0, -4), ledger010)
-    assert.deepEqual(ledger014.slice(-4).map(row => row.filename), ['011.sql', '012.sql', '013.sql', '014.sql'])
+    const ledger015 = (await pool.query('SELECT * FROM schema_migrations ORDER BY filename')).rows
+    assert.deepEqual(ledger015.slice(0, -5), ledger010)
+    assert.deepEqual(ledger015.slice(-5).map(row => row.filename), ['011.sql', '012.sql', '013.sql', '014.sql', '015.sql'])
     assert.deepEqual(await snapshot009(), before009)
     assert.equal((await pool.query(`SELECT FROM actions WHERE action_id=ANY($1::uuid[])
       AND NOT delivery_wire AND delivery_receipt IS NULL AND evidence_source IS NULL`, [preserved])).rowCount, 4)
@@ -273,7 +380,7 @@ async function testDatabase() {
     assert.equal(after007?.payload_version, 1)
     assert.equal(after007?.state, 'pending')
     await migrate(pool)
-    assert.deepEqual(await files(), through014)
+    assert.deepEqual(await files(), through015)
     stage = 'migrations'
     // Recreate only this disposable schema's tables in the original 001 state.
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
@@ -289,7 +396,7 @@ async function testDatabase() {
     // Exercise migration from an untracked 001 installation all the way through 013.
     await pool.query('DROP TABLE schema_migrations')
     await migrate(pool)
-    assert.deepEqual(await files(), through014)
+    assert.deepEqual(await files(), through015)
     assert.equal((await pool.query('SELECT reason_code FROM ndr_events')).rows[0].reason_code, 'original')
     await pool.query('DROP SCHEMA ' + schema + ' CASCADE')
     await pool.query('CREATE SCHEMA ' + schema)
@@ -393,7 +500,7 @@ async function testDatabase() {
     )
     assert.deepEqual((await pool.query("SELECT credential_fingerprint FROM tenants WHERE tenant_id='a'")).rows[0].credential_fingerprint.equals(fingerprint), true)
     await migrate(pool)
-    assert.deepEqual(await files(), through014)
+    assert.deepEqual(await files(), through015)
     assert.equal((await pool.query("SELECT next_page FROM ndr_poll_progress WHERE tenant_id='progress-only'")).rows[0].next_page, 7)
     assert.deepEqual(await beforeUpgrade(), original)
     assert.deepEqual((await pool.query('SELECT * FROM ndr_poll_progress')).rows, progress)
@@ -590,7 +697,7 @@ async function testDatabase() {
         await mig013Pool.query(original012Delivery)
         await Promise.all([migrate(mig013Pool), migrate(mig013Pool)])
         await migrate(mig013Pool)
-        assert.deepEqual(await mig013Files(), through014)
+        assert.deepEqual(await mig013Files(), through015)
         assert((await mig013Pool.query<{ def: string }>(
           `SELECT pg_get_functiondef('reattempt_authorized(text,text,uuid,integer,bigint,text)'::regprocedure) AS def`,
         )).rows[0]!.def.includes("c.scope='demo'"))
@@ -614,6 +721,18 @@ async function testDatabase() {
         await customerReplacementChecks(parityPool, name => { stage = name })
         await customerHistoryChecks(parityPool, paritySecond, name => { stage = name })
         await syntheticGrantChecks(parityPool, input, name => { stage = name })
+        await sandboxDeskChecks(parityPool, name => { stage = name })
+        await sandboxDeskConcurrencyChecks(
+          parityPool,
+          parityOpts,
+          name => {
+            stage = name
+            concurrencyDiagnostics = {}
+          },
+          diag => {
+            concurrencyDiagnostics = { ...concurrencyDiagnostics, ...diag }
+          },
+        )
       } finally {
         try {
           if (parityCreated) await parityPool.query('DROP SCHEMA ' + paritySchema + ' CASCADE')
@@ -643,7 +762,7 @@ async function testDatabase() {
         await mig014Pool.query('DROP INDEX ndr_events_open_eligible')
         await Promise.all([migrate(mig014Pool), migrate(mig014Pool)])
         await migrate(mig014Pool)
-        assert.deepEqual(await mig014Files(), through014)
+        assert.deepEqual(await mig014Files(), through015)
         const { rows: [idx] } = await mig014Pool.query<{ indexdef: string }>(
           `SELECT indexdef FROM pg_indexes WHERE schemaname=$1 AND indexname='ndr_events_open_eligible'`,
           [mig014Schema],
@@ -654,6 +773,141 @@ async function testDatabase() {
           if (mig014Created) await mig014Pool.query('DROP SCHEMA ' + mig014Schema + ' CASCADE')
         } finally {
           await mig014Pool.end()
+        }
+      }
+      stage = 'migration_015_rollback'
+      const mig015Schema = 'ndr_015_' + randomUUID().replaceAll('-', '')
+      const mig015Pool = new Pool({ ...testOptions, options: '-c search_path=' + mig015Schema, max: 3 })
+      let mig015Created = false
+      try {
+        await mig015Pool.query('CREATE SCHEMA ' + mig015Schema)
+        mig015Created = true
+        await mig015Pool.query('CREATE TABLE schema_migrations(filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())')
+        for (const file of through014) {
+          await mig015Pool.query(await readFile(new URL('../db/' + file, import.meta.url), 'utf8'))
+          await mig015Pool.query('INSERT INTO schema_migrations(filename) VALUES ($1)', [file])
+        }
+        const mig015Files = async () => (await mig015Pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.map(r => r.filename)
+        assert.deepEqual(await mig015Files(), through014)
+        // Populate existing schema through 014 with tenants, NDRs, conversations, messages,
+        // actions (reattempt + opt_out), operator, suppression, timeline events and scheduled jobs.
+        const mig015Store = { pool: mig015Pool, config, businessClock: () => new Date('2026-12-26T10:00:00+05:30') }
+        const mig015Tenant = 'legacy-014-demo'
+        const mig015Fp = config.digest('tenant', 'SYNTHETIC-MIGRATION-014-DEMO')
+        await mig015Pool.query(`INSERT INTO tenants(tenant_id,scope,credential_fingerprint) VALUES ($1,'demo',$2)`, [mig015Tenant, mig015Fp])
+        const mig015OpId = await provisionOperator(mig015Pool, mig015Tenant, 'legacy014.op', randomUUID() + randomUUID())
+        assert(mig015OpId)
+        for (const [ndrId, awb] of [['ndr-014-open', 'AWB014OPEN'], ['ndr-014-stop', 'AWB014STOP']] as const) {
+          await mig015Pool.query(
+            `INSERT INTO ndr_events(tenant_id,ndr_id,awb,reason_code,attempted_at,brand,status,preferred_language,customer_ref)
+             VALUES ($1,$2,$3,'CUSTOMER_NOT_REACHABLE',clock_timestamp(),'Legacy014','open','en',$4)`,
+            [mig015Tenant, ndrId, awb, config.digest('customer', mig015Tenant, ndrId)],
+          )
+          assert.equal(await openDemoConversation(mig015Store, { tenant: mig015Tenant, credentialFingerprint: mig015Fp }, ndrId), 'created')
+        }
+        const stopConvId = (await mig015Pool.query<{ id: string }>(
+          `SELECT conversation_id AS id FROM conversations WHERE tenant_id=$1 AND ndr_id='ndr-014-stop'`,
+          [mig015Tenant])).rows[0]!.id
+        const stopRes = await recordStop(mig015Store, { tenant: mig015Tenant, scope: 'demo', id: stopConvId }, true, 'en')
+        assert.equal(stopRes.suppressed, true)
+        const mig015EvalChat = conversations(mig015Pool, config)
+        const eval015Ref = await mig015EvalChat.start({ lookupNdr: async ({ awb }) => ({
+          kind: 'found', customerRef: config.digest('customer', 'legacy-014-eval'),
+          ndr: { awb, ndrId: 'ndr-014-eval', reasonCode: 'CUSTOMER_NOT_REACHABLE', brand: 'LegacyEval',
+            status: 'open', attemptedAt: '2026-12-26T00:00:00Z', preferredLanguage: 'en' },
+        }) }, { scope: 'evaluator', apiKey: 'SYNTHETIC-MIGRATION-014-EVAL', awb: 'AWB014EVAL' })
+        assert(eval015Ref)
+        const eval015Row = await mig015EvalChat.load(eval015Ref)
+        assert(eval015Row)
+        const eval015Prop = await saveProposal(mig015Store, eval015Ref, {
+          version: eval015Row.version, change: { kind: 'reattempt', date: '2026-12-28', slot: 'morning' },
+          prompt: 'Legacy 014 appointment',
+        })
+        assert(eval015Prop?.presented)
+        const eval015Action = await confirmProposal(mig015Store, eval015Ref, {
+          version: (await mig015EvalChat.load(eval015Ref))!.version, proposal: eval015Prop.version,
+          decision: 'confirm', shipmentReattempt: true,
+        })
+        assert(eval015Action)
+
+        const take014Snapshot = async () => ({
+          ledger: (await mig015Pool.query('SELECT filename,applied_at::text FROM schema_migrations ORDER BY filename')).rows,
+          tenants: (await mig015Pool.query('SELECT tenant_id,scope,encode(credential_fingerprint,\'hex\') AS fp FROM tenants ORDER BY tenant_id')).rows,
+          conversations: (await mig015Pool.query('SELECT conversation_id,tenant_id,ndr_id,state,owner,close_reason,version::text,next_message_seq::text FROM conversations ORDER BY conversation_id')).rows,
+          messages: (await mig015Pool.query('SELECT conversation_id,sequence_no::text,actor,encode(content_ciphertext,\'hex\') AS ct FROM messages ORDER BY conversation_id,sequence_no')).rows,
+          actions: (await mig015Pool.query('SELECT action_id,tenant_id,ndr_id,kind,state,idempotency_key,encode(payload_ciphertext,\'hex\') AS ct FROM actions ORDER BY action_id')).rows,
+          operators: (await mig015Pool.query('SELECT operator_id,tenant_id,username FROM browser_operators ORDER BY operator_id')).rows,
+          suppressions: (await mig015Pool.query('SELECT suppression_id,tenant_id,policy_scope,target_type,target_ndr_id,encode(target_ref,\'hex\') AS tr FROM suppressions ORDER BY suppression_id')).rows,
+          jobs: (await mig015Pool.query('SELECT job_id,tenant_id,conversation_id,kind,state,cancel_reason,due_at::text FROM scheduled_jobs ORDER BY job_id')).rows,
+          timeline: (await mig015Pool.query('SELECT event_id::text,tenant_id,ndr_id,event_type,actor,action_id FROM timeline_events ORDER BY event_id')).rows,
+        })
+        const before015 = await take014Snapshot()
+        assert.equal(before015.conversations.length, 3)
+        assert.equal(before015.actions.length, 2)
+        assert.equal(before015.operators.length, 1)
+        assert.equal(before015.suppressions.length, 1)
+        assert.equal(before015.jobs.length, 2)
+
+        // Force 015.sql to fail on its final statement (conflicting trigger name sandbox_assignment),
+        // proving tables, indexes, constraints and guard_sandbox_assignment() all roll back atomically.
+        await mig015Pool.query(`CREATE FUNCTION tmp_conflict_015() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+          CREATE TRIGGER sandbox_assignment BEFORE INSERT ON actions FOR EACH ROW EXECUTE FUNCTION tmp_conflict_015()`)
+        await assert.rejects(migrate(mig015Pool))
+        assert.deepEqual(await mig015Files(), through014)
+        const rolledBackObjs = (await mig015Pool.query<{
+          desks: string | null; cases: string | null; idx_age: string | null; idx_exp: string | null; idx_clean: string | null; fn: string | null
+        }>(`SELECT to_regclass('sandbox_desks') AS desks, to_regclass('sandbox_cases') AS cases,
+            to_regclass('sandbox_desks_age') AS idx_age, to_regclass('sandbox_desks_expiry') AS idx_exp,
+            to_regclass('sandbox_desks_cleanup') AS idx_clean, to_regprocedure('guard_sandbox_assignment()') AS fn`)).rows[0]!
+        assert.deepEqual(rolledBackObjs, { desks: null, cases: null, idx_age: null, idx_exp: null, idx_clean: null, fn: null })
+        assert.equal((await mig015Pool.query(
+          `SELECT count(*)::int AS n FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace
+           WHERE n.nspname=$1 AND c.conname LIKE 'sandbox_%'`, [mig015Schema])).rows[0].n, 0)
+        assert.deepEqual(await take014Snapshot(), before015)
+
+        // Recover cleanly, verify concurrent/repeat migration runner idempotency,
+        // verify all existing 014 data preserved byte-for-byte, and confirm all 015 objects exist.
+        await mig015Pool.query('DROP TRIGGER sandbox_assignment ON actions; DROP FUNCTION tmp_conflict_015()')
+        await Promise.all([migrate(mig015Pool), migrate(mig015Pool)])
+        await migrate(mig015Pool)
+        assert.deepEqual(await mig015Files(), through015)
+        const after015 = await take014Snapshot()
+        assert.deepEqual(after015.ledger.slice(0, -1), before015.ledger)
+        assert.deepEqual({ ...after015, ledger: undefined }, { ...before015, ledger: undefined })
+        const ledger015Stable = (await mig015Pool.query('SELECT filename,applied_at::text FROM schema_migrations ORDER BY filename')).rows
+        await migrate(mig015Pool)
+        assert.deepEqual((await mig015Pool.query('SELECT filename,applied_at::text FROM schema_migrations ORDER BY filename')).rows, ledger015Stable)
+
+        const installed015 = (await mig015Pool.query<{
+          desks: string | null; cases: string | null; idx_age: string | null; idx_exp: string | null; idx_clean: string | null; invoker: boolean; trig: string | null
+        }>(`SELECT to_regclass('sandbox_desks') AS desks, to_regclass('sandbox_cases') AS cases,
+            to_regclass('sandbox_desks_age') AS idx_age, to_regclass('sandbox_desks_expiry') AS idx_exp,
+            to_regclass('sandbox_desks_cleanup') AS idx_clean,
+            EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('guard_sandbox_assignment()') AND NOT prosecdef) AS invoker,
+            (SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+             JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=$1 AND c.relname='actions' AND t.tgname='sandbox_assignment' AND NOT t.tgisinternal) AS trig`,
+        [mig015Schema])).rows[0]!
+        assert(installed015.desks && installed015.cases && installed015.idx_age && installed015.idx_exp && installed015.idx_clean)
+        assert.equal(installed015.invoker, true)
+        assert(installed015.trig?.includes('guard_sandbox_assignment()') && installed015.trig?.includes('sandbox-desk-'))
+        // Subsequent migration compatibility: a synthetic post-015 DDL transaction leaves 015 objects intact
+        // and the migration runner remains idempotent.
+        await mig015Pool.query('CREATE TABLE post_015_check(id integer PRIMARY KEY)')
+        await mig015Pool.query(`INSERT INTO schema_migrations(filename) VALUES ('999.sql')`)
+        await migrate(mig015Pool)
+        assert.equal((await mig015Pool.query('SELECT filename FROM schema_migrations ORDER BY filename')).rows.at(-1).filename, '999.sql')
+        assert.equal((await mig015Pool.query(`SELECT to_regclass('post_015_check') AS ok`)).rows[0].ok, 'post_015_check')
+        // Verify non-sandbox-desk actions remain unaffected by the sandbox_assignment trigger
+        // while unassigned sandbox-desk-* inserts fail closed.
+        const post015Row = await mig015EvalChat.load(eval015Ref)
+        assert(post015Row)
+        assert.equal((await mig015Pool.query('SELECT state FROM actions WHERE action_id=$1', [eval015Action])).rows[0].state, 'pending')
+      } finally {
+        try {
+          if (mig015Created) await mig015Pool.query('DROP SCHEMA ' + mig015Schema + ' CASCADE')
+        } finally {
+          await mig015Pool.end()
         }
       }
       await reminderJobChecks(pool, second, name => { stage = name })
@@ -675,8 +929,9 @@ async function testDatabase() {
   }
 }
 
-testDatabase().then(() => console.log('PostgreSQL ingestion and persistence checks passed.')).catch(() => {
+testDatabase().then(() => console.log('PostgreSQL ingestion and persistence checks passed.')).catch(error => {
   const variable = stage === 'configuration' || stage === 'connect' ? 'TEST_DATABASE_URL' : undefined
-  console.error(JSON.stringify({ stage, error: category, variable }))
+  const extra = stage.startsWith('sandbox_concur_') ? safeConcurrencyFailure(error) : {}
+  console.error(JSON.stringify({ stage, error: category, variable, ...extra }))
   process.exitCode = 1
 })

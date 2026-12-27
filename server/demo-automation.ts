@@ -1,10 +1,13 @@
+import { deliveryWorkerPass, startOptOutWorker } from './delivery-dispatch.ts'
+import type { BrowserOptions } from './browser-auth.ts'
 import { timingSafeEqual } from 'node:crypto'
-import { Pool } from 'pg'
+import { Pool, type PoolClient } from 'pg'
 import { browserOrigin } from './browser-auth.ts'
 import { poolOptions, remainingMs } from './db.ts'
+import { retireExpiredDesk } from './persistence/sandbox-desk.ts'
 import { configuredDemoCredential } from './persistence/credentials.ts'
 import {
-  localSyntheticTenant,
+  isSandboxDesk, localSyntheticTenant,
   syntheticDemoFingerprint,
   validateSyntheticDatabaseUrl,
 } from './persistence/demo-binding.ts'
@@ -16,7 +19,7 @@ import {
 } from './persistence/demo-opening.ts'
 import { claimNextJob, completeJob } from './persistence/jobs.ts'
 import { ConfigurationError, persistenceConfig, type Config } from './persistence/protection.ts'
-import type { Store } from './persistence/records.ts'
+import { inTransaction, type Store } from './persistence/records.ts'
 import { databaseFailure } from './tms/postgres-rate-limiter.ts'
 
 export type { OpeningCursor }
@@ -27,6 +30,7 @@ export const maxAutomationIntervalMs = 300_000
 export const defaultOpeningBatchLimit = 4
 export const defaultExpiredLeaseBatchLimit = 2
 export const defaultDueJobBatchLimit = 4
+const catchUpIntervalMs = 2_000
 const defaultTickBudgetMs = 12_000
 const defaultCandidateBudgetMs = 3_000
 const maxOutageBackoffMs = 60_000
@@ -66,6 +70,7 @@ export interface DemoAutomationTickSummary {
   jobs_skipped: number
   jobs_review: number
   jobs_failed: number
+  catch_up?: boolean
   duration_ms: number
   error?: 'database_unavailable' | 'migration_required' | 'database_operation' | 'deadline_exceeded' | 'tenant_mismatch'
 }
@@ -133,7 +138,8 @@ export function resolveDemoAutomationPlan(
 
   let config: Config
   try {
-    config = persistenceConfig(env)
+    config = persistenceConfig(env, env.SANDBOX_DESK_ENABLED === 'true' && env.PUBLIC_DEMO_ENABLED !== 'true'
+      ? 'sandbox' : 'browser')
   } catch (error) {
     if (error instanceof ConfigurationError) {
       return { enabled: false, error: error.kind, variables: error.variables }
@@ -231,16 +237,25 @@ function classifyFatalError(error: unknown): FatalTickError | null {
 }
 
 async function verifyTenantBinding(store: Store, binding: DemoTenantBinding): Promise<boolean> {
-  const { rows: [row] } = await store.pool.query<{ credential_fingerprint: Buffer | null }>(
-    `SELECT credential_fingerprint FROM tenants
-     WHERE tenant_id=$1 AND scope='demo' AND disabled_at IS NULL`,
-    [binding.tenant],
-  )
-  if (!row?.credential_fingerprint || row.credential_fingerprint.length !== 32
-      || binding.credentialFingerprint.length !== 32) {
-    return false
+  store.signal?.throwIfAborted()
+  const read = async (db: Pool | PoolClient) => {
+    const { rows: [row] } = await db.query<{ credential_fingerprint: Buffer | null }>(
+      `SELECT credential_fingerprint FROM tenants
+       WHERE tenant_id=$1 AND scope='demo' AND disabled_at IS NULL`,
+      [binding.tenant],
+    )
+    if (!row?.credential_fingerprint || row.credential_fingerprint.length !== 32
+        || binding.credentialFingerprint.length !== 32) {
+      return false
+    }
+    return timingSafeEqual(row.credential_fingerprint, binding.credentialFingerprint)
   }
-  return timingSafeEqual(row.credential_fingerprint, binding.credentialFingerprint)
+  return store.budget
+    ? inTransaction(store.pool, async client => {
+        await client.query('SET TRANSACTION READ ONLY')
+        return read(client)
+      }, store.budget)
+    : read(store.pool)
 }
 
 function hasActivity(summary: DemoAutomationTickSummary): boolean {
@@ -285,11 +300,13 @@ export async function runDemoAutomationTick(
     duration_ms: 0,
   }
 
+  let saturatedProgress = false
   const finish = (
     status: DemoAutomationTickSummary['status'],
     error?: DemoAutomationTickSummary['error'],
   ) => {
     summary.status = status
+    summary.catch_up = !error && (status === 'ok' || status === 'degraded') && saturatedProgress
     if (error) summary.error = error
     summary.duration_ms = Math.round(performance.now() - started)
     return { summary, nextCursor }
@@ -311,6 +328,7 @@ export async function runDemoAutomationTick(
   const tenantRef = { tenant: binding.tenant, scope: 'demo' as const }
 
   async function processJobBatch(source: 'expired' | 'due', limit: number): Promise<FatalTickError | 'aborted' | 'deadline' | null> {
+    const reviews = summary.jobs_review
     for (let i = 0; i < limit; i++) {
       if (store.signal?.aborted) return 'aborted'
       const scoped = itemStore(store, candidateBudgetMs)
@@ -336,6 +354,10 @@ export async function runDemoAutomationTick(
         summary.jobs_failed++
       }
     }
+    // Exhaustion moves a job to review permanently. A skipped/failed claim alone
+    // cannot keep the controller in catch-up mode.
+    const completed = source === 'due' ? summary.jobs_due_completed : summary.jobs_expired_completed
+    if (completed > 0 || summary.jobs_review > reviews) saturatedProgress = true
     return null
   }
 
@@ -349,6 +371,8 @@ export async function runDemoAutomationTick(
   }
 
   if (store.signal?.aborted) return finish('aborted')
+  // Connected openings are atomic with administrative admission only.
+  if (isSandboxDesk(binding.tenant)) return finish(summary.jobs_failed ? 'degraded' : 'ok')
   const scanScope = itemStore(store, candidateBudgetMs)
   if (!scanScope) return finish('degraded', 'deadline_exceeded')
 
@@ -367,12 +391,10 @@ export async function runDemoAutomationTick(
     return finish(summary.jobs_failed > 0 ? 'degraded' : 'ok')
   }
 
-  let completedAll = true
   for (const candidate of candidates) {
     if (store.signal?.aborted) return finish('aborted')
     const openScope = itemStore(store, candidateBudgetMs)
     if (!openScope) {
-      completedAll = false
       return finish('degraded', 'deadline_exceeded')
     }
     try {
@@ -393,7 +415,8 @@ export async function runDemoAutomationTick(
 
   // Wrap back to the front after reaching the tail so late-committed MVCC rows
   // and previously failed candidates are revisited on the next tick.
-  if (completedAll && candidates.length < openingLimit) {
+  if (candidates.length >= openingLimit && summary.opened > 0) saturatedProgress = true
+  if (candidates.length < openingLimit) {
     nextCursor = null
   }
   return finish(summary.open_failed > 0 || summary.jobs_failed > 0 ? 'degraded' : 'ok')
@@ -442,6 +465,10 @@ export function createDemoAutomation(options: {
         nextDelay = Math.min(Math.max(options.intervalMs, maxOutageBackoffMs), options.intervalMs * (2 ** outageStreak))
       } else {
         outageStreak = 0
+        if (!signal.aborted && summary.catch_up && !summary.error &&
+            (summary.status === 'ok' || summary.status === 'degraded')) {
+          nextDelay = Math.min(options.intervalMs, catchUpIntervalMs)
+        }
       }
       if (summary.status !== 'aborted' && (hasActivity(summary) || summary.status !== 'ok' || summary.status !== lastStatus)) {
         const line = JSON.stringify(summary)
@@ -567,4 +594,103 @@ export async function stopDemoAutomation() {
   const current = activeWorker
   if (!current) return
   await current.stop()
+}
+
+// One bounded sequential pass per interval on the existing browser pool (max 4).
+// Running delivery recovery/opt-out, retirement, and automation sequentially keeps
+// maintenance peak usage at 1 connection, leaving headroom for interactive requests.
+// One failing step never suppresses the remaining steps.
+export async function runSandboxMaintenancePass(
+  desk: NonNullable<BrowserOptions['sandboxDesk']>,
+  options: {
+    delivery?: typeof deliveryWorkerPass
+    retire?: typeof retireExpiredDesk
+    automate?: typeof runDemoAutomationTick
+    budgetMs?: number
+    signal?: AbortSignal
+  } = {},
+) {
+  const { store } = desk.access
+  const { tenant, apiKey } = store.demoCredential
+  const binding = { tenant, credentialFingerprint: store.config.digest('tenant', apiKey) }
+  const totalBudgetMs = options.budgetMs ?? 12_000
+  const deadlineMs = Date.now() + totalBudgetMs
+  const timeoutSignal = AbortSignal.timeout(totalBudgetMs)
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
+  if (options.signal?.aborted) return
+  const budget = { signal, deadlineMs, remainingMs: () => deadlineMs - Date.now() }
+  const scoped: Store = { ...store, signal, budget }
+  const delivery = options.delivery ?? deliveryWorkerPass
+  const retire = options.retire ?? retireExpiredDesk
+  const automate = options.automate ?? runDemoAutomationTick
+
+  const steps: Array<[number, (stepStore: Store) => Promise<unknown>]> = [
+    [6_000, stepStore => delivery(stepStore, desk.clients.delivery, { demo: true, evaluator: false }, { sequential: true })],
+    [3_000, stepStore => retire({ ...stepStore, demoCredential: store.demoCredential })],
+    [3_000, stepStore => automate(stepStore, binding, { mode: 'configured' })],
+  ]
+  let failed = false
+  for (const [limitMs, runStep] of steps) {
+    if (options.signal?.aborted) return
+    const stepStore = itemStore(scoped, limitMs)
+    if (!stepStore) {
+      failed = true
+      continue
+    }
+    try {
+      await runStep(stepStore)
+    } catch {
+      if (options.signal?.aborted) return
+      failed = true
+    }
+  }
+  if (failed) throw Error('Sandbox maintenance failed')
+}
+
+// No poller or fixture creation is reachable from this timer or from a browser request.
+export function startSandboxMaintenance(
+  desk: BrowserOptions['sandboxDesk'],
+  options: {
+    runPass?: (signal: AbortSignal) => Promise<void>
+    shutdownWaitMs?: number
+  } = {},
+) {
+  if (!desk) return
+  const shutdownWaitMs = options.shutdownWaitMs ?? 3_000
+  const stopController = new AbortController()
+  let stopped = false
+  let active: Promise<void> | undefined
+  const runPass = options.runPass ?? ((signal: AbortSignal) => runSandboxMaintenancePass(desk, { signal }))
+  const timer = startOptOutWorker(
+    () => {
+      if (stopped) return Promise.resolve()
+      const current = runPass(stopController.signal)
+      active = current
+      return current.finally(() => {
+        if (active === current) active = undefined
+      })
+    },
+    () => {
+      if (!stopController.signal.aborted) console.warn('Sandbox maintenance unavailable')
+    },
+  )
+  return async () => {
+    stopped = true
+    clearInterval(timer)
+    stopController.abort()
+    const pending = active
+    if (!pending) return
+    let waitTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        pending.catch(() => {}),
+        new Promise<void>(resolve => {
+          waitTimer = setTimeout(resolve, shutdownWaitMs)
+          waitTimer.unref?.()
+        }),
+      ])
+    } finally {
+      if (waitTimer) clearTimeout(waitTimer)
+    }
+  }
 }

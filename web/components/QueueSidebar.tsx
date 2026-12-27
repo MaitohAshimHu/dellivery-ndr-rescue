@@ -17,7 +17,7 @@ export function QueueSidebar({
   onOverview: () => void
   activeQueue: OpsQueue
   counts: OpsQueueCounts
-  session: OpsSessionInfo
+  session: OpsSessionInfo | null
   connectionState: 'live' | 'reconnecting' | 'paused'
   onSelectQueue: (queue: OpsQueue) => void
   onLogout: () => void
@@ -70,17 +70,19 @@ export function QueueSidebar({
           <span className="connection-dot" aria-hidden="true" />
           <span>{statusLabel}</span>
         </div>
-        <div className="tenant-meta" title={`Tenant ${session.tenant_id}`}>
-          Tenant: <strong>{session.tenant_id}</strong>
-        </div>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm btn-block"
-          disabled={loggingOut}
-          onClick={onLogout}
-        >
-          {loggingOut ? 'Signing out…' : 'Sign out'}
-        </button>
+        {session && <>
+          <div className="tenant-meta" title={`Tenant ${session.tenant_id}`}>
+            Tenant: <strong>{session.tenant_id}</strong>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm btn-block"
+            disabled={loggingOut}
+            onClick={onLogout}
+          >
+            {loggingOut ? 'Signing out…' : 'Sign out'}
+          </button>
+        </>}
       </div>
     </aside>
   )

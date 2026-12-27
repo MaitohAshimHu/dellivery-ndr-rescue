@@ -1,3 +1,4 @@
+import type { InterpretationClient } from './gemini.ts'
 import { isStop } from './conversation-intent.ts'
 import { conversationService, ConversationError } from './conversation.ts'
 import { customerAuth } from './persistence/browser-customers.ts'
@@ -37,12 +38,12 @@ function makeBudget(timeoutMs = 15_000) {
 
 export function createCustomerTurnAdapter(
   store: Store,
-  options: { demoDelivery?: DeliveryClient; demoClients?: DemoTurnClients; automatedCustomerTurns?: boolean } = {},
+  options: { sandboxOperatorId?: string; interpreter?: InterpretationClient; demoDelivery?: DeliveryClient; demoClients?: DemoTurnClients; automatedCustomerTurns?: boolean } = {},
 ) {
-  const customers = customerAuth(store)
+  const customers = customerAuth(store, options.sandboxOperatorId)
   const automated = options.automatedCustomerTurns === true
   const delivery = options.demoClients?.delivery ?? options.demoDelivery
-  // Reuse the shared deterministic conversation service. Gemini inference is never passed here.
+  // Only the separately authorized sandbox desk may supply a restricted interpreter.
   // Automated shipment mutations are gated both by automatedCustomerTurns and server-side demoClients/demoCredential.
   const service = conversationService(
     store,
@@ -50,16 +51,17 @@ export function createCustomerTurnAdapter(
     automated ? options.demoClients?.reattempt : undefined,
     automated ? options.demoClients?.address : undefined,
     delivery,
+    automated ? options.interpreter : undefined,
   )
 
   async function run(token: string | undefined, text: string, binding?: string): Promise<CustomerTurnOutcome> {
     const stopping = isStop(text)
-    const candidate = await customers.resolveInTransaction(store.pool, token, false)
+    const candidate = await customers.resolveInTransaction(store.pool, token, false, binding)
     if (!candidate) return { kind: 'unauthorized' }
     if (binding && binding !== candidate.id) return { kind: 'conversation_changed' }
     const budget = makeBudget()
     const verifySession = async (db: Parameters<typeof customers.resolveInTransaction>[0]) => {
-      const verified = await customers.resolveInTransaction(db, token, true)
+      const verified = await customers.resolveInTransaction(db, token, true, binding)
       return !!verified && verified.tenant === candidate.tenant && verified.id === candidate.id
     }
     try {

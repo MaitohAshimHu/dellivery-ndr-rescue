@@ -1219,3 +1219,17 @@ it('Commit 19B: rejects non-boolean PIN flags, invalid status types, nested enve
   expect(decodePinResponse({ pincode: '600010', serviceable: false, status: 'not_serviceable' }, '600010')).toBe('unserviceable')
   expect(decodePinResponse({ ...valid, error: null, errors: [], pending: false, status: 'ok' }, '600010')).toBe('serviceable')
 })
+
+it('keeps incremental fields independent of order and never guesses the city from the locality', () => {
+  let draft = {}
+  for (const text of ['मेरा पता गलत है।', 'मैं अपना डिलीवरी पता बदलना चाहता हूँ।',
+    'Why did my delivery fail, my address is 12 Example Street']) expect(parseAddress(text, draft)).toBeNull()
+  for (const text of ['House 42, Example Street, Example Nagar', 'Near Example Library', '110001'])
+    draft = { ...draft, ...parseAddress(text, draft) }
+  expect(draft).toEqual({ line: 'House 42, Example Street, Example Nagar', landmark: 'Near Example Library', pin: '110001' })
+  expect(addressCopy('hi').ask(draft)).toBe('शहर?')
+  expect(parseAddress('City: Exampleville', draft)).toEqual({ city: 'Exampleville' })
+  expect(parseAddress('My new address is 10 Test Lane', draft)).toEqual({ line: '10 Test Lane' })
+  expect(parseAddress('My address is 10 Test Lane 1234567890', draft)).toBeNull()
+  expect(parseAddress('House 43, Example Street', draft)).toEqual({ line: 'House 43, Example Street' })
+})

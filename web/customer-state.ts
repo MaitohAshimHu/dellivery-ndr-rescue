@@ -343,39 +343,25 @@ export function computeAnchoredScrollTop(options: {
   return options.currentScrollTop + (currentOffset - options.savedOffsetTop)
 }
 
-const stopHintPhrases = [
-  'stop messaging me',
-  'do not contact me again',
-  'do not contact me',
-  "don't contact me again",
-  "don't contact me",
-  'mujhe message mat karo',
-  'mujhe dobara contact mat karo',
-  'message band karo',
-  'मुझे संदेश मत भेजो',
-  'मुझे फिर से संपर्क मत करो',
-  'मुझे दोबारा संपर्क मत करें',
-  'संदेश भेजना बंद करो',
-  'எனக்கு செய்தி அனுப்பாதீர்கள்',
-  'மீண்டும் என்னை தொடர்பு கொள்ளாதீர்கள்',
-  'என்னைத் தொடர்பு கொள்ளாதீர்கள்',
-]
+export { isStop as isLikelyStopPhrase } from '../shared/withdrawal.ts'
 
-// UI hint only: used exclusively after POST /api/customer/messages succeeded (200/204)
-// AND the immediate bound history refresh returned 401 unauthorized, to pick clearer local wording.
-export function isLikelyStopPhrase(text: string): boolean {
-  const normalized = text
-    .normalize('NFKC')
-    .trim()
-    .toLowerCase()
-    .replace(/[’‘]/gu, "'")
-    .replace(/\s+/gu, ' ')
-  const separator = normalized.indexOf(':')
-  const body = separator >= 0 && separator <= 30 ? normalized.slice(separator + 1).trim() : normalized
-  return body.split(/[.!?,;।]+/u).some(part => {
-    const clause = part.trim().replace(/^please /u, '')
-    if (clause === 'stop' || clause === 'unsubscribe' || clause === 'unsubscribe me') return true
-    return stopHintPhrases.some(phrase => clause === phrase || clause.startsWith(phrase + ' '))
-      || /^(?:stop|unsubscribe) (?:and|please)\b/.test(clause)
-  })
+export type PendingReply = { binding: string; baseline: string | null; text: string; revealAt: number }
+
+// Project only the chat view. The canonical timeline and both cursors always
+// advance, even when a poll beats the POST or fetches the same page twice.
+export function replyView(state: CustomerTimelineState, pending: PendingReply | null, now: number) {
+  const { messages, support } = state
+  if (!pending || pending.binding !== state.conversationId)
+    return { messages, typing: false, optimistic: null }
+  const inbound = messages.findIndex(m => m.sender === 'customer' && m.text === pending.text &&
+    (!pending.baseline || BigInt(m.sequence) > BigInt(pending.baseline)))
+  if (support === 'human' || support === 'waiting' || state.state === 'processing')
+    return { messages, typing: false, optimistic: inbound < 0 ? pending.text : null }
+  const reply = inbound < 0 ? -1 : messages.findIndex((m, index) => index > inbound && m.sender === 'assistant')
+  const hide = reply >= 0 && now < pending.revealAt && !messages.slice(reply).some(m => m.sender === 'human')
+  return {
+    messages: hide ? messages.slice(0, reply) : messages,
+    typing: hide || (reply < 0 && support === 'automated'),
+    optimistic: inbound < 0 ? pending.text : null,
+  }
 }

@@ -1,3 +1,4 @@
+import { responseCopy } from '../server/conversation-copy.ts'
 import { z } from 'zod'
 import { proposal, startInput, startOutput, turnOutput } from '../shared/contracts.ts'
 import { isValidApiKey, isValidShipmentAwb } from '../server/tms/request-values.ts'
@@ -235,7 +236,7 @@ export async function verifyEvaluator(options: Options, credentials: CredentialP
     requireCheck(date, 'proposal_unverified')
     const appointment: Appointment = { date, slot: 'morning' }
     const proposal = await turn('proposal', id, `${appointment.date} ${appointment.slot}`)
-    summary.proposal_verified = proposal.includes(`Please confirm ${appointment.date} in the ${appointment.slot} (IST).`)
+    summary.proposal_verified = proposal.includes(responseCopy('en').prompt(appointment.date, appointment.slot))
     requireCheck(summary.proposal_verified, 'proposal_unverified')
     summary.unchanged_before_confirmation = (await bookingSnapshot('before_confirmation', primary, awb, appointment)).count === baseline.count
     requireCheck(summary.unchanged_before_confirmation, 'early_booking')

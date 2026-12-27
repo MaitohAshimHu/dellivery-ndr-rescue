@@ -15,6 +15,7 @@ export function createApp(now = () => new Date(), evaluator: EvalOptions = { ena
     await next()
   })
   app.get('/api/health', c => c.json({ ok: true, mode: 'preview' }))
+  app.get('/api/demo/config', c => c.json(browser?.sandboxDesk ? { enabled: true, sandbox: true } : { enabled: !!browser?.publicDemo }))
   app.get('/api/window', c => c.json(deliveryWindow(now())))
   app.post('/api/preview', bodyLimit({ maxSize: 2048 }), async c => {
     if (c.req.header('content-type')?.split(';')[0]?.trim() !== 'application/json') {

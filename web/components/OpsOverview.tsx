@@ -2,13 +2,13 @@ import { formatIst } from '../format.ts'
 import { formatDuration, type MetricsState } from '../metrics.ts'
 import { Icon } from './Identity.tsx'
 
-type Props = { state: MetricsState; refresh: () => void }
+type Props = { guest?: boolean; state: MetricsState; refresh: () => void }
 
 function caseLabel(count: number) {
   return count === 1 ? 'case' : 'cases'
 }
 
-export function OpsOverview({ state: { snapshot, status }, refresh }: Props) {
+export function OpsOverview({ guest, state: { snapshot, status }, refresh }: Props) {
   const refreshing = status === 'refreshing' || status === 'retrying'
   const busy = status === 'loading' || refreshing
   const rescue = snapshot?.provisional_rescue_rate
@@ -19,7 +19,7 @@ export function OpsOverview({ state: { snapshot, status }, refresh }: Props) {
       <div className="overview-inner">
         <header className="overview-header">
           <div>
-            <p className="eyebrow">All-time demo metrics</p>
+            <p className="eyebrow">{guest ? 'Workspace metrics' : 'All-time demo metrics'}</p>
             <h1 id="overview-heading">Overview</h1>
             <div role="status" className="snapshot-bar">
               {(status === 'error' || status === 'retrying') && <strong>{snapshot ? 'Stale data. Refresh failed. ' : 'Could not load metrics. '}</strong>}
@@ -75,7 +75,7 @@ export function OpsOverview({ state: { snapshot, status }, refresh }: Props) {
                 within the initial 30-minute window without an opening.
               </p>
               <p>Resolution time starts at the failed attempt. A provisional rescue confirms a reattempt booking or address correction. Delivery remains unverified.</p>
-              <p>Counts can overlap. Historical demo cases are included.</p>
+              <p>Counts can overlap. {guest ? 'Only shipments assigned to this workspace are included.' : 'Historical demo cases are included.'}</p>
             </footer>
           </>
         )}

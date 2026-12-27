@@ -1,3 +1,4 @@
+import { isSandboxDesk } from './demo-binding.ts'
 import { randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { z } from 'zod'
@@ -9,7 +10,7 @@ export const operatorSessionSeconds = 8 * 60 * 60
 export const loginRetrySeconds = 300
 export const browserTokenPattern = /^[A-Za-z0-9_-]{43}$/
 export const newBrowserToken = () => randomBytes(32).toString('base64url')
-export type OperatorSession = { operatorId: string; tenant: string }
+export type OperatorSession = { operatorId: string; tenant: string; caseIds?: string[] }
 
 function derivePassword(password: string, salt: Buffer) {
   return new Promise<Buffer>((resolve, reject) => {
@@ -21,6 +22,7 @@ function derivePassword(password: string, salt: Buffer) {
 }
 
 export async function provisionOperator(pool: Pool, tenant: string, username: string, password: string) {
+  if (isSandboxDesk(tenant)) throw Error('Reserved tenant')
   const name = operatorUsername.parse(username)
   if (!operatorPassword.safeParse(password).success || [...password].length < 16 || !password.trim()) {
     throw Error('Invalid operator password')
@@ -79,7 +81,7 @@ export function operatorAuth({ pool, config }: Store) {
         FROM browser_operators WHERE username=$1`, [parsed.data])
       const result = await derivePassword(password, account?.salt ?? dummySalt)
       const valid = timingSafeEqual(result, account?.hash ?? dummyHash)
-      if (!valid || !account) return { kind: 'invalid' }
+      if (!valid || !account || isSandboxDesk(account.tenant)) return { kind: 'invalid' }
 
       const token = newBrowserToken()
       return inTransaction(pool, async client => {

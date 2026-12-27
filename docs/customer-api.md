@@ -76,6 +76,18 @@ Send one request at a time per view. Record the pre-send newest sequence, fetch 
 
 Poll the database-backed route while visible, with backoff and at most one poll per view in flight. Drain `has_more` before waiting for the next interval. Keep separate in-memory state for older and incremental requests. Discard responses from superseded view generations or with a different conversation binding. Refresh the recent page on closure, clear sensitive state on 401, mismatch and logout, and keep all grants and transcripts out of persistent browser storage. A blank view may fetch an unbound recent page after explicit reset.
 
+## Independent reviewer access
+
+Follow [Test logins](../README.md#test-logins) for the operations-first review. Each **Open customer chat** link opens a separately bound customer tab at `/demo/chat/:uuid`. Refresh preserves that case within its workspace. The tab uses `/api/demo/customer/messages` and `/api/demo/customer/stop` with the [guest cookie and case checks](SECURITY.md#public-demo). The UUID cannot authorize a request. A stopped case loses chat access. Other cases remain available. End review or expiry invalidates every view. Normal grant exchange and operator login remain separate.
+
+A customer can ask why an attempt failed or where the shipment is. The reply explains the recorded reason and the limits on tracking. To request a human, type `agent` during automated browser chat. When eligible, this queues the conversation and retires any outstanding proposal. It does not guarantee an operator response time.
+
+The login page labels preprovisioned connected access **Hackathon evaluation**. **Offline verification** keeps samples isolated from providers. A guest start never accepts shipment or tenant input. A `503` can indicate missing or exhausted stock. See [provisioning and acceptance](verification.md#phase-03c-and-04d-runbook).
+
+An authorized regular sandbox operator opens `/ops/sandbox-chat/:uuid`. The tab sends `X-Customer-Conversation` with the selected UUID to `GET /api/ops/sandbox-chat/messages`, `POST /api/ops/sandbox-chat/messages` and `POST /api/ops/sandbox-chat/stop`. The API requires the original operator cookie, explicit operator authorization, the enabled configured tenant, its exact credential fingerprint and an identified supported open NDR. The normal customer cookie and the guest cookie have no authority there. History can show the receipt after ordinary closure. Signing out revokes access. A new tab neither sets the normal customer cookie nor opens a new conversation.
+
+The customer UI echoes an outbound message immediately and holds the matching assistant reply until 2.4 seconds from send. Authoritative history and cursors advance through polls and the POST refresh. Slow responses display when available. STOP, errors, takeover and human replies clear the delay. History, openings and API processing have no typing delay.
+
 ## Local synthetic access
 
 Use Node 24 and PostgreSQL 17 tools on `PATH`. Run from the root of a checkout without local environment files, in a Bash terminal. Start with an empty, disposable cluster. The commands use ports 55432 (database) and 3100 (HTTP).
@@ -140,7 +152,7 @@ Use this procedure only for a supervised synthetic demonstration. The [local scr
 
 ### Prepare the desk
 
-Use a reviewed application image containing `scripts/hosted-reviewer.ts` and `scripts/hosted-reviewer-store.ts`, with migrations through `014`. Check [database permissions](SECURITY.md#reviewer-database-preflight) first. The service name `app`, SSH alias `review-host` and directory `/path/to/compose-project` below are placeholders for your approved deployment. Run administration from the application working directory as the container's normal non-root user.
+Use a reviewed application image containing `scripts/hosted-reviewer.ts` and `scripts/hosted-reviewer-store.ts`, with migrations through `015`. Check [database permissions](SECURITY.md#reviewer-database-preflight) first. The service name `app`, SSH alias `review-host` and directory `/path/to/compose-project` below are placeholders for your approved deployment. Run administration from the application working directory as the container's normal non-root user.
 
 | Setting | Requirement |
 | --- | --- |

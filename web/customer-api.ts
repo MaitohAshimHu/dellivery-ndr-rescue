@@ -1,3 +1,4 @@
+import { browserRequest } from './public-demo.ts'
 import {
   customerConversationHeader,
   customerExchangeResponseSchema,
@@ -79,7 +80,7 @@ function classifyErrorStatus(status: number, code: string, retryAfterSeconds?: n
 
 async function fetchCustomer(url: string, init: RequestInit = {}): Promise<Response> {
   try {
-    return await fetch(url, {
+    return await browserRequest(url, {
       ...init,
       credentials: 'same-origin',
       cache: 'no-store',

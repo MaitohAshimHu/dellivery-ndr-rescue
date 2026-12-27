@@ -65,6 +65,12 @@ const hiSlots = { morning: 'सुबह', afternoon: 'दोपहर', evening
 const taSlots = { morning: 'காலை', afternoon: 'மதியம்', evening: 'மாலை' }
 const romanSlots = { morning: 'subah', afternoon: 'dopahar', evening: 'shaam' }
 
+function day(date: string, locale = 'en-IN') {
+  return new Intl.DateTimeFormat(locale, {
+    timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'long',
+  }).format(new Date(date + 'T00:00:00+05:30'))
+}
+
 const replies: Record<Language, Copy> = {
   en: {
     date: 'Please choose today or one of the next three days in IST, excluding Sundays.',
@@ -84,7 +90,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'I stopped this appointment request before sending it again.',
     review: 'This delivery appointment needs review before it can be confirmed.',
     verifying: 'I’m still waiting to verify your delivery appointment.',
-    prompt: (date, slot) => `Please confirm ${date} in the ${slot} (IST).`,
+    prompt: (date, slot) => `Would you like another delivery attempt on ${day(date)} in the ${slot} (IST)? Reply “confirm ${date} ${slot}”.`,
     restatement: (date, slot) => `Please confirm the current choice by saying "confirm ${date} ${slot}".`,
     reminder: (date, slot) => `Please confirm ${date} ${slot} or choose a different date or slot.`,
     booked: (date, slot) => `Your delivery is booked for ${date} in the ${slot} (IST).`,
@@ -107,7 +113,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'Booking request dobara bhejne se pehle rok di gayi.',
     review: 'Booking confirm karne se pehle is request ki jaanch chahiye.',
     verifying: 'Delivery booking ki tasdeeq abhi baaki hai.',
-    prompt: (date, slot) => `${date} ko ${romanSlots[slot]} ka slot (IST) confirm karein.`,
+    prompt: (date, slot) => `${day(date)} ko ${romanSlots[slot]} dobara delivery karein (IST)? “haan ${date} ${romanSlots[slot]}” likhein.`,
     restatement: (date, slot) => `Abhi ke slot ke liye "haan ${date} ${romanSlots[slot]}" likhein.`,
     reminder: (date, slot) => `${date} ka ${romanSlots[slot]} slot confirm karein ya naya slot chunein.`,
     booked: (date, slot) => `Aapki delivery ${date} ko ${romanSlots[slot]} ke liye book ho gayi hai (IST).`,
@@ -130,7 +136,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'बुकिंग अनुरोध दोबारा भेजने से पहले रोक दिया गया।',
     review: 'बुकिंग की पुष्टि से पहले अनुरोध की जाँच ज़रूरी है।',
     verifying: 'डिलीवरी बुकिंग की पुष्टि अभी बाकी है।',
-    prompt: (date, slot) => `कृपया ${date} को ${hiSlots[slot]} का समय (IST) पक्का करें।`,
+    prompt: (date, slot) => `क्या हम ${day(date, 'hi-IN')} को ${hiSlots[slot]} फिर से डिलीवरी करें (IST)? “हाँ ${date} ${hiSlots[slot]}” लिखें।`,
     restatement: (date, slot) => `मौजूदा समय की पुष्टि के लिए “हाँ ${date} ${hiSlots[slot]}” लिखें।`,
     reminder: (date, slot) => `${date} को ${hiSlots[slot]} का समय पक्का करें या दूसरा समय चुनें।`,
     booked: (date, slot) => `आपकी डिलीवरी ${date} को ${hiSlots[slot]} के लिए बुक हो गई है (IST)।`,
@@ -153,7 +159,7 @@ const replies: Record<Language, Copy> = {
     noReplay: 'முன்பதிவு கோரிக்கை மீண்டும் அனுப்பப்படுவதற்கு முன் நிறுத்தப்பட்டது.',
     review: 'முன்பதிவை உறுதிப்படுத்தும் முன் இந்தக் கோரிக்கையைச் சரிபார்க்க வேண்டும்.',
     verifying: 'டெலிவரி முன்பதிவு இன்னும் உறுதிப்படுத்தப்படவில்லை.',
-    prompt: (date, slot) => `${date} அன்று ${taSlots[slot]} நேரத்தை உறுதிப்படுத்துங்கள் (IST).`,
+    prompt: (date, slot) => `${day(date, 'ta-IN')} அன்று ${taSlots[slot]} மீண்டும் டெலிவரி செய்யலாமா (IST)? “ஆம் ${date} ${taSlots[slot]}” என எழுதுங்கள்.`,
     restatement: (date, slot) => `தற்போதைய நேரத்தை உறுதிப்படுத்த “ஆம் ${date} ${taSlots[slot]}” என எழுதுங்கள்.`,
     reminder: (date, slot) => `${date} அன்று ${taSlots[slot]} நேரத்தை உறுதிப்படுத்துங்கள் அல்லது வேறு நேரத்தைத் தேர்ந்தெடுங்கள்.`,
     booked: (date, slot) => `உங்கள் டெலிவரி ${date} அன்று ${taSlots[slot]} நேரத்திற்கு முன்பதிவு செய்யப்பட்டுள்ளது (IST).`,
@@ -162,4 +168,79 @@ const replies: Record<Language, Copy> = {
 
 export function responseCopy(language?: string | null) {
   return replies[storedLanguage(language) ?? 'en']
+}
+
+const reasons: Record<OpeningReason, Record<Language, string>> = {
+  CUSTOMER_NOT_REACHABLE: {
+    en: 'The delivery team couldn’t reach you on the last attempt.',
+    hinglish: 'Pichhli delivery ke waqt aapse sampark nahi ho paaya.',
+    hi: 'पिछली बार डिलीवरी के समय आपसे संपर्क नहीं हो पाया।',
+    ta: 'கடந்த முறை டெலிவரியின்போது உங்களைத் தொடர்புகொள்ள முடியவில்லை.',
+  },
+  FUTURE_DELIVERY_REQUESTED: {
+    en: 'The last attempt was deferred after a request for a later delivery.',
+    hinglish: 'Baad mein delivery ki request darj hui thi.',
+    hi: 'बाद में डिलीवरी का अनुरोध दर्ज हुआ था।',
+    ta: 'பிறகு டெலிவரி செய்யக் கோரிக்கை பதிவாகியுள்ளது.',
+  },
+  ADDRESS_ISSUE: {
+    en: 'The delivery team reported a problem with the address.',
+    hinglish: 'Delivery ke pate mein dikkat batayi gayi thi.',
+    hi: 'डिलीवरी के पते में समस्या दर्ज हुई थी।',
+    ta: 'டெலிவரி முகவரியில் சிக்கல் இருப்பதாகப் பதிவாகியுள்ளது.',
+  },
+  COD_NOT_READY: {
+    en: 'The report says payment wasn’t ready at delivery.',
+    hinglish: 'Delivery ke waqt payment taiyaar nahi thi, aisa record mein hai.',
+    hi: 'रिकॉर्ड के अनुसार डिलीवरी के समय भुगतान तैयार नहीं था।',
+    ta: 'டெலிவரியின்போது பணம் தயாராக இல்லை எனப் பதிவாகியுள்ளது.',
+  },
+  CUSTOMER_REFUSED: {
+    en: 'The last delivery was marked as refused.',
+    hinglish: 'Record ke mutabik delivery lene se mana kiya gaya tha.',
+    hi: 'रिकॉर्ड में डिलीवरी लेने से इनकार दर्ज है।',
+    ta: 'கடந்த முறை டெலிவரி மறுக்கப்பட்டதாகப் பதிவாகியுள்ளது.',
+  },
+}
+
+export const assistanceCopy = {
+  en: {
+    tracking: 'I don’t have live tracking or an exact arrival time.',
+    retry: 'Which day and slot would suit you for another attempt?',
+    help: 'I didn’t understand. Ask about the last attempt or tell me your preferred day and slot.',
+    agent: 'Type “agent” to request help from the support team.',
+    queued: 'I’ve passed this chat to the support queue.',
+    seller: 'Please contact the seller for further help.',
+  },
+  hinglish: {
+    tracking: 'Mere paas live tracking ya delivery ka exact time nahi hai.',
+    retry: 'Dobara delivery ke liye kaunsa din aur slot theek rahega?',
+    help: 'Samajh nahi aaya. Pichhli delivery ke baare mein poochhein ya din aur slot batayein.',
+    agent: 'Support team ki madad ke liye “agent” likhein.',
+    queued: 'Maine yeh chat support team ki queue mein daal di hai.',
+    seller: 'Aur madad ke liye seller se baat karein.',
+  },
+  hi: {
+    tracking: 'मेरे पास लाइव ट्रैकिंग या पहुँचने का सही समय नहीं है।',
+    retry: 'दोबारा डिलीवरी के लिए कौन सा दिन और समय ठीक रहेगा?',
+    help: 'समझ नहीं आया। पिछली डिलीवरी के बारे में पूछें या दिन और समय बताएँ।',
+    agent: 'सहायता के लिए “agent” लिखें।',
+    queued: 'मैंने आपकी चैट सहायता टीम की कतार में डाल दी है।',
+    seller: 'और मदद के लिए विक्रेता से संपर्क करें।',
+  },
+  ta: {
+    tracking: 'பார்சல் இப்போது இருக்கும் இடமோ வந்து சேரும் சரியான நேரமோ எனக்குத் தெரியவில்லை.',
+    retry: 'மீண்டும் டெலிவரி செய்ய எந்த நாளும் நேரமும் வசதியாக இருக்கும்?',
+    help: 'எனக்குப் புரியவில்லை. கடந்த முயற்சியைப் பற்றிக் கேளுங்கள் அல்லது நாளையும் நேரத்தையும் சொல்லுங்கள்.',
+    agent: 'உதவி பெற “agent” என அனுப்புங்கள்.',
+    queued: 'உங்கள் உரையாடலை உதவிக் குழுவின் வரிசையில் சேர்த்துள்ளேன்.',
+    seller: 'மேலும் உதவிக்கு விற்பனையாளரைத் தொடர்புகொள்ளுங்கள்.',
+  },
+} satisfies Record<Language, Record<string, string>>
+
+export function deliveryExplanation(reason: OpeningReason, language: Language, tracking: boolean, guidance?: string) {
+  const copy = assistanceCopy[language]
+  const next = guidance ?? (reason === 'CUSTOMER_NOT_REACHABLE' || reason === 'FUTURE_DELIVERY_REQUESTED'
+    ? copy.retry : openings[reason][language])
+  return [reasons[reason][language], tracking && copy.tracking, next].filter(Boolean).join(' ')
 }

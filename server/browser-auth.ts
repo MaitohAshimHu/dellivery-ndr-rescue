@@ -1,3 +1,5 @@
+import { createSandboxDesk, deskCredential } from './persistence/sandbox-desk.ts'
+import { defaultInterpreter, type InterpretationClient } from './gemini.ts'
 import { createMiddleware } from 'hono/factory'
 import { Hono } from 'hono'
 import type { Context } from 'hono'
@@ -6,7 +8,7 @@ import { Pool } from 'pg'
 import { z } from 'zod'
 import { turnOutput } from '../shared/contracts.ts'
 import { customerConversationHeader } from '../shared/customer.ts'
-import { opsMessagesQuerySchema, uuidPattern } from '../shared/ops.ts'
+import { reviewCaseHeader, opsMessagesQuerySchema, uuidPattern } from '../shared/ops.ts'
 import { isStop } from './conversation-intent.ts'
 import { createCustomerTurnAdapter, type DemoTurnClients } from './customer-turn.ts'
 import { poolOptions } from './db.ts'
@@ -16,6 +18,8 @@ import { customerAuth, customerSessionSeconds } from './persistence/browser-cust
 import { browserTokenPattern, loginRetrySeconds, operatorAuth, operatorPassword, operatorSessionSeconds,
   operatorUsername, type OperatorSession } from './persistence/browser-operators.ts'
 import { configuredDemoCredential, demoChatEnabled, demoProviderEnabled } from './persistence/credentials.ts'
+import { localSyntheticTenant } from './persistence/demo-binding.ts'
+import { createPublicDemo, exerciseSeconds } from './persistence/public-demo.ts'
 import { persistenceConfig } from './persistence/protection.ts'
 import type { Store } from './persistence/records.ts'
 import { createDeliveryClient, type DeliveryClient } from './tms/delivery-actions.ts'
@@ -25,6 +29,13 @@ import { sandboxDeliveryEvidence } from './tms/sandbox-delivery.ts'
 export type BrowserOrigin = { origin: string; secure: boolean }
 export type BrowserOptions = BrowserOrigin & {
   store: Store
+  sandboxOperatorId?: string
+  publicDemo?: ReturnType<typeof createPublicDemo>
+  sandboxDesk?: {
+    access: ReturnType<typeof createSandboxDesk>
+    clients: ReturnType<typeof createDemoClients>
+    interpreter?: InterpretationClient
+  }
   demoDelivery?: DeliveryClient
   demoClients?: DemoTurnClients
   // Disabled by default (DEMO_CHAT_ENABLED=false) to preserve the Commit 18/19A 204/409 contract.
@@ -48,7 +59,8 @@ export function configuredBrowserAuth(env = process.env): BrowserOptions | null 
   const origin = browserOrigin(env)
   if (!origin || !env.DATABASE_URL) return null
   try {
-    const config = persistenceConfig(env)
+    const sandboxEnabled = env.SANDBOX_DESK_ENABLED === 'true' && env.PUBLIC_DEMO_ENABLED !== 'true'
+    const config = persistenceConfig(env, sandboxEnabled ? 'sandbox' : 'browser')
     const pool = new Pool({ ...poolOptions(env.DATABASE_URL, env.PG_CA_FILE), max: 4, allowExitOnIdle: true,
       statement_timeout: 2500, lock_timeout: 1500 })
     pool.on('error', () => console.error('Browser authentication database unavailable'))
@@ -60,8 +72,19 @@ export function configuredBrowserAuth(env = process.env): BrowserOptions | null 
     const demoDelivery = demoClients?.delivery ?? (demoCredential
       ? createDeliveryClient(fetch, sharedTmsReliability, sandboxDeliveryEvidence)
       : undefined)
+    const desk = sandboxEnabled ? deskCredential(env, config) : undefined
     return {
       ...origin,
+      sandboxOperatorId: demoClients && demoCredential && demoCredential.tenant !== localSyntheticTenant &&
+        env.SANDBOX_CHAT_OPERATOR_ID && uuidPattern.test(env.SANDBOX_CHAT_OPERATOR_ID)
+        ? env.SANDBOX_CHAT_OPERATOR_ID.toLowerCase() : undefined,
+      sandboxDesk: desk ? {
+        access: createSandboxDesk({ pool, config, demoCredential: desk }),
+        clients: createDemoClients(fetch, sharedTmsReliability),
+        interpreter: env.SANDBOX_DESK_GEMINI === 'true' && env === process.env ? defaultInterpreter() : undefined,
+      } : undefined,
+      publicDemo: env.PUBLIC_DEMO_ENABLED === 'true' && env.SANDBOX_DESK_ENABLED !== 'true'
+        ? createPublicDemo(poolOptions(env.DATABASE_URL, env.PG_CA_FILE), config) : undefined,
       store: { pool, config, ...(demoCredential ? { demoCredential } : {}) },
       demoDelivery,
       ...(demoClients ? { demoClients } : {}),
@@ -91,7 +114,7 @@ export function requireOperator(resolve: ReturnType<typeof operatorAuth>['resolv
 }
 
 class InputError extends Error {
-  readonly status: 400 | 403 | 413 | 415
+  readonly status: 400 | 403 | 413 | 415 | 429
   readonly code: string
   constructor(status: InputError['status'], code: string) {
     super(code)
@@ -149,11 +172,10 @@ const customerMessageInput = z.strictObject({
 })
 const emptyInput = z.strictObject({})
 
-export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoClients, automatedCustomerTurns }: BrowserOptions) {
+export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoClients, automatedCustomerTurns, publicDemo, sandboxDesk, sandboxOperatorId }: BrowserOptions) {
   const app = new Hono<OperatorContext>()
   const operators = operatorAuth(store)
   const customers = customerAuth(store)
-  const customerTurns = createCustomerTurnAdapter(store, { demoDelivery, demoClients, automatedCustomerTurns })
   const operatorCookie = secure ? '__Host-ndr_operator' : 'ndr_operator'
   const customerCookie = secure ? '__Host-ndr_customer' : 'ndr_customer'
   const operatorGuard = requireOperator(operators.resolve, operatorCookie)
@@ -168,9 +190,10 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
   app.onError((error, c) => error instanceof InputError
     ? c.json({ error: error.code }, error.status) : c.json({ error: 'unavailable' }, 503))
 
+  const emergencyBodies = new WeakMap<Request, unknown>()
   async function input<T>(c: Context, schema: z.ZodType<T>) {
     if (c.req.header('Origin') !== origin) throw new InputError(403, 'origin_denied')
-    const value = schema.safeParse(await readBrowserJson(c.req.raw))
+    const value = schema.safeParse(emergencyBodies.get(c.req.raw) ?? await readBrowserJson(c.req.raw))
     if (!value.success) throw new InputError(400, 'invalid_input')
     return value.data
   }
@@ -205,7 +228,19 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
     cookie(c, operatorCookie, '', 0)
     return c.body(null, 204)
   })
+  const staffChat = sandboxOperatorId && demoClients && store.demoCredential && automatedCustomerTurns
+    ? sandboxOperatorId : undefined
+  if (staffChat) {
+    app.use('/ops/sandbox-chat/*', async (c, next) => {
+      if (!customerBinding(c)) throw new InputError(400, 'invalid_input')
+      if (c.req.method === 'POST' && !strictQuery(c, [])) throw new InputError(400, 'invalid_input')
+      await next()
+    })
+    app.route('/ops/sandbox-chat', messages(store, c => cookieToken(c, operatorCookie),
+      { demoClients, automatedCustomerTurns: true, sandboxOperatorId: staffChat }))
+  }
   app.route('/ops', opsRoutes({
+    sandboxOperatorId: staffChat,
     store,
     operatorCookie,
     resolveOperator: operators.resolve,
@@ -234,39 +269,150 @@ export function browserAuthRoutes({ origin, secure, store, demoDelivery, demoCli
     cookie(c, customerCookie, '', 0)
     return c.body(null, 204)
   })
-  app.post('/customer/stop', async c => {
-    const body = await input(c, stopInput)
-    const result = await customerTurns.stop(cookieToken(c, customerCookie), body.text, customerBinding(c))
-    if (result.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
-    return result.kind === 'suppressed' ? c.body(null, 204) : c.json({ error: 'unauthorized' }, 401)
-  })
-  app.get('/customer/messages', async c => {
-    const parsed = opsMessagesQuerySchema.safeParse(strictQuery(c, messagesQueryKeys))
-    const binding = customerBinding(c)
-    if (!parsed.success || (!binding && (parsed.data.after_seq || parsed.data.before_seq))) {
-      throw new InputError(400, 'invalid_input')
-    }
-    const result = await customers.history(cookieToken(c, customerCookie), binding, parsed.data, automatedCustomerTurns === true)
-    if (result.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
-    if (result.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
-    return c.json(result.data)
-  })
-  app.post('/customer/messages', async c => {
-    const body = await input(c, customerMessageInput)
-    const outcome = await customerTurns.message(cookieToken(c, customerCookie), body.text, customerBinding(c))
-    if (outcome.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
-    if (outcome.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
-    if (outcome.kind === 'human_required') return c.json({ error: 'human_ownership_required' }, 409)
-    if (outcome.kind === 'conflict') return c.json({ error: 'conflict' }, 409)
-    if (outcome.kind === 'rate_limit') {
-      if (outcome.retryAfter !== undefined) c.header('Retry-After', String(outcome.retryAfter))
-      return c.json({ error: 'rate_limit' }, 429)
-    }
-    if (outcome.kind === 'timeout') return c.json({ error: 'timeout' }, 504)
-    if (outcome.kind === 'provider') return c.json({ error: 'provider' }, 502)
-    if (outcome.kind === 'unavailable') return c.json({ error: 'unavailable' }, 503)
-    if (!automatedCustomerTurns) return c.body(null, 204)
-    return c.json(turnOutput.parse({ messages: outcome.kind === 'suppressed' ? [] : outcome.messages }), 200)
-  })
+  app.route('/customer', messages(store, c => cookieToken(c, customerCookie), { demoDelivery, demoClients, automatedCustomerTurns }))
+  if (sandboxDesk) app.route('/demo', demoRoutes(sandboxDesk.access, sandboxDesk))
+  else if (publicDemo) app.route('/demo', demoRoutes(publicDemo))
   return app
+
+  function demoRoutes(demo: ReturnType<typeof createPublicDemo | typeof createSandboxDesk>,
+    connected?: BrowserOptions['sandboxDesk']) {
+    const routes = new Hono<OperatorContext>()
+    const name = (secure ? '__Host-' : '') + (connected ? 'ndr_sandbox' : 'ndr_demo')
+    const token = (c: Context) => cookieToken(c, name)
+    const view = (row: { id: string; expires: Date; remaining: number }) => ({
+      conversation_id: row.id, ...(connected ? { sandbox: true } : {}), expires_at: row.expires.toISOString(), remaining_ms: row.remaining,
+    })
+    const limited = (c: Context, busy = false) => {
+      c.header('Retry-After', '60')
+      return c.json({ error: busy ? 'busy' : 'rate_limit' }, busy ? 503 : 429)
+    }
+    let running = 0
+    routes.use('*', sensitive)
+    routes.use('*', async (c, next) => {
+      const source = c.req.header('Origin')
+      if ((source || c.req.method === 'POST') && source !== origin) throw new InputError(403, 'origin_denied')
+      if ((c.req.method === 'POST' || c.req.path.endsWith('/session')) && !strictQuery(c, []))
+        throw new InputError(400, 'invalid_input')
+      // Bound the queue on the single offline connection too. Two of four
+      // reserve slots remain available even while message bodies are parsed.
+      const direct = c.req.method === 'POST' && /\/(?:end|customer\/stop)$/.test(c.req.path)
+      const checkMessage = running >= 24 && c.req.method === 'POST' && c.req.path.endsWith('/customer/messages')
+      if (running >= (direct ? 28 : checkMessage ? 26 : 24)) return limited(c, true)
+      // Require a syntactically valid guest session cookie before consuming a reserve slot or parsing the body.
+      // Full server-side authorization still runs before any customer operation.
+      if (checkMessage && !token(c)) return limited(c, true)
+      running++
+      try {
+        if (checkMessage) {
+          const body = await input(c, customerMessageInput)
+          if (!isStop(body.text)) return limited(c, true)
+          emergencyBodies.set(c.req.raw, body)
+        }
+        await next()
+      } finally { running-- }
+    })
+    routes.post('/start', async c => {
+      await input(c, emptyInput)
+      const result = await demo.start(token(c))
+      if (result.kind !== 'ready') return limited(c, result.kind === 'busy')
+      if (result.token) cookie(c, name, result.token, exerciseSeconds)
+      return c.json(view(result.exercise))
+    })
+    function selectedCase(c: Context) {
+      const value = c.req.header(reviewCaseHeader)
+      if (value === undefined) return
+      if (!uuidPattern.test(value)) throw new InputError(400, 'invalid_input')
+      return value.toLowerCase()
+    }
+    routes.get('/session', async c => {
+      const row = await demo.resolve(token(c), demo.store.pool, selectedCase(c))
+      const binding = customerBinding(c)
+      if (!row || (binding && row.id !== binding)) return c.json({ error: 'unauthorized' }, 401)
+      return c.json(view(row))
+    })
+    const verifyExercise = createMiddleware<OperatorContext>(async (c, next) => {
+      const row = await demo.resolve(token(c))
+      if (!row || customerBinding(c) !== row.id) return c.json({ error: 'unauthorized' }, 401)
+      c.set('operator', { tenant: row.tenant, operatorId: row.operatorId })
+      await next()
+    })
+    routes.post('/end', verifyExercise, async c => {
+      await input(c, emptyInput)
+      if (!await demo.end(token(c)!, customerBinding(c)!)) return c.json({ error: 'unauthorized' }, 401)
+      cookie(c, name, '', 0)
+      return c.body(null, 204)
+    })
+    async function charge(c: Context) {
+      if (!await demo.spend(token(c)!)) {
+        c.header('Retry-After', '60')
+        throw new InputError(429, 'rate_limit')
+      }
+    }
+    routes.use('/customer/*', async (c, next) => {
+      const selected = selectedCase(c)
+      const row = await demo.resolve(token(c), demo.store.pool, selected)
+      // A legacy tab without a selector can access only the original first case.
+      if (!row || customerBinding(c) !== (selected ?? row.id)) return c.json({ error: 'unauthorized' }, 401)
+      await next()
+    })
+    routes.route('/customer', messages(demo.store, c => demo.caseToken(token(c)!, customerBinding(c)!),
+      { automatedCustomerTurns: true, demoClients: connected?.clients, interpreter: connected?.interpreter }, charge))
+    routes.route('/ops', opsRoutes({
+      store: demo.store, operatorCookie: name, cookieToken,
+      resolveOperator: token => demo.resolve(token),
+      resolveOperatorInTransaction: (db, value) => demo.resolve(value, db),
+      requireOperatorMiddleware: verifyExercise,
+      invalidInputError: () => new InputError(400, 'invalid_input'),
+      async parseJsonInput(c, schema) {
+        const body = await input(c, schema)
+        await charge(c)
+        return body
+      },
+    }))
+    return routes
+  }
+
+  function messages(store: Store, sessionToken: (c: Context) => string | undefined, options: Parameters<typeof createCustomerTurnAdapter>[1],
+    charge?: (c: Context) => Promise<void>) {
+    const app = new Hono()
+    const customers = customerAuth(store, options?.sandboxOperatorId)
+    const customerTurns = createCustomerTurnAdapter(store, options)
+    const automatedCustomerTurns = options?.automatedCustomerTurns
+    app.post('/stop', async c => {
+      const body = await input(c, stopInput)
+      const result = await customerTurns.stop(sessionToken(c), body.text, customerBinding(c))
+      if (result.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
+      return result.kind === 'suppressed' ? c.body(null, 204) : c.json({ error: 'unauthorized' }, 401)
+    })
+    app.get('/messages', async c => {
+      const parsed = opsMessagesQuerySchema.safeParse(strictQuery(c, messagesQueryKeys))
+      const binding = customerBinding(c)
+      if (!parsed.success || (!binding && (parsed.data.after_seq || parsed.data.before_seq))) {
+        throw new InputError(400, 'invalid_input')
+      }
+      const result = await customers.history(sessionToken(c), binding, parsed.data, automatedCustomerTurns === true)
+      if (result.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+      if (result.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
+      return c.json(result.data)
+    })
+    app.post('/messages', async c => {
+      const body = await input(c, customerMessageInput)
+      if (charge && !isStop(body.text)) await charge(c)
+      const outcome = await customerTurns.message(sessionToken(c), body.text, customerBinding(c))
+      if (outcome.kind === 'unauthorized') return c.json({ error: 'unauthorized' }, 401)
+      if (outcome.kind === 'conversation_changed') return c.json({ error: 'conversation_changed' }, 409)
+      if (outcome.kind === 'human_required') return c.json({ error: 'human_ownership_required' }, 409)
+      if (outcome.kind === 'conflict') return c.json({ error: 'conflict' }, 409)
+      if (outcome.kind === 'rate_limit') {
+        if (outcome.retryAfter !== undefined) c.header('Retry-After', String(outcome.retryAfter))
+        return c.json({ error: 'rate_limit' }, 429)
+      }
+      if (outcome.kind === 'timeout') return c.json({ error: 'timeout' }, 504)
+      if (outcome.kind === 'provider') return c.json({ error: 'provider' }, 502)
+      if (outcome.kind === 'unavailable') return c.json({ error: 'unavailable' }, 503)
+      if (!automatedCustomerTurns) return c.body(null, 204)
+      return c.json(turnOutput.parse({ messages: outcome.kind === 'suppressed' ? [] : outcome.messages }), 200)
+    })
+    return app
+  }
 }

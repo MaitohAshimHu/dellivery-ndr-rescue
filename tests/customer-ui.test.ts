@@ -321,7 +321,22 @@ describe('customer chat shared schemas and state helpers', () => {
       expect(copy.stopButton.length).toBeGreaterThan(0)
       expect(copy.signOut.length).toBeGreaterThan(0)
       expect(copy.sendButton.length).toBeGreaterThan(0)
+      expect(copy.demoOpeningChat.length).toBeGreaterThan(0)
+      expect(copy.demoUnavailableNotice.length).toBeGreaterThan(0)
+      expect(copy.demoUnavailableHelp.length).toBeGreaterThan(0)
+      expect(copy.staffUnavailableNotice.length).toBeGreaterThan(0)
+      expect(copy.staffUnavailableHelp.length).toBeGreaterThan(0)
+      expect(copy.staffUnavailableNotice).not.toBe(copy.demoUnavailableNotice)
+      expect(copy.staffUnavailableHelp).not.toBe(copy.demoUnavailableHelp)
     }
+    expect(getCustomerCopy('en').staffUnavailableNotice.toLowerCase()).not.toContain('review')
+    expect(getCustomerCopy('en').staffUnavailableHelp.toLowerCase()).not.toContain('review')
+    expect(getCustomerCopy('hinglish').staffUnavailableNotice.toLowerCase()).not.toContain('review')
+    expect(getCustomerCopy('hinglish').staffUnavailableHelp.toLowerCase()).not.toContain('review')
+    expect(getCustomerCopy('hi').staffUnavailableNotice).not.toContain('समीक्षा')
+    expect(getCustomerCopy('hi').staffUnavailableHelp).not.toContain('समीक्षा')
+    expect(getCustomerCopy('ta').staffUnavailableNotice).not.toContain('மதிப்பாய்வு')
+    expect(getCustomerCopy('ta').staffUnavailableHelp).not.toContain('மதிப்பாய்வு')
   })
 
   it('describes 409 human_ownership_required accurately without claiming a support executive took over', () => {
@@ -446,4 +461,28 @@ describe('customer chat shared schemas and state helpers', () => {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'conversation_changed' }), { status: 409 }))
     await expect(logoutCustomer(convA)).rejects.toMatchObject({ kind: 'conversation_changed', status: 409 })
   })
+})
+
+it('keeps the optimistic echo and hides only the new reply until 2.4 seconds from send', async () => {
+  const { replyView } = await import('../web/customer-state.ts')
+  vi.useFakeTimers({ now: 0 })
+  try {
+    const pending = { binding: convA, text: 'hello', baseline: '10', revealAt: 2400 }
+    const initial = { ...emptyCustomerTimelineState(), conversationId: convA, support: 'automated' as const, messages: [msg('10')] }
+    expect(replyView(initial, pending, Date.now())).toEqual({ typing: true, optimistic: 'hello', messages: initial.messages })
+    const incoming = [msg('11', 'customer', 'hello'), msg('12')]
+    const polled = { ...initial, messages: mergeCustomerMessages([...initial.messages, ...incoming], incoming) }
+    vi.advanceTimersByTime(2399)
+    expect(replyView(polled, pending, Date.now())).toEqual({ typing: true, optimistic: null, messages: polled.messages.slice(0, 2) })
+    for (const support of ['human','waiting'] as const)
+      expect(replyView({ ...polled, support }, pending, Date.now())).toMatchObject({ typing: false, messages: polled.messages })
+    expect(replyView({ ...polled, state: 'processing' }, pending, Date.now())).toMatchObject({ typing: false, messages: polled.messages })
+    expect(replyView({ ...polled, conversationId: convB }, pending, Date.now())).toMatchObject({ typing: false, optimistic: null })
+    expect(replyView(polled, null, Date.now()).typing).toBe(false)
+    expect(isLikelyStopPhrase('STOP: remove me')).toBe(true)
+    vi.advanceTimersByTime(1)
+    expect(replyView(polled, pending, Date.now())).toEqual({ typing: false, optimistic: null, messages: polled.messages })
+    vi.advanceTimersByTime(5000)
+    expect(replyView(polled, pending, Date.now()).messages).toHaveLength(3)
+  } finally { vi.useRealTimers() }
 })

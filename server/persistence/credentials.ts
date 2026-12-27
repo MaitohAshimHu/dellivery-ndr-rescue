@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { isValidApiKey } from '../tms/request-values.ts'
 import { recoverCredential } from './conversations.ts'
-import { reviewerTenant } from './demo-binding.ts'
+import { isSandboxDesk, providerExcluded } from './demo-binding.ts'
 import type { Config } from './protection.ts'
 import type { Ref, Tenant } from './records.ts'
 
@@ -17,7 +17,7 @@ export type CredentialResolution =
   | { kind: 'invalid' }
 
 export function validDemoBinding(binding: DemoCredentialBinding | null | undefined): DemoCredentialBinding | null {
-  if (!binding || binding.tenant === reviewerTenant) return null
+  if (!binding || providerExcluded(binding.tenant)) return null
   const { tenant, apiKey } = binding
   if (!tenant || !tenant.trim() || tenant !== tenant.trim() || tenant === apiKey) return null
   if (!isValidApiKey(apiKey)) return null
@@ -29,7 +29,7 @@ export function configuredDemoCredential(
 ): DemoCredentialBinding | null {
   const tenant = env.TMS_DEMO_TENANT_ID
   const apiKey = env.TMS_API_KEY
-  if (!tenant || !apiKey) return null
+  if (!tenant || !apiKey || isSandboxDesk(tenant)) return null
   return validDemoBinding({ tenant, apiKey })
 }
 
@@ -70,6 +70,7 @@ export async function resolveConversationCredential(
   config: Config,
   demoBinding?: DemoCredentialBinding | null,
 ): Promise<CredentialResolution> {
+  if (providerExcluded(ref.tenant)) return { kind: 'missing' }
   if (ref.scope === 'evaluator') {
     // Evaluator scope strictly uses per-conversation protected credential recovery.
     // Never falls back to a demo credential under any circumstance.

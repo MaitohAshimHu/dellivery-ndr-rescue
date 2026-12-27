@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from 'pg'
 import { extractCustomer } from './client.ts'
 import { bindTenant } from '../persistence/records.ts'
-import { reviewerTenant } from '../persistence/demo-binding.ts'
+import { isSandboxDesk, providerExcluded } from '../persistence/demo-binding.ts'
 import { applySuppression } from '../persistence/suppressions.ts'
 import type { Config } from '../persistence/protection.ts'
 import { databaseFailure } from './postgres-rate-limiter.ts'
@@ -151,41 +151,48 @@ async function listOpenNdrs(options: ScanOptions, page: number, signal: AbortSig
   return { records, next: parsed.data.next_page }
 }
 
+// The caller holds the bound tenant lock. Administrative sandbox admission
+// shares deduplication, trusted identity enrichment and suppression with polling.
+export async function ingestNdrRecords(client: PoolClient, config: Config, tenant: string, records: Page['records']) {
+  let inserted = 0
+  for (const record of records) {
+    const values = [tenant, record.ndrId, record.awb, record.reasonCode, record.attemptedAt,
+      record.brand, record.status, record.preferredLanguage]
+    const result = await client.query(`INSERT INTO ndr_events
+      (tenant_id, ndr_id, awb, reason_code, attempted_at, brand, status, preferred_language)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (tenant_id, ndr_id) DO NOTHING`, values)
+    if (result.rowCount) inserted++
+    else {
+      if (!record.customer) {
+        const conflict = await client.query(
+          'SELECT 1 FROM ndr_events WHERE tenant_id=$1 AND ndr_id=$2 AND awb<>$3',
+          [tenant, record.ndrId, record.awb],
+        )
+        if (conflict.rowCount) throw Error('Shipment identity conflict')
+      }
+      // Enrich legacy 001 rows once, preserving the original event and any operational state.
+      await client.query(`UPDATE ndr_events SET brand=$3, status=$4, preferred_language=$5
+        WHERE tenant_id=$1 AND ndr_id=$2 AND awb=$6 AND brand IS NULL AND status IS NULL
+        AND preferred_language IS NULL`,
+      [tenant, record.ndrId, record.brand, record.status, record.preferredLanguage, record.awb])
+    }
+    if (record.customer) {
+      const update = await client.query(`UPDATE ndr_events SET customer_ref=$3
+        WHERE tenant_id=$1 AND ndr_id=$2 AND awb=$4 AND (customer_ref IS NULL OR customer_ref=$3)`,
+      [tenant, record.ndrId, record.customer, record.awb])
+      if (!update.rowCount) throw Error('Shipment identity conflict')
+      await applySuppression(client, config, { tenant, ndr: record.ndrId, customer: record.customer })
+    }
+  }
+  return inserted
+}
+
 async function savePage(client: PoolClient, options: ScanOptions, page: Page, first: boolean) {
   const { tenant, replay, apiKey } = options
   const config = options.config ?? persistenceConfig(process.env, 'ingestion')
   return transaction(client, async () => {
     await bindTenant(client, { tenant, scope: 'demo' }, config.digest('tenant', apiKey))
-    let inserted = 0
-    for (const record of page.records) {
-      const values = [tenant, record.ndrId, record.awb, record.reasonCode, record.attemptedAt,
-        record.brand, record.status, record.preferredLanguage]
-      const result = await client.query(`INSERT INTO ndr_events
-        (tenant_id, ndr_id, awb, reason_code, attempted_at, brand, status, preferred_language)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (tenant_id, ndr_id) DO NOTHING`, values)
-      if (result.rowCount) inserted++
-      else {
-        if (!record.customer) {
-          const conflict = await client.query(
-            'SELECT 1 FROM ndr_events WHERE tenant_id=$1 AND ndr_id=$2 AND awb<>$3',
-            [tenant, record.ndrId, record.awb],
-          )
-          if (conflict.rowCount) throw Error('Shipment identity conflict')
-        }
-        // Enrich legacy 001 rows once, preserving the original event and any operational state.
-        await client.query(`UPDATE ndr_events SET brand=$3, status=$4, preferred_language=$5
-          WHERE tenant_id=$1 AND ndr_id=$2 AND awb=$6 AND brand IS NULL AND status IS NULL
-          AND preferred_language IS NULL`,
-        [tenant, record.ndrId, record.brand, record.status, record.preferredLanguage, record.awb])
-      }
-      if (record.customer) {
-        const update = await client.query(`UPDATE ndr_events SET customer_ref=$3
-          WHERE tenant_id=$1 AND ndr_id=$2 AND awb=$4 AND (customer_ref IS NULL OR customer_ref=$3)`,
-        [tenant, record.ndrId, record.customer, record.awb])
-        if (!update.rowCount) throw Error('Shipment identity conflict')
-        await applySuppression(client, config, { tenant, ndr: record.ndrId, customer: record.customer })
-      }
-    }
+    const inserted = await ingestNdrRecords(client, config, tenant, page.records)
     if (!replay) {
       await client.query(`INSERT INTO ndr_poll_progress (tenant_id, next_page, scan_started_at)
         VALUES ($1, $2, now()) ON CONFLICT (tenant_id) DO UPDATE
@@ -227,7 +234,7 @@ export async function scanOpenNdrs(pool: Pool, options: ScanOptions): Promise<Su
   }
 
   try {
-    if (options.tenant === reviewerTenant) return failure('configuration', 'invalid_configuration', summary)
+    if (providerExcluded(options.tenant) || isSandboxDesk(options.tenant)) return failure('configuration', 'invalid_configuration', summary)
     if (!isValidApiKey(options.apiKey) || !options.tenant.trim() || options.tenant !== options.tenant.trim() || options.tenant === options.apiKey) return failure('configuration', 'invalid_configuration', summary)
     if (!Number.isInteger(options.maxPages) || options.maxPages < 1 || options.maxPages > pageLimit
       || (options.wait && (!Number.isInteger(waitBudget) || waitBudget < 1 || waitBudget > maxWaitBudgetMs))) {

@@ -2,6 +2,8 @@
 
 `GET /api/ops/metrics` takes no parameters. The operator cookie selects one enabled, bound demo tenant. One read-only PostgreSQL statement computes all aggregates as of `as_of` (UTC). Responses use `Cache-Control: no-store`. The shared contract is [OpsMetricsResponse and opsMetricsResponseSchema](../shared/ops.ts).
 
+**Evaluation workspaces.** `GET /api/demo/ops/metrics` uses the same definitions. A connected snapshot includes only the six assigned NDRs and their conversation evidence. Fresh stock, unrelated imports, other visitors, offline cases and evaluator sessions are excluded. Offline workspaces use their private tables. The authenticated sandbox operator retains the ordinary tenant-wide snapshot. A provider-confirmed payment link does not establish settlement.
+
 **All-time demo data.** Each `(tenant_id, ndr_id)` in `ndr_events` counts once in `total_cases`, including historical seeds and cases without conversations. Two NDRs on one shipment count separately. Evaluator data is excluded. There is no reliable per-record live/seed distinction. Never use these figures for live SLA, delivery success, savings or pilot performance claims.
 
 | Field | Case rule |
@@ -20,3 +22,11 @@ Both rates expose `numerator`, `denominator` and `percentage` (0–100, rounded 
 **Confirmation evidence.** Require a dispatched `succeeded` action with `outcome_code='confirmed'`. Reattempts use `payload_version=1` and [reconciliation](../server/persistence/actions.ts), which can leave `evidence_source` null. Address updates require `address_wire` and RTO requires `delivery_wire`, each with `keyed_receipt`, `keyed_readback` or `sync_corroborated` evidence. Ignore legacy unverified actions, proposals, failures, uncertain or blocked writes, reminders, handoffs and opt-outs. Prepaid success records link initiation and `payment_pending`. No settlement evidence exists.
 
 **Console integration.** Fetch after sign-in, then roughly every 60 seconds while visible, separately from conversation polling. Validate before display. Reject query parameters with 400. On 401 clear the desk and return to login. On 503 or a network failure mark the prior snapshot stale with its timestamp and back off. Show unavailable for missing values. Never replace failures with zeroes.
+
+**Human handoffs.** The Unassigned handoffs queue counts conversations awaiting an operator. Claiming a case changes its ownership. Neither an automatic silence handoff nor a manual claim establishes resolution. Review workspaces use their own temporary tables and the same aggregate definitions. Their counts never join the imported tenant.
+
+## Reconciling imports and openings
+
+For hosted acceptance, take one read-only snapshot for the intended imported tenant. Report aggregate counts only. Count distinct NDRs and compare them with distinct NDRs having any conversation and then a qualifying first opening. Group unmatched records by open status, supported reason, customer identification, customer or shipment suppression, existing closed or revoked chats and remaining eligible backlog. Use the [opening scan predicates](../server/persistence/demo-opening.ts). Record the checkpoint, worker enablement and tenant binding result, tick counts and error categories over the same interval. Recheck after a complete cursor pass. The historical 550 imports and 228 conversations alone cannot establish a defect.
+
+Separate attempt-to-ingestion delay (`attempted_at` to `received_at`) from ingestion-to-opening delay (`received_at` to first message creation). For still-unopened eligible work report age since attempt, including counts over 30 minutes. Compare an independently documented fresh cohort with historical imports where provenance is known. Keep the all-time endpoint and its denominators unchanged. A persisted web opening establishes chat availability only. External delivery and read times are unknown.

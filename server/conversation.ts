@@ -1,10 +1,10 @@
 import { collectAddress, checkAddress, dispatchAddress } from './address-turn.ts'
-import { matchesConfirmation } from './address.ts'
+import { addressCopy, matchesConfirmation } from './address.ts'
 import type { AddressClient } from './tms/address.ts'
 import type { PoolClient } from 'pg'
 import type { z } from 'zod'
 import type { startInput } from '../shared/contracts.ts'
-import { chooseLanguage, openingCopy, responseCopy } from './conversation-copy.ts'
+import { assistanceCopy, deliveryExplanation, chooseLanguage, openingCopy, responseCopy } from './conversation-copy.ts'
 import { explicitRequest, interpret, isStop, responseLanguage, storedLanguage } from './conversation-intent.ts'
 import type { Choice, Intent, Language } from './conversation-intent.ts'
 import type { DatabaseBudget } from './db.ts'
@@ -12,9 +12,9 @@ import type { InterpretationClient } from './gemini.ts'
 import { permitsClarification, prepareSchedulingHint } from './interpretation-input.ts'
 import { allowsReattempt, supportsOpening } from './ndr-policy.ts'
 import { addressResult, currentAddress, currentDeliveryAction, deliveryActionResult, loadReattempt, reattemptResult } from './persistence/actions.ts'
-import { conversations } from './persistence/conversations.ts'
+import { conversations, takeOver } from './persistence/conversations.ts'
 import { validDemoBinding } from './persistence/credentials.ts'
-import { reviewerTenant } from './persistence/demo-binding.ts'
+import { providerExcluded } from './persistence/demo-binding.ts'
 import { confirmProposal, loadProposal, saveProposal } from './persistence/proposals.ts'
 import { close, eligible, invalidateProposal, locked, readConversation } from './persistence/records.ts'
 import type { Conversation, Ref, Store } from './persistence/records.ts'
@@ -128,6 +128,7 @@ async function answer(store: TurnStore, row: Conversation, text: string,
        WHERE tenant_id=$1 AND conversation_id=$2`, [ref.tenant, ref.id],
     )
   }
+  const help = assistanceCopy[language ?? 'en']
   const actionCopy = deliveryCopy(language)
   const canPresent = deliveryEnabled && demoScopeAllowed(store, row.scope, row.tenant) && eligible(row)
   const activeKind = current?.value.kind === 'prepaid' || current?.value.kind === 'rto' ? current.value.kind : undefined
@@ -169,6 +170,14 @@ async function answer(store: TurnStore, row: Conversation, text: string,
   if (canPresent && reason === 'COD_NOT_READY' && input.kind === 'unknown' &&
     /(?:prepaid|payment link|pay online|प्रीपेड|முன்பணம்)/iu.test(words))
     return reply(actionCopy.paymentInfo)
+  if (input.kind === 'dispute' || (input.kind === 'decline' && /^(?:no|nahi|नहीं|இல்லை)$/u.test(words) && !current)) {
+    if (reason === 'CUSTOMER_REFUSED' && (await store.transactionClient.query(
+      'SELECT 1 FROM conversations WHERE tenant_id=$1 AND conversation_id=$2 AND dispute_clarified',
+      [ref.tenant, ref.id])).rowCount) {
+      if (canPresent) return present('rto')
+      return reply(copy.dispute + ' ' + copy.refusal)
+    }
+  }
   if (input.kind === 'dispute') {
     await abandon()
     return clarifyDispute(store, ref, language)
@@ -220,6 +229,8 @@ async function answer(store: TurnStore, row: Conversation, text: string,
     if (current?.value.kind === 'address_update' &&
       (input.kind === 'choice' || (input.kind === 'confirm' && (input.choice.date || input.choice.slot))))
       await abandon()
+    if (input.kind === 'unknown' && language)
+      return reply(guidance + ' ' + (row.scope === 'demo' ? help.agent : help.seller))
     return reply(language ? guidance : chooseLanguage)
   }
   // Address drafts are handled by the address flow.
@@ -245,6 +256,9 @@ async function answer(store: TurnStore, row: Conversation, text: string,
   if (input.kind !== 'choice' && (input.kind !== 'confirm' || !input.choice.date && !input.choice.slot)) {
     if (current?.status === 'presented' && previous.date && previous.slot)
       return reply(copy.reminder(previous.date, previous.slot))
+    if (input.kind === 'unknown' && !previous.date && !previous.slot && language &&
+        !/(?:\b(?:today|tomorrow|kal|morning|afternoon|evening|delivery|deliver)\b|डिलीवरी|कल|நாளை|டெலிவரி)/iu.test(text))
+      return reply(help.help + ' ' + (row.scope === 'demo' ? help.agent : help.seller))
     return reply(previous.date ? copy.slot : language ? copy.date : chooseLanguage)
   }
   const date = input.choice.date ?? (expired ? undefined : previous.date)
@@ -302,8 +316,8 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
     const sessions = conversations(store.pool, store.config, { budget })
     const before = await sessions.load(ref)
     if (!before) throw new ConversationError('missing')
-    const reviewer = ref.tenant === reviewerTenant
-    const beforeTime = !reviewer && interpreter && !stopMessage && !hooks?.requireHumanOwner && !store.transactionClient &&
+    const synthetic = providerExcluded(ref.tenant)
+    const beforeTime = !synthetic && interpreter && !stopMessage && !hooks?.requireHumanOwner && !store.transactionClient &&
       canAskForClarification(before) ? store.businessClock?.() ?? before.databaseTime : undefined
     const hint = beforeTime ? prepareSchedulingHint(text, beforeTime) : undefined
     // The snapshot read has committed. STOP, takeover and other turns can proceed during inference.
@@ -346,6 +360,51 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       const clarification = localHint && permitsClarification(localHint, suggestion) ? suggestion : undefined
       const language = said ? storedLanguage(row.language) : responseLanguage(text, input, row.language) ??
         (clarification && localHint?.language !== 'mixed' ? localHint?.language : undefined)
+      if (input.kind === 'choose_language' && !row.closed && row.owner === 'bot' &&
+          (row.state === 'action_pending' || row.state === 'needs_review')) {
+        if (before.version !== row.version) throw new ConversationError('conflict')
+        const inbound = await chat.inbound(ref, text, language, { pendingIntent: 'unrelated' })
+        const current = await readConversation(db, ref)
+        const message = deliveryCopy(language).review
+        if (!inbound.accepted || !current || !await chat.reply(ref, current.version, message))
+          throw new ConversationError('conflict')
+        return output(message)
+      }
+      // Ordinary questions never enter action recovery, address parsing or confirmation.
+      if (!row.closed && (input.kind === 'failure' || input.kind === 'tracking' || input.kind === 'support')) {
+        if (row.version !== before.version) throw new ConversationError('conflict')
+        const inbound = await chat.inbound(ref, text, language, { pendingIntent: 'unrelated' })
+        if (!inbound.accepted) throw new ConversationError('missing')
+        if (row.owner === 'human' || row.ndrStatus?.toLowerCase() !== 'open' || !supportsOpening(row.reasonCode))
+          return output()
+        const updated = await readConversation(db, ref)
+        const lang = language ?? 'en'
+        const pending = row.state === 'action_pending' || row.state === 'needs_review'
+        // Only the browser desk has an authorized human queue. A handoff invalidates
+        // outstanding proposals, so require a direct request and no in-flight action.
+        const queue = input.kind === 'support' && row.scope === 'demo' && !pending
+        let guidance = pending ? deliveryCopy(lang).review : undefined
+        if (input.kind !== 'support' && row.state === 'awaiting_confirmation') {
+          const proposal = await loadProposal(scoped, row)
+          if (proposal?.status === 'presented' && proposal.value.kind === 'reattempt') {
+            const { date, slot } = proposal.value
+            if (date && slot && deliveryWindow(now).some(day => day.date === date && day.eligible))
+              guidance = responseCopy(lang).reminder(date, slot)
+          } else if (proposal?.status === 'presented') {
+            const value = proposal.value
+            if (value.kind === 'address_update')
+              guidance = addressCopy(lang).prompt(value, address?.write ? proposal.version : undefined)
+            if (value.kind === 'prepaid' || value.kind === 'rto')
+              guidance = deliveryPrompt(lang, value.kind, proposal.version)
+          }
+        }
+        const message = input.kind === 'support' ? (pending ? deliveryCopy(lang).review + ' ' : '') +
+          assistanceCopy[lang][queue ? 'queued' : 'seller']
+          : deliveryExplanation(row.reasonCode, lang, input.kind === 'tracking', guidance)
+        if (!updated || !await chat.reply(ref, updated.version, message)) throw new ConversationError('conflict')
+        if (queue) await takeOver(db, updated, null)
+        return output(message)
+      }
       if (row.reasonCode === 'ADDRESS_ISSUE' && row.proposal && row.owner === 'bot' &&
         (matchesConfirmation(text, row.proposal) || (row.closeReason === 'resolved' && (input.kind === 'confirm' || input.kind === 'status')))) {
         const item = await currentAddress(db, row)
@@ -385,8 +444,8 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
         return output()
       }
       if (row.version !== before.version) throw new ConversationError('conflict')
-      const preserveAddress = row.reasonCode === 'ADDRESS_ISSUE' && input.kind === 'choose_language'
-      const result = await chat.inbound(ref, text, language, preserveAddress ? { pendingIntent: 'unrelated' } : {})
+      const preserveProposal = input.kind === 'choose_language'
+      const result = await chat.inbound(ref, text, language, preserveProposal ? { pendingIntent: 'unrelated' } : {})
       if (!result.accepted) throw new ConversationError('missing')
       if (result.suppressed || row.owner === 'human' || row.ndrStatus?.toLowerCase() !== 'open') return output()
       if (row.state === 'action_pending' || row.state === 'needs_review') {
@@ -409,11 +468,13 @@ export function conversationService(store: Store, tms: TmsClient, client?: Reatt
       const confirmsAppointment = input.kind === 'confirm' && (input.choice.date || input.choice.slot)
       if (updated.reasonCode === 'ADDRESS_ISSUE' && !confirmsAppointment &&
         ['address', 'unknown', 'confirm', 'ack', 'status', 'choose_language', 'invalid'].includes(input.kind))
-        return collectAddress(scoped, updated, text, input, !reviewer && !!address?.write)
+        return collectAddress(scoped, updated, text, input, !synthetic && !!address?.write)
       return answer(scoped, updated, text, input, language, store.businessClock?.() ?? updated.databaseTime,
-        !reviewer && !!client?.dispatchEnabled, !reviewer && !!delivery)
+        !synthetic && !!client?.dispatchEnabled, !synthetic && !!delivery)
     }, hooks?.beforeRowLock)
     if ('alreadySuppressed' in result) return output()
+    // Even unexpected persisted action state cannot dispatch, reconcile or look up a PIN.
+    if (synthetic && !('messages' in result)) return output()
     const scoped = { ...store, budget, signal: budget.signal }
     const preDispatchStore = hooks?.authorizePreDispatch
       ? { ...scoped, authorizePreDispatch: hooks.authorizePreDispatch }
